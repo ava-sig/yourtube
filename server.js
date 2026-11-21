@@ -7,6 +7,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { inferVideoTopic, normalizeTopicLabel } from './lib/topic-classifier.js';
+import {
+  classifyYouTubeInfoFailure,
+  classifyYouTubeSourceFailure,
+  youtubeAcquisitionDecision,
+  YOUTUBE_SOURCE_RECHECK_COOLDOWN_MS
+} from './lib/youtube-source-policy.js';
+import { migrateYouTubeSourceAvailability } from './lib/youtube-source-migrations.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 let serverShuttingDown = false;
@@ -153,6 +160,16 @@ async function migrateLegacyShortsMedia() {
 function getStoredMediaExtension(id) {
   const storedPath = getStoredMediaPath(id);
   return storedPath ? path.extname(storedPath).slice(1).toLowerCase() : '';
+}
+
+async function markCompletedDownloadPlayableDuringIntegrity(id, downloadJob) {
+  const filePath = getStoredMediaPath(id);
+  if (!filePath) throw new Error('No complete local media file was created.');
+  const fileInfo = await stat(filePath);
+  if (fileInfo.size <= 0) throw new Error('The completed local media file is empty.');
+  downloadJob.downloadCompleteForPlayback = true;
+  downloadJob.stage = 'Download complete · checking integrity';
+  saveDownload(id, 'downloading', '', 100, downloadJob.stage);
 }
 
 const integrityVerificationJobs = new Map();
@@ -857,6 +874,9 @@ database.exec(`
     video_id TEXT PRIMARY KEY,
     not_interested INTEGER NOT NULL DEFAULT 0,
     liked INTEGER NOT NULL DEFAULT 0,
+    liked_at TEXT NOT NULL DEFAULT '',
+    kept INTEGER NOT NULL DEFAULT 0,
+    kept_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS blocked_channels (
@@ -977,6 +997,50 @@ database.exec(`
     source_url TEXT NOT NULL UNIQUE,
     content_type TEXT NOT NULL,
     cached_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS remote_image_failures (
+    source_url TEXT PRIMARY KEY,
+    status INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    failed_at TEXT NOT NULL,
+    retry_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS video_source_availability (
+    video_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'youtube',
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    first_available_at TEXT NOT NULL DEFAULT '',
+    last_available_at TEXT NOT NULL DEFAULT '',
+    first_unavailable_at TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT NOT NULL,
+    confidence TEXT NOT NULL DEFAULT '',
+    access_method TEXT NOT NULL DEFAULT 'public-server',
+    next_check_at TEXT NOT NULL DEFAULT '',
+    browser_status TEXT NOT NULL DEFAULT 'unknown',
+    browser_reason TEXT NOT NULL DEFAULT '',
+    browser_checked_at TEXT NOT NULL DEFAULT '',
+    browser_attempts INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS video_source_availability_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'youtube',
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL,
+    access_method TEXT NOT NULL DEFAULT 'public-server',
+    confidence TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS video_source_availability_events_video ON video_source_availability_events (video_id, observed_at DESC);
+  CREATE TABLE IF NOT EXISTS video_source_rechecks (
+    video_id TEXT PRIMARY KEY,
+    method TEXT NOT NULL DEFAULT 'public-server',
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    requested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT ''
   );
   -- First successfully cached video thumbnail is the video's permanent local thumbnail.
   CREATE TABLE IF NOT EXISTS video_thumbnail_assets (
@@ -1135,9 +1199,18 @@ database.exec(`
     PRIMARY KEY (search_id, video_id)
   );
 `);
+migrateYouTubeSourceAvailability(database);
 try { database.exec('ALTER TABLE video_preferences ADD COLUMN liked INTEGER NOT NULL DEFAULT 0'); }
 catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
+for (const [column, definition] of [['liked_at', "TEXT NOT NULL DEFAULT ''"], ['kept', 'INTEGER NOT NULL DEFAULT 0'], ['kept_at', "TEXT NOT NULL DEFAULT ''"]]) {
+  try { database.exec(`ALTER TABLE video_preferences ADD COLUMN ${column} ${definition}`); }
+  catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
+}
+database.prepare("UPDATE video_preferences SET liked_at = updated_at WHERE liked = 1 AND liked_at = ''").run();
+database.prepare("UPDATE video_preferences SET kept_at = updated_at WHERE kept = 1 AND kept_at = ''").run();
 database.exec('CREATE INDEX IF NOT EXISTS video_preferences_liked_updated ON video_preferences (liked, updated_at DESC)');
+database.exec('CREATE INDEX IF NOT EXISTS video_preferences_liked_at ON video_preferences (liked, liked_at DESC)');
+database.exec('CREATE INDEX IF NOT EXISTS video_preferences_kept_updated ON video_preferences (kept, kept_at DESC)');
 await migrateLegacyShortsMedia();
 if (keepTranscriptionAudio) {
   database.prepare(`INSERT OR IGNORE INTO transcription_assets (video_id, status, created_at, updated_at)
@@ -1153,10 +1226,37 @@ database.prepare("UPDATE download_metadata SET status = 'retry', phase = 'queued
   .run(new Date().toISOString());
 database.prepare(`UPDATE download_metadata SET status = 'pending', phase = 'queued', attempts = 0, next_attempt_at = '',
   message = 'Rechecking local metadata completeness.', updated_at = ?
-  WHERE status = 'retry' AND message LIKE 'Local metadata is incomplete:%source metadata%'`).run(new Date().toISOString());
+  WHERE status = 'retry' AND message LIKE 'Local metadata is incomplete:%source metadata%'
+    AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = download_metadata.video_id
+      AND (a.status IN ('private', 'removed') OR a.status = 'unavailable' AND julianday(a.next_check_at) > julianday('now')))`)
+  .run(new Date().toISOString());
 database.prepare(`UPDATE download_metadata SET status = 'pending', phase = 'queued', attempts = 0, next_attempt_at = '',
   message = 'Requesting rendered YouTube metadata for the missing channel name.', updated_at = ?
-  WHERE status = 'retry' AND message LIKE 'Local metadata is incomplete:%channel name%'`).run(new Date().toISOString());
+  WHERE status = 'retry' AND message LIKE 'Local metadata is incomplete:%channel name%'
+    AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = download_metadata.video_id
+      AND (a.status IN ('private', 'removed') OR a.status = 'unavailable' AND julianday(a.next_check_at) > julianday('now')))`)
+  .run(new Date().toISOString());
+database.prepare(`UPDATE download_metadata SET status = CASE WHEN (SELECT status FROM video_source_availability a WHERE a.video_id = download_metadata.video_id) = 'removed' THEN 'source-unavailable' ELSE 'source-paused' END,
+  phase = 'source check', next_attempt_at = COALESCE((SELECT next_check_at FROM video_source_availability a WHERE a.video_id = download_metadata.video_id), ''),
+  message = COALESCE((SELECT reason FROM video_source_availability a WHERE a.video_id = download_metadata.video_id), message), updated_at = ?
+  WHERE status <> 'ready' AND video_id IN (SELECT video_id FROM video_source_availability WHERE status IN ('private', 'removed', 'unavailable'))`)
+  .run(new Date().toISOString());
+database.prepare(`UPDATE video_duration_lookups SET status = 'unavailable', next_attempt_at =
+  COALESCE(NULLIF((SELECT next_check_at FROM video_source_availability a WHERE a.video_id = video_duration_lookups.video_id), ''), 'never'),
+  message = COALESCE((SELECT reason FROM video_source_availability a WHERE a.video_id = video_duration_lookups.video_id), message), updated_at = ?
+  WHERE video_id IN (SELECT video_id FROM video_source_availability WHERE status IN ('private', 'removed', 'unavailable'))`)
+  .run(new Date().toISOString());
+database.prepare(`UPDATE comment_backfill_queue SET status = 'skipped', next_attempt_at = '',
+  message = COALESCE((SELECT reason FROM video_source_availability a WHERE a.video_id = comment_backfill_queue.video_id), message), updated_at = ?
+  WHERE status IN ('queued', 'retry', 'running')
+    AND video_id IN (SELECT video_id FROM video_source_availability WHERE status IN ('private', 'removed'))`)
+  .run(new Date().toISOString());
+database.prepare(`UPDATE comment_backfill_queue SET status = 'retry', next_attempt_at =
+  (SELECT next_check_at FROM video_source_availability a WHERE a.video_id = comment_backfill_queue.video_id),
+  message = COALESCE((SELECT reason FROM video_source_availability a WHERE a.video_id = comment_backfill_queue.video_id), message), updated_at = ?
+  WHERE status IN ('queued', 'retry', 'running')
+    AND video_id IN (SELECT video_id FROM video_source_availability WHERE status = 'unavailable')`)
+  .run(new Date().toISOString());
 for (const [column, definition] of [['channel_key', "TEXT NOT NULL DEFAULT ''"], ['channel_url', "TEXT NOT NULL DEFAULT ''"]]) {
   try { database.exec(`ALTER TABLE videos ADD COLUMN ${column} ${definition}`); }
   catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
@@ -1169,6 +1269,28 @@ for (const [column, definition] of [
   try { database.exec(`ALTER TABLE videos ADD COLUMN ${column} ${definition}`); }
   catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
 }
+database.exec('DROP TRIGGER IF EXISTS enqueue_download_metadata_after_video_update');
+// Earlier browser captures stored publication details in metadata_json before
+// they were also copied into the queryable videos columns. Backfill them once
+// those columns exist so existing media can display and sort by first publish.
+database.exec(`UPDATE videos SET
+  published_at = CASE WHEN trim(published_at) = '' THEN trim(COALESCE((
+    SELECT json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt')
+    FROM video_metadata vm WHERE vm.video_id = videos.video_id
+  ), '')) ELSE published_at END,
+  published_at_precision = CASE WHEN trim(published_at_precision) = '' AND trim(published_at) = '' THEN
+    CASE WHEN trim(COALESCE((SELECT json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt')
+      FROM video_metadata vm WHERE vm.video_id = videos.video_id), '')) <> '' THEN
+      CASE WHEN instr(COALESCE((SELECT json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt')
+        FROM video_metadata vm WHERE vm.video_id = videos.video_id), ''), 'T') > 0 THEN 'exact' ELSE 'date' END
+      ELSE published_at_precision END
+    ELSE published_at_precision END,
+  published_age = CASE WHEN trim(published_age) = '' THEN trim(COALESCE((
+    SELECT json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge')
+    FROM video_metadata vm WHERE vm.video_id = videos.video_id
+  ), '')) ELSE published_age END
+WHERE EXISTS (SELECT 1 FROM video_metadata vm WHERE vm.video_id = videos.video_id)
+  AND (trim(published_at) = '' OR trim(published_age) = '')`);
 for (const [column, definition] of [['source_playlist_id', "TEXT NOT NULL DEFAULT ''"], ['source_playlist_position', 'INTEGER NOT NULL DEFAULT -1']]) {
   try { database.exec(`ALTER TABLE playback_queue ADD COLUMN ${column} ${definition}`); }
   catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
@@ -1177,6 +1299,8 @@ database.exec(`DROP TRIGGER IF EXISTS enqueue_download_metadata_after_video_upda
   CREATE TRIGGER enqueue_download_metadata_after_video_update
   AFTER UPDATE OF title, channel, channel_key, channel_url, thumbnail, avatar, duration, meta, published_at, published_at_precision, published_age ON videos
   WHEN EXISTS (SELECT 1 FROM downloads WHERE video_id = NEW.video_id AND status = 'ready')
+    AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = NEW.video_id
+      AND (a.status IN ('private', 'removed') OR a.status = 'unavailable' AND julianday(a.next_check_at) > julianday('now')))
     AND (OLD.title <> NEW.title OR OLD.channel <> NEW.channel OR OLD.channel_key <> NEW.channel_key
       OR OLD.channel_url <> NEW.channel_url OR OLD.thumbnail <> NEW.thumbnail OR OLD.avatar <> NEW.avatar
       OR OLD.duration <> NEW.duration OR OLD.meta <> NEW.meta
@@ -1462,11 +1586,15 @@ function saveVideoPublication(id, value) {
 }
 
 function cleanRepeatedLabel(input) {
-  const value = String(input || '').replace(/\s+/g, ' ').trim();
+  const value = String(input || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
   const words = value.split(' ');
-  if (words.length > 1 && words.length % 2 === 0) {
-    const middle = words.length / 2;
-    if (words.slice(0, middle).join(' ').toLowerCase() === words.slice(middle).join(' ').toLowerCase()) return words.slice(0, middle).join(' ');
+  for (let phraseLength = 1; phraseLength <= Math.floor(words.length / 2); phraseLength++) {
+    if (words.length % phraseLength !== 0) continue;
+    const phrase = words.slice(0, phraseLength);
+    if (phraseLength === 1 && phrase[0].length < 7) continue;
+    if (words.every((word, index) => word.toLocaleLowerCase() === phrase[index % phraseLength].toLocaleLowerCase())) {
+      return phrase.join(' ');
+    }
   }
   return value;
 }
@@ -1508,9 +1636,39 @@ function cleanChannelKey(input) {
 }
 
 function cleanChannelName(input) {
-  const name = cleanRepeatedLabel(input).slice(0, 200);
+  const name = cleanRepeatedLabel(String(input || '').replace(/(?:\s*[·•]\s*)+$/u, '')).slice(0, 200);
   return /^(?:youtube|channel unavailable)$/i.test(name) ? '' : name;
 }
+
+function normalizeStoredChannelLabels() {
+  const marker = 'channel_label_normalization_v1';
+  if (database.prepare('SELECT 1 FROM app_settings WHERE setting_key = ?').get(marker)) return;
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    const updates = [
+      ['videos', 'video_id', 'channel'],
+      ['channels', 'channel_key', 'name'],
+      ['subscriptions', 'channel_key', 'name'],
+      ['playlists', 'playlist_id', 'channel']
+    ];
+    for (const [table, idColumn, labelColumn] of updates) {
+      const rows = database.prepare(`SELECT ${idColumn} AS id, ${labelColumn} AS label FROM ${table} WHERE trim(${labelColumn}) <> ''`).all();
+      const update = database.prepare(`UPDATE ${table} SET ${labelColumn} = ? WHERE ${idColumn} = ?`);
+      for (const row of rows) {
+        const normalized = cleanChannelName(row.label);
+        if (normalized && normalized !== row.label) update.run(normalized, row.id);
+      }
+    }
+    database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, '1', ?)`)
+      .run(marker, new Date().toISOString());
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+normalizeStoredChannelLabels();
 
 function knownChannelName(channelKey) {
   if (!channelKey) return '';
@@ -1578,6 +1736,28 @@ function externalMediaSource(id) {
   return externalMediaPublicById.get(id) || null;
 }
 
+function requeueCapturedYahooMetadataRetries() {
+  const rows = database.prepare(`SELECT m.video_id AS id, vm.metadata_json AS metadataJson
+    FROM download_metadata m
+    JOIN external_media_sources x ON x.video_id = m.video_id AND x.provider = 'yahoo'
+    JOIN video_metadata vm ON vm.video_id = m.video_id
+    WHERE m.status = 'retry'`).all();
+  const update = database.prepare(`UPDATE download_metadata SET status = 'pending', phase = 'queued', attempts = 0,
+    next_attempt_at = '', message = ?, updated_at = ? WHERE video_id = ? AND status = 'retry'`);
+  const now = new Date().toISOString();
+  let count = 0;
+  for (const row of rows) {
+    let metadata = {};
+    try { metadata = JSON.parse(row.metadataJson || '{}'); } catch {}
+    if (metadata.sourceProvider !== 'yahoo' || metadata.metadataSource !== 'browser-page') continue;
+    count += update.run('Finishing metadata from the captured Yahoo page and local media.', now, row.id).changes;
+  }
+  return count;
+}
+
+const requeuedYahooMetadata = requeueCapturedYahooMetadataRetries();
+if (requeuedYahooMetadata) console.info(`[download-metadata] Requeued ${requeuedYahooMetadata} Yahoo item(s) to finish from captured page metadata.`);
+
 function parseXStatusUrl(value) {
   try {
     const url = new URL(String(value || ''));
@@ -1596,6 +1776,40 @@ function parseXStatusUrl(value) {
   } catch { return null; }
 }
 
+function parseYahooVideoUrl(value, sourceId = '') {
+  try {
+    const url = new URL(String(value || ''));
+    const isYahooHost = url.hostname === 'yahoo.com' || url.hostname.endsWith('.yahoo.com');
+    const videoPage = /^\/videos?\/.+\d(?:-[a-z]+)?\.html$/i.test(url.pathname);
+    const articlePage = url.hostname === 'finance.yahoo.com'
+      && /^\/(?:markets\/[^/]+\/articles|news)\/[^/]+\.html$/i.test(url.pathname)
+      && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(String(sourceId || ''));
+    if (url.protocol !== 'https:' || !isYahooHost || (!videoPage && !articlePage)) return null;
+    const id = String(sourceId || url.pathname.split('/').pop().replace(/\.html$/i, '')).trim();
+    if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) return null;
+    return { sourceId: id, sourceUrl: url.href };
+  } catch { return null; }
+}
+
+function validatedYahooStreamUrl(value, sourceId = '') {
+  try {
+    const id = String(sourceId || '').trim();
+    if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(id)) return '';
+    const url = new URL(String(value || ''));
+    if (url.protocol !== 'https:' || url.hostname !== 'video.media.yql.yahoo.com' || url.port || url.username || url.password) return '';
+    if (url.pathname.toLowerCase() !== `/v1/video/sapi/hlsstreams/${id}.m3u8`.toLowerCase()) return '';
+    const query = new URLSearchParams();
+    for (const [key, allowed] of Object.entries({
+      site: ['finance'], region: ['US'], lang: ['en-US'], devtype: ['desktop']
+    })) {
+      const value = url.searchParams.get(key);
+      if (value && allowed.includes(value)) query.set(key, value);
+    }
+    const queryString = query.toString();
+    return `https://${url.hostname}${url.pathname}${queryString ? `?${queryString}` : ''}`;
+  } catch { return ''; }
+}
+
 function externalLocalVideoId(provider, sourceId) {
   const existing = database.prepare('SELECT video_id AS id FROM external_media_sources WHERE provider = ? AND source_id = ?').get(provider, sourceId);
   if (existing) return existing.id;
@@ -1612,7 +1826,7 @@ function recordExternalExtractorId(id, extractorId) {
   const source = externalMediaSource(id);
   if (!source || !extractorId) return;
   const issues = source.issues.filter(issue => issue?.code !== 'extractor-id-differs');
-  if (String(extractorId) !== String(source.sourceId)) {
+  if (source.provider === 'x' && String(extractorId) !== String(source.sourceId)) {
     issues.push({
       code: 'extractor-id-differs',
       message: `The downloader reported media ID ${String(extractorId).slice(0, 100)}, which differs from X post ID ${source.sourceId}.`,
@@ -1638,14 +1852,16 @@ function persistExternalDownloadMetadata(id, fields = {}) {
   const duration = number('duration');
   const current = database.prepare('SELECT title, channel FROM videos WHERE video_id = ?').get(id);
   if (!current) return false;
+  const provider = source.provider || 'x';
+  const providerLabel = provider === 'yahoo' ? 'Yahoo' : 'X';
+  const fallbackTitle = provider === 'yahoo' ? /^Yahoo video(?:\s|$)/i : /^X video(?:\s|$)/i;
+  const fallbackAuthor = provider === 'yahoo' ? /^Yahoo Finance$/i : /^X creator unavailable$/i;
 
-  // npm ingest has no browser page to provide the post caption. Replace only
-  // our generated fallback; keep any title and author captured from X itself.
-  if (title && /^X video(?:\s|$)/i.test(String(current.title || '').trim())) {
+  if (title && fallbackTitle.test(String(current.title || '').trim())) {
     database.prepare('UPDATE videos SET title = ? WHERE video_id = ?').run(title, id);
   }
   const externalHandle = source.sourceUrl.match(/x\.com\/([^/]+)\/status\//i)?.[1] || '';
-  if (author && (!String(current.channel || '').trim() || /^X creator unavailable$/i.test(current.channel)
+  if (author && (!String(current.channel || '').trim() || fallbackAuthor.test(current.channel)
       || externalHandle && String(current.channel).trim().toLowerCase() === `@${externalHandle}`.toLowerCase())) {
     database.prepare('UPDATE videos SET channel = ? WHERE video_id = ?').run(author, id);
   }
@@ -1655,8 +1871,8 @@ function persistExternalDownloadMetadata(id, fields = {}) {
     title,
     uploader: text('uploader', 500) || author,
     channel: author,
-    thumbnail: isAllowedXImageSource(thumbnail) ? thumbnail : '',
-    uploader_thumbnail: isAllowedXImageSource(avatar) ? avatar : '',
+    thumbnail: isAllowedExternalImageSource(thumbnail) ? thumbnail : '',
+    uploader_thumbnail: isAllowedExternalImageSource(avatar) ? avatar : '',
     duration,
     upload_date: text('uploadDate', 40),
     timestamp: number('timestamp'),
@@ -1667,8 +1883,8 @@ function persistExternalDownloadMetadata(id, fields = {}) {
     channel_follower_count: number('followerCount'),
     webpage_url: source.sourceUrl,
     original_url: source.sourceUrl,
-    extractor: text('extractor', 100) || 'X',
-    extractor_key: text('extractorKey', 100) || 'Twitter',
+    extractor: text('extractor', 100) || providerLabel,
+    extractor_key: text('extractorKey', 100) || providerLabel,
     metadata_source: 'yt-dlp',
     extractorMetadataCaptured: true
   };
@@ -1678,7 +1894,7 @@ function persistExternalDownloadMetadata(id, fields = {}) {
   try { metadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
   metadata.externalAcquisition = {
     ...(metadata.externalAcquisition || {}),
-    provider: 'x', sourceId: source.sourceId, sourceUrl: source.sourceUrl,
+    provider, sourceId: source.sourceId, sourceUrl: source.sourceUrl,
     extractorId: source.extractorId || '', uploaderId: text('uploaderId', 300), uploaderUrl: text('uploaderUrl', 2048),
     capturedAt: new Date().toISOString(), metadataSource: 'yt-dlp'
   };
@@ -1708,18 +1924,22 @@ function externalMetadataNeedsRefresh(id) {
   let metadata = {};
   try { metadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
   if (metadata.extractorMetadataCaptured) return false;
+  if (source.provider === 'yahoo' && metadata.sourceProvider === 'yahoo' && metadata.metadataSource === 'browser-page') return false;
   const video = database.prepare('SELECT title, channel, thumbnail, duration FROM videos WHERE video_id = ?').get(id);
   if (!video) return true;
   const handle = source.sourceUrl.match(/x\.com\/([^/]+)\/status\//i)?.[1] || '';
-  return !String(video.title || '').trim() || /^X video(?:\s|$)/i.test(String(video.title || '').trim())
-    || !String(video.channel || '').trim() || /^(?:X creator unavailable|channel unavailable)$/i.test(String(video.channel || '').trim())
+  const fallbackTitle = source.provider === 'yahoo' ? /^Yahoo video(?:\s|$)/i : /^X video(?:\s|$)/i;
+  const fallbackAuthor = source.provider === 'yahoo' ? /^(?:Yahoo Finance|channel unavailable)$/i : /^(?:X creator unavailable|channel unavailable)$/i;
+  return !String(video.title || '').trim() || fallbackTitle.test(String(video.title || '').trim())
+    || !String(video.channel || '').trim() || fallbackAuthor.test(String(video.channel || '').trim())
     || Boolean(handle && String(video.channel).trim().toLowerCase() === `@${handle}`.toLowerCase())
     || !String(video.thumbnail || '').trim() || !String(video.duration || '').trim();
 }
 
 function readExternalMetadataJson(id) {
   const source = externalMediaSource(id);
-  if (!source) return Promise.reject(new Error('The X source mapping is missing.'));
+  if (!source) return Promise.reject(new Error('The external source mapping is missing.'));
+  const providerLabel = source.provider === 'yahoo' ? 'Yahoo' : 'X';
   return new Promise((resolve, reject) => {
     const child = spawnTracked(process.env.YT_DLP_PATH || 'yt-dlp', [
       '--ignore-config', '--no-cookies', '--no-playlist', '--no-warnings', '--no-progress',
@@ -1737,14 +1957,14 @@ function readExternalMetadataJson(id) {
     };
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
-      finish(new Error('X metadata lookup timed out; it will retry later.'));
+      finish(new Error(`${providerLabel} metadata lookup timed out; it will retry later.`));
     }, 45_000);
     timer.unref();
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => { stdout = `${stdout}${chunk}`.slice(-8_000_000); });
     child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-8_000); });
-    child.once('error', error => finish(new Error(error.code === 'ENOENT' ? 'yt-dlp is not installed or not available on PATH.' : 'Could not start the X metadata lookup.')));
+    child.once('error', error => finish(new Error(error.code === 'ENOENT' ? 'yt-dlp is not installed or not available on PATH.' : `Could not start the ${providerLabel} metadata lookup.`)));
     child.once('close', code => {
       if (serverShuttingDown) return finish(new Error('Metadata lookup paused during server shutdown; it will resume later.'));
       if (code !== 0) return finish(new Error(stderr.trim().slice(-1200) || `yt-dlp metadata lookup exited with code ${code}.`));
@@ -1752,7 +1972,7 @@ function readExternalMetadataJson(id) {
         const output = stdout.trim();
         const firstObject = output.indexOf('{');
         const lastObject = output.lastIndexOf('}');
-        if (firstObject < 0 || lastObject < firstObject) throw new Error('yt-dlp returned no metadata object for this X post.');
+        if (firstObject < 0 || lastObject < firstObject) throw new Error(`yt-dlp returned no metadata object for this ${providerLabel} video.`);
         finish(null, JSON.parse(output.slice(firstObject, lastObject + 1)));
       } catch (error) { finish(error); }
     });
@@ -1786,6 +2006,101 @@ function persistExternalInfoJson(id, info) {
 
 function externalIssue(code, message, mitigation) {
   return { code, message: String(message).slice(0, 300), mitigation: String(mitigation).slice(0, 300) };
+}
+
+async function queueYahooMediaCapture(body) {
+  const parsed = parseYahooVideoUrl(body.sourceUrl, body.sourceId);
+  if (!parsed) throw new Error('Open a Yahoo video page with a playable video, then use its YourTube download control.');
+  const cleanText = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const suppliedTitle = cleanText(body.title).slice(0, 500);
+  const authorName = cleanText(body.authorName).slice(0, 200);
+  const publishedAge = cleanText(body.publishedAge).slice(0, 100);
+  const validYahooImage = value => {
+    const source = safeImage(value);
+    return source && isAllowedYahooImageSource(source) ? source : '';
+  };
+  const id = externalLocalVideoId('yahoo', parsed.sourceId);
+  const existingVideo = database.prepare('SELECT title, channel, thumbnail, avatar, duration FROM videos WHERE video_id = ?').get(id);
+  const priorTitle = String(existingVideo?.title || '').trim();
+  const priorAuthor = String(existingVideo?.channel || '').trim();
+  const title = suppliedTitle || (priorTitle && !/^Yahoo video(?:\s|$)/i.test(priorTitle) ? priorTitle : `Yahoo video · ${parsed.sourceId}`);
+  const author = authorName || (priorAuthor && !/^Yahoo Finance$/i.test(priorAuthor) ? priorAuthor : 'Yahoo Finance');
+  const thumbnail = validYahooImage(body.thumbnail) || String(existingVideo?.thumbnail || '').trim();
+  const durationSeconds = Math.max(0, Math.min(24 * 60 * 60, Number(body.durationSeconds) || 0));
+  const duration = durationSeconds > 0 ? formatDurationSeconds(durationSeconds) : String(existingVideo?.duration || '').trim();
+  const now = new Date().toISOString();
+  const issues = [externalIssue('id-mapping', `Yahoo video ID ${parsed.sourceId} is mapped to YourTube ID ${id}.`, 'The Yahoo source link is stored separately; local media filenames, playback, and checksums use the stable YourTube ID.')];
+  if (!suppliedTitle) issues.push(externalIssue('title-missing', 'Yahoo did not expose a video title in its page metadata.', 'A fallback title was saved; yt-dlp metadata can fill it later without changing the media ID.'));
+  if (!authorName) issues.push(externalIssue('author-missing', 'Yahoo did not expose a distinct video publisher name.', 'Yahoo Finance is used as the source label until yt-dlp or page metadata provides a publisher.'));
+  if (!thumbnail) issues.push(externalIssue('thumbnail-missing', 'No supported Yahoo video thumbnail was available.', 'The local media remains playable and the card uses YourTube’s placeholder.'));
+  if (!duration) issues.push(externalIssue('duration-pending', 'Yahoo page metadata did not include the video duration.', 'YourTube will probe the finished local media file.'));
+
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    upsertVideo.run(id, parsed.sourceUrl, title, author, '', '', thumbnail, '', duration,
+      'Captured from Yahoo Finance by the YourTube browser extension.', 'normal', 'search', 'finance', 0, now, now);
+    const publication = cleanPublishedAt(body.uploadDate, 'exact');
+    saveVideoPublication(id, { publishedAt: publication.publishedAt, publishedAtPrecision: publication.precision, publishedAge });
+    database.prepare(`INSERT INTO video_provisions (video_id, category, first_seen, last_seen) VALUES (?, 'external', ?, ?)
+      ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
+    recordVideoProvenance(id, { sourceType: 'external', sourceKey: `yahoo:${parsed.sourceId}`, sourceLabel: 'Yahoo Finance', sourceUrl: parsed.sourceUrl }, now,
+      { sourceType: 'external', sourceKey: `yahoo:${parsed.sourceId}`, sourceLabel: 'Yahoo Finance', sourceUrl: parsed.sourceUrl });
+    database.prepare(`INSERT INTO external_media_sources (video_id, provider, source_id, source_url, extractor_id, issues_json, created_at, updated_at)
+      VALUES (?, 'yahoo', ?, ?, '', ?, ?, ?)
+      ON CONFLICT(video_id) DO UPDATE SET source_url = excluded.source_url, issues_json = excluded.issues_json, updated_at = excluded.updated_at`)
+      .run(id, parsed.sourceId, parsed.sourceUrl, JSON.stringify(issues), now, now);
+    let previousMetadata = {};
+    try { previousMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
+    const metadata = {
+      ...previousMetadata,
+      sourceProvider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
+      sourceContentUrl: validatedYahooStreamUrl(body.contentUrl, parsed.sourceId) || previousMetadata.sourceContentUrl || '',
+      sourceTitle: suppliedTitle || previousMetadata.sourceTitle || title,
+      sourceAuthor: authorName || previousMetadata.sourceAuthor || author,
+      sourceDescription: cleanText(body.description).slice(0, 5000) || previousMetadata.sourceDescription || '',
+      sourcePublishedAt: cleanText(body.uploadDate).slice(0, 40) || previousMetadata.sourcePublishedAt || '',
+      sourcePublishedAge: publishedAge || previousMetadata.sourcePublishedAge || '',
+      sourceCapturedAt: body.title || body.authorName || body.description || publishedAge ? now : previousMetadata.sourceCapturedAt || now,
+      metadataSource: previousMetadata.extractorMetadataCaptured ? 'yt-dlp' : 'browser-page',
+      idMapping: { sourceId: parsed.sourceId, localId: id },
+      issues
+    };
+    database.prepare(`INSERT INTO video_metadata (video_id, metadata_json, local_assets_json, updated_at) VALUES (?, ?, '[]', ?)
+      ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, updated_at = excluded.updated_at`)
+      .run(id, JSON.stringify(metadata), now);
+    database.prepare(`INSERT OR IGNORE INTO video_comments (video_id, status, comments_json, message, updated_at)
+      VALUES (?, 'unavailable', '[]', 'Yahoo comments are not captured by this acquisition flow.', ?)`).run(id, now);
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+  externalMediaPublicById.set(id, { provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, extractorId: '', issues });
+
+  if (getStoredMediaPath(id)) {
+    const current = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
+    if (current?.status !== 'ready' || !hasSavedIntegrityChecksum(id)) await beginDownload(id);
+  } else {
+    const retry = database.prepare('SELECT status FROM download_retry_queue WHERE video_id = ?').get(id);
+    if (!retry || !['pending', 'running', 'waiting-live', 'paused', 'paused-offline', 'paused-limit', 'exhausted'].includes(retry.status)) {
+      saveDownload(id, 'error', 'Queued from Yahoo in the browser.', 0, 'Waiting in download queue');
+      database.prepare(`INSERT INTO download_retry_queue (video_id, attempts, status, next_retry_at, last_error, updated_at)
+        VALUES (?, 0, 'pending', ?, 'Queued from Yahoo in the browser.', ?)
+        ON CONFLICT(video_id) DO UPDATE SET attempts = 0, status = 'pending', next_retry_at = excluded.next_retry_at,
+          last_error = excluded.last_error, updated_at = excluded.updated_at`).run(id, now, now);
+      await runDownloadRetries();
+    } else if (retry.status === 'pending' && !jobs.has(id) && validatedYahooStreamUrl(body.contentUrl, parsed.sourceId)) {
+      database.prepare(`UPDATE download_retry_queue SET next_retry_at = ?, last_error = ?, updated_at = ? WHERE video_id = ? AND status = 'pending'`)
+        .run(now, 'Yahoo stream metadata refreshed from the open video page.', now, id);
+      await runDownloadRetries();
+    }
+  }
+  const download = getDownload(id) || { status: 'error', message: 'The download queue did not create a status record.' };
+  if (download.status === 'ready' && externalMetadataNeedsRefresh(id)) {
+    updateDownloadedMetadata(id, 'pending', 'queued', 'Refreshing Yahoo metadata from yt-dlp for this existing local file.', { attempts: 0, nextAttemptAt: '' });
+    setTimeout(() => runDownloadedMetadataQueue().catch(error => console.warn('[download-metadata] Yahoo refresh:', error.message || error)), 0).unref();
+  }
+  return { id, provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, issues, download };
 }
 
 function updateExternalMediaIssues(id, additions = []) {
@@ -2018,7 +2333,7 @@ function recordExtensionDuration(extensionVersion, video, category, seenAt) {
 
 function cleanSubscription(value, position) {
   if (!value || typeof value !== 'object') return null;
-  const name = String(value.name || '').trim().slice(0, 200);
+  const name = cleanChannelName(value.name);
   if (!name) return null;
   const channelKey = String(value.key || name.toLowerCase()).slice(0, 240);
   return { key: channelKey, name, avatar: safeImage(value.avatar), position };
@@ -2046,7 +2361,7 @@ function cleanPlaylist(value) {
     source: 'youtube',
     kind,
     sourceUrl,
-    channel: cleanRepeatedLabel(value.channel).slice(0, 200),
+    channel: cleanChannelName(value.channel),
     thumbnail: safeImage(value.thumbnail),
     itemCount: declaredItemCount,
     complete: value.complete === true,
@@ -2063,9 +2378,21 @@ async function readBody(request, maxCharacters = 2_000_000) {
   return JSON.parse(body);
 }
 
+function normalizeChannelLabels(value) {
+  if (Array.isArray(value)) return value.map(normalizeChannelLabels);
+  if (!value || typeof value !== 'object') return value;
+  const isChannelRecord = typeof value.channelKey === 'string' && typeof value.name === 'string';
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'channel' && typeof child === 'string') value[key] = cleanChannelName(child) || child.trim();
+    else if (key === 'name' && isChannelRecord) value[key] = cleanChannelName(child) || child.trim();
+    else if (child && typeof child === 'object') value[key] = normalizeChannelLabels(child);
+  }
+  return value;
+}
+
 function sendJson(response, status, value) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  response.end(JSON.stringify(localizeCachedImages(value)));
+  response.end(JSON.stringify(normalizeChannelLabels(localizeCachedImages(value))));
 }
 
 const modeSetting = database.prepare("SELECT setting_value AS value FROM app_settings WHERE setting_key = 'network_mode'").get();
@@ -2088,6 +2415,31 @@ let mediaAcquisitionTrackingStartedAt = database.prepare('SELECT setting_value A
 if (!mediaAcquisitionTrackingStartedAt) {
   mediaAcquisitionTrackingStartedAt = new Date().toISOString();
   persistAppSetting(mediaAcquisitionTrackingKey, mediaAcquisitionTrackingStartedAt);
+}
+const sourceAvailabilityAcquisitionBackfillKey = 'source_availability_acquisition_backfill_v1';
+if (database.prepare('SELECT 1 FROM app_settings WHERE setting_key = ?').get(sourceAvailabilityAcquisitionBackfillKey) == null) {
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    database.prepare(`INSERT OR IGNORE INTO video_source_availability
+      (video_id, provider, status, reason, first_available_at, last_available_at, first_unavailable_at, last_checked_at)
+      SELECT video_id, 'youtube', 'available', 'Historical successful yt-dlp media acquisition; source checks began later.',
+        MIN(acquired_at), MAX(acquired_at), '', MAX(acquired_at)
+      FROM media_acquisition_events
+      WHERE provider = 'youtube' AND method = 'yt-dlp' AND length(video_id) = 11
+      GROUP BY video_id`).run();
+    database.prepare(`INSERT INTO video_source_availability_events (video_id, provider, status, reason, observed_at)
+      SELECT a.video_id, 'youtube', 'available', a.reason, a.last_available_at
+      FROM video_source_availability a
+      WHERE a.reason = 'Historical successful yt-dlp media acquisition; source checks began later.'
+        AND NOT EXISTS (SELECT 1 FROM video_source_availability_events e
+          WHERE e.video_id = a.video_id AND e.status = 'available' AND e.observed_at = a.last_available_at)`)
+      .run();
+    persistAppSetting(sourceAvailabilityAcquisitionBackfillKey, 'complete');
+    database.exec('COMMIT');
+  } catch (error) {
+    try { database.exec('ROLLBACK'); } catch {}
+    throw error;
+  }
 }
 let historyOverviewCache = null;
 let historyOverviewCacheExpiresAt = 0;
@@ -2372,15 +2724,25 @@ function rememberVideoThumbnail(id, source) {
   if (linked) updateVideoThumbnailCanonical.run(linked.sourceUrl, id, linked.sourceUrl);
   return linked;
 }
+const videoSourceAvailabilityById = new Map(database.prepare(`SELECT video_id AS videoId, provider, status, reason,
+  first_available_at AS firstAvailableAt, last_available_at AS lastAvailableAt,
+  first_unavailable_at AS firstUnavailableAt, last_checked_at AS lastCheckedAt,
+  confidence, access_method AS accessMethod, next_check_at AS nextCheckAt,
+  browser_status AS browserStatus, browser_reason AS browserReason,
+  browser_checked_at AS browserCheckedAt, browser_attempts AS browserAttempts
+  FROM video_source_availability`).all().map(item => [item.videoId, item]));
+
 function localizeCachedImages(value) {
   if (!value || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(localizeCachedImages);
   const result = {};
   const videoId = String(value.id || value.video_id || '');
   const externalSource = externalMediaPublicById.get(videoId);
+  const sourceAvailability = /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoSourceAvailabilityById.get(videoId) : null;
+  const sourceUnavailable = !youtubeAcquisitionDecision(sourceAvailability, { method: 'public-server' }).allowed;
   for (const [key, item] of Object.entries(value)) {
     const source = key === 'thumbnail' && !item && !externalSource && /^[A-Za-z0-9_-]{11}$/.test(videoId)
-      ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
+      ? sourceUnavailable ? '/image-placeholder.svg' : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
       : item;
     if (imageFields.has(key) && typeof source === 'string' && source.trim()) {
       if (source.startsWith('//')) {
@@ -2398,15 +2760,15 @@ function localizeCachedImages(value) {
         continue;
       }
       const normalizedSource = imageUrl.href;
-      const trustedImageSource = isAllowedYoutubeImageSource(normalizedSource) || isAllowedXImageSource(normalizedSource);
-      const isXImage = isAllowedXImageSource(normalizedSource);
+      const trustedImageSource = isAllowedYoutubeImageSource(normalizedSource) || isAllowedExternalImageSource(normalizedSource);
+      const isExternalImage = isAllowedExternalImageSource(normalizedSource);
       const isVideoThumbnail = key === 'thumbnail' && /^[A-Za-z0-9_-]{11}$/.test(videoId);
       const linkedThumbnail = isVideoThumbnail ? existingVideoThumbnail(videoId) : null;
       const cached = linkedThumbnail || existingCachedImage(normalizedSource);
       if (cached) {
         if (isVideoThumbnail && !linkedThumbnail) rememberVideoThumbnail(videoId, normalizedSource);
         result[key] = `/api/images/${cached.key}`;
-      } else if (networkMode === 'offline' || (!isXImage && youtubeRateLimitIsActive()) || !trustedImageSource) result[key] = '';
+      } else if (sourceUnavailable || networkMode === 'offline' || (!isExternalImage && youtubeRateLimitIsActive()) || !trustedImageSource) result[key] = key === 'thumbnail' && sourceUnavailable ? '/image-placeholder.svg' : '';
       else result[key] = `/api/remote-image?src=${encodeURIComponent(normalizedSource)}${isVideoThumbnail ? `&video_id=${encodeURIComponent(videoId)}` : ''}`;
     } else result[key] = localizeCachedImages(item);
   }
@@ -2424,6 +2786,7 @@ function localizeCachedImages(value) {
       result.sourceUrl = external.sourceUrl;
       result.sourceIssues = external.issues;
     }
+    if (sourceAvailability) result.sourceAvailability = sourceAvailability;
   }
   return result;
 }
@@ -2451,17 +2814,62 @@ function isAllowedXImageSource(source) {
     return image.protocol === 'https:' && /(^|\.)(pbs\.twimg\.com|abs\.twimg\.com)$/i.test(image.hostname);
   } catch { return false; }
 }
+function isAllowedYahooImageSource(source) {
+  try {
+    const image = new URL(source);
+    return image.protocol === 'https:' && (
+      image.hostname === 'd29szjachogqwa.cloudfront.net'
+      || /(^|\.)yimg\.com$/i.test(image.hostname)
+    );
+  } catch { return false; }
+}
+function isAllowedExternalImageSource(source) {
+  return isAllowedXImageSource(source) || isAllowedYahooImageSource(source);
+}
 const remoteImageInFlight = new Map();
 const remoteImageRetryAfter = new Map();
+const remoteImageNotFoundRetryMs = 30 * 24 * 60 * 60_000;
+const remoteImageNotFoundLookup = database.prepare('SELECT status, reason, retry_at AS retryAt FROM remote_image_failures WHERE source_url = ?');
+const deleteRemoteImageNotFound = database.prepare('DELETE FROM remote_image_failures WHERE source_url = ?');
+const currentRemoteImageFailures = database.prepare(`SELECT source_url AS sourceUrl, status, reason, retry_at AS retryAt
+  FROM remote_image_failures WHERE status = 404 AND retry_at > ?`).all(new Date().toISOString());
+for (const failure of currentRemoteImageFailures) {
+  remoteImageRetryAfter.set(failure.sourceUrl, {
+    retryAt: Date.parse(failure.retryAt), reason: failure.reason, status: 404
+  });
+}
+database.prepare("DELETE FROM remote_image_failures WHERE status = 404 AND retry_at <= ? AND failed_at <= ?")
+  .run(new Date().toISOString(), new Date(Date.now() - 60 * 24 * 60 * 60_000).toISOString());
 let remoteImageActive = 0;
 let remoteImageWaiting = 0;
 let remoteImageNextStartAt = 0;
 function deferRemoteImageRetry(source, retryMs, reason, status = 502) {
+  if (status === 404) retryMs = remoteImageNotFoundRetryMs;
   const retryAt = Date.now() + retryMs;
   remoteImageRetryAfter.set(source, { retryAt, reason, status });
+  if (status === 404) {
+    const failedAt = new Date().toISOString();
+    database.prepare(`INSERT INTO remote_image_failures (source_url, status, reason, failed_at, retry_at) VALUES (?, 404, ?, ?, ?)
+      ON CONFLICT(source_url) DO UPDATE SET status = 404, reason = excluded.reason,
+        failed_at = excluded.failed_at, retry_at = excluded.retry_at`).run(source, reason, failedAt, new Date(retryAt).toISOString());
+    console.info(`[remote-image] ${reason}; treating this image URL as unavailable for 30 days`);
+    return;
+  }
   console.warn(`[remote-image] ${reason}; retry in ${Math.max(1, Math.ceil(retryMs / 1000))}s`);
 }
-async function acquireRemoteImageSlot(isXImage = false) {
+function remoteImageIsPermanentlyUnavailable(source) {
+  if (!source) return false;
+  const retry = remoteImageRetryAfter.get(source) || remoteImageNotFoundLookup.get(source);
+  if (Number(retry?.status) !== 404) return false;
+  const retryAt = typeof retry.retryAt === 'number' ? retry.retryAt : Date.parse(retry.retryAt || '');
+  if (!Number.isFinite(retryAt) || retryAt <= Date.now()) {
+    remoteImageRetryAfter.delete(source);
+    deleteRemoteImageNotFound.run(source);
+    return false;
+  }
+  return true;
+}
+async function acquireRemoteImageSlot(isExternalImage = false) {
   if (remoteImageWaiting >= 160) return false;
   remoteImageWaiting += 1;
   while (remoteImageActive >= 2) await waitForBackground(50);
@@ -2470,7 +2878,7 @@ async function acquireRemoteImageSlot(isXImage = false) {
   const startAt = Math.max(Date.now(), remoteImageNextStartAt);
   remoteImageNextStartAt = startAt + 400;
   if (startAt > Date.now()) await waitForBackground(startAt - Date.now());
-  if (!isXImage && youtubeRateLimitIsActive()) {
+  if (!isExternalImage && youtubeRateLimitIsActive()) {
     remoteImageActive -= 1;
     return false;
   }
@@ -2479,18 +2887,21 @@ async function acquireRemoteImageSlot(isXImage = false) {
 async function cacheRemoteImage(source) {
   if (!source || !/^https:\/\//i.test(source)) return false;
   if (existingCachedImage(source)) return true;
-  const isXImage = isAllowedXImageSource(source);
-  if ((!isXImage && youtubeRateLimitIsActive()) || (!isXImage && !isAllowedYoutubeImageSource(source))) return false;
+  const isExternalImage = isAllowedExternalImageSource(source);
+  if ((!isExternalImage && youtubeRateLimitIsActive()) || (!isExternalImage && !isAllowedYoutubeImageSource(source))) return false;
   const retry = remoteImageRetryAfter.get(source);
   if (retry?.retryAt > Date.now()) return false;
-  if (retry) remoteImageRetryAfter.delete(source);
+  if (retry) {
+    remoteImageRetryAfter.delete(source);
+    if (retry.status === 404) deleteRemoteImageNotFound.run(source);
+  }
   if (remoteImageInFlight.has(source)) return remoteImageInFlight.get(source);
   const pending = (async () => {
     let current;
     try { current = new URL(source); } catch { return false; }
-    if (!await acquireRemoteImageSlot(isXImage)) {
+    if (!await acquireRemoteImageSlot(isExternalImage)) {
       if (!remoteImageRetryAfter.has(source)) {
-        if (!isXImage && youtubeRateLimitIsActive()) deferRemoteImageRetry(source, Math.max(1_000, youtubeRateLimitUntil - Date.now()), 'YouTube image service rate limit is active', 503);
+        if (!isExternalImage && youtubeRateLimitIsActive()) deferRemoteImageRetry(source, Math.max(1_000, youtubeRateLimitUntil - Date.now()), 'YouTube image service rate limit is active', 503);
         else deferRemoteImageRetry(source, 2_000, 'image fetch capacity is temporarily full', 503);
       }
       return false;
@@ -2507,14 +2918,14 @@ async function cacheRemoteImage(source) {
           return false;
         }
         current = new URL(location, current);
-        if (!isAllowedYoutubeImageSource(current.href) && !isAllowedXImageSource(current.href)) {
+        if (!isAllowedYoutubeImageSource(current.href) && !isAllowedExternalImageSource(current.href)) {
           deferRemoteImageRetry(source, 60_000, `upstream image redirected to an unapproved host (${current.hostname})`, 502);
           return false;
         }
       }
       if (response.status === 429) {
         await response.body?.cancel().catch(() => {});
-        if (isXImage) {
+        if (isExternalImage) {
           const retrySeconds = Number(response.headers.get('retry-after'));
           deferRemoteImageRetry(source, Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds * 1000 : 15 * 60_000, `upstream image returned HTTP 429 for ${new URL(source).hostname}`, 503);
         } else {
@@ -2546,6 +2957,7 @@ async function cacheRemoteImage(source) {
       database.prepare('INSERT OR REPLACE INTO cached_images (image_key, source_url, content_type, cached_at) VALUES (?, ?, ?, ?)')
         .run(key, source, contentType.split(';')[0], new Date().toISOString());
       remoteImageRetryAfter.delete(source);
+      deleteRemoteImageNotFound.run(source);
       return true;
     } catch (error) {
       const message = String(error?.message || error || 'unknown network error').replace(/[\r\n]+/g, ' ').slice(0, 180);
@@ -2713,15 +3125,23 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
     }
     const durationRows = database.prepare(`SELECT v.video_id AS id, v.url FROM videos v
       LEFT JOIN video_duration_lookups l ON l.video_id = v.video_id
+      LEFT JOIN video_source_availability a ON a.video_id = v.video_id
       WHERE trim(v.duration) = '' AND (l.status IS NULL OR l.status IN ('pending', 'running')
         OR l.status = 'ready'
         OR EXISTS (SELECT 1 FROM downloads d WHERE d.video_id = v.video_id AND d.status = 'ready')
         OR EXISTS (SELECT 1 FROM video_progress p WHERE p.video_id = v.video_id AND p.duration > 0))
-      ORDER BY v.last_seen DESC`).all();
+        AND (a.status IS NULL OR (a.status NOT IN ('private', 'removed')
+          AND (a.status <> 'unavailable' OR a.next_check_at = '' OR a.next_check_at <= ?)))
+      ORDER BY v.last_seen DESC`).all(new Date().toISOString());
     offlinePreparation = { status: 'running', phase: 'video lengths', completed: 0, total: durationRows.length, message: 'Preparing video lengths…' };
     let durationWarning = '';
     for (const video of durationRows) {
       if (runId !== offlinePreparationRun) return;
+      if (isYouTubeSourceUnavailable(video.id)) {
+        offlinePreparation.completed += 1;
+        offlinePreparation.current = offlinePreparation.completed;
+        continue;
+      }
       const currentLengthIndex = Math.min(offlinePreparation.completed + 1, offlinePreparation.total);
       offlinePreparation.current = currentLengthIndex;
       offlinePreparation.message = `Preparing video lengths · ${currentLengthIndex}/${offlinePreparation.total}`;
@@ -2773,24 +3193,31 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
     if (runId !== offlinePreparationRun) return;
     const ids = database.prepare("SELECT d.video_id AS id FROM downloads d WHERE d.status = 'ready' ORDER BY d.acquired_at DESC").all().map(row => row.id);
     const subscriptions = database.prepare('SELECT avatar FROM subscriptions WHERE length(avatar) > 0').all().map(row => row.avatar);
-    const videoRows = database.prepare("SELECT video_id AS id, thumbnail, avatar FROM videos WHERE video_id IN (SELECT video_id FROM downloads WHERE status = 'ready')").all();
+    const videoRows = database.prepare("SELECT video_id AS id, thumbnail, avatar FROM videos WHERE video_id IN (SELECT video_id FROM downloads WHERE status = 'ready')").all()
+      .filter(row => !isYouTubeSourceUnavailable(row.id));
     const videoThumbnails = videoRows.map(row => existingVideoThumbnail(row.id)?.sourceUrl || row.thumbnail || `https://i.ytimg.com/vi/${row.id}/hqdefault.jpg`);
     const channelAvatars = videoRows.map(row => row.avatar).filter(Boolean).concat(subscriptions);
     offlinePreparation = { status: 'running', phase: 'comments', completed: 0, total: ids.length, message: 'Preparing comments…' };
-    const commentImages = new Set();
+    const commentImageOwners = new Map();
     let nextVideo = 0;
     const commentWorkers = Array.from({ length: Math.min(3, ids.length) }, async () => {
       while (runId === offlinePreparationRun) {
         const index = nextVideo++;
         if (index >= ids.length) return;
         const id = ids[index];
+        if (isYouTubeSourceUnavailable(id)) {
+          offlinePreparation.completed += 1;
+          continue;
+        }
         const current = database.prepare('SELECT status FROM video_comments WHERE video_id = ?').get(id);
         if (!current || current.status === 'error') beginComments(id);
         const deadline = Date.now() + 95_000;
         while (runId === offlinePreparationRun && commentJobs.has(id) && Date.now() < deadline) await waitForBackground(500);
         if (runId !== offlinePreparationRun) return;
         for (const comment of getComments(id)?.comments || []) {
-          if (comment.authorThumbnail) commentImages.add(comment.authorThumbnail);
+          if (!comment.authorThumbnail) continue;
+          if (!commentImageOwners.has(comment.authorThumbnail)) commentImageOwners.set(comment.authorThumbnail, new Set());
+          commentImageOwners.get(comment.authorThumbnail).add(id);
         }
         offlinePreparation.completed += 1;
       }
@@ -2798,7 +3225,7 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
     await Promise.all(commentWorkers);
     if (runId !== offlinePreparationRun) return;
     const seenImages = new Set();
-    async function cacheImagePhase(phase, sourceImages) {
+    async function cacheImagePhase(phase, sourceImages, stillNeeded = () => true) {
       const shouldSkipPhase = () => phase === 'comment avatars' && skipCommentAvatarPreparation;
       if (shouldSkipPhase()) {
         offlinePreparation = { status: 'running', phase, completed: 0, total: 0, skippedPhases: [phase], message: 'Comment avatar caching is skipped by your setting; continuing preparation.' };
@@ -2815,7 +3242,8 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
         while (runId === offlinePreparationRun && !shouldSkipPhase()) {
           const index = nextImage++;
           if (index >= images.length) return;
-          await cacheRemoteImage(images[index]);
+          const source = images[index];
+          if (stillNeeded(source)) await cacheRemoteImage(source);
           if (runId !== offlinePreparationRun) return;
           offlinePreparation.completed += 1;
         }
@@ -2836,7 +3264,8 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
     }
     await cacheImagePhase('avatars', channelAvatars);
     if (runId !== offlinePreparationRun) return;
-    await cacheImagePhase('comment avatars', [...commentImages]);
+    await cacheImagePhase('comment avatars', [...commentImageOwners.keys()], source =>
+      [...(commentImageOwners.get(source) || [])].some(id => !isYouTubeSourceUnavailable(id)));
     if (runId !== offlinePreparationRun) return;
     const localMetadataPending = reconcileDownloadedMetadata(ids);
     if (!backgroundOnly) {
@@ -3382,8 +3811,13 @@ async function markFreshMediaAcquisition(id) {
   const acquiredAt = new Date().toISOString();
   const expiresAt = autoDeleteEnabled ? expiryFromAcquisition(acquiredAt) : '';
   try {
+    const sourceWasUnavailable = isYouTubeSourceUnavailable(id);
+    recordYouTubeSourceAvailable(id, { confirmedDownload: true });
     database.prepare(`UPDATE downloads SET acquired_at = ?, expires_at = ?, expiry_paused_ms = NULL
       WHERE video_id = ? AND status = 'ready'`).run(acquiredAt, expiresAt, id);
+    if (sourceWasUnavailable) {
+      updateDownloadedMetadata(id, 'pending', 'queued', 'The media was reacquired successfully; refreshing its local metadata.', { attempts: 0, nextAttemptAt: '' });
+    }
     await recordMediaAcquisitionEvent(id);
   } catch (error) { console.warn(`[downloads] Could not refresh acquisition time for ${id}:`, error.message || error); }
 }
@@ -3434,6 +3868,10 @@ function getDownload(id) {
     externalSource: externalMediaSource(id),
     youtubeCooldownUntil: getEnforcedYoutubeDownloadCooldownUntil(),
     mediaExtension: getStoredMediaExtension(id),
+    playableDuringIntegrity: result.status === 'downloading'
+      && job?.downloadCompleteForPlayback === true
+      && Boolean(getStoredMediaPath(id)),
+    integrityQueued: Boolean(job?.integrityQueued),
     integrityChecking: Boolean(job?.integrityChecking),
     integrityProgress: Number.isFinite(job?.integrityProgress) ? job.integrityProgress : null,
     integrityPhase: job?.integrityPhase || ''
@@ -3480,10 +3918,13 @@ function startYoutubeDownloadCooldown() {
   for (const { id } of queued) updatePaused.run(message, updatedAt, id);
 }
 
-function explainDownloadFailure(rawMessage, { external = false } = {}) {
-  const source = external ? 'X' : 'YouTube';
+function explainDownloadFailure(rawMessage, { external = false, provider = '' } = {}) {
+  const source = provider === 'yahoo' ? 'Yahoo Finance' : external ? 'X' : 'YouTube';
   const raw = String(rawMessage || '').replace(/https?:\/\/\S+/g, '').trim();
   const normalized = raw.replace(/^ERROR:\s*/i, '');
+  if (provider === 'yahoo' && /HTTP Error 404|404 Not Found/i.test(raw)) {
+    return { retryable: false, message: 'Yahoo Finance returned HTTP 404 for the saved video stream URL. Reopen the Yahoo video page and use its YourTube control to capture a fresh URL, then choose Retry. You can also dismiss this item.' };
+  }
   if (!external && /this video requires payment to watch|requires a payment|paid content|purchase this video|members[- ]only|only available to (?:paid )?members|requires (?:a )?(?:youtube )?premium|available only with (?:youtube )?premium|included with (?:youtube )?premium/i.test(raw)) {
     return { retryable: false, acquisitionExclusionReason: 'paid-content', message: 'YouTube marks this as paid content; YourTube removed it from acquisition.' };
   }
@@ -3503,7 +3944,7 @@ function explainDownloadFailure(rawMessage, { external = false } = {}) {
     return { retryable: false, message: 'YourTube cannot write this video to its media folder. Check the folder permissions, then choose Retry.' };
   }
   if (/private video|video unavailable|has been removed|video has been deleted|this video is unavailable/i.test(raw)) {
-    return { retryable: false, message: `${source} reports that this media is private, removed, or unavailable. Check that it can still be viewed, then choose Retry.` };
+    return { retryable: false, message: `${source} reports that this video is unavailable. YourTube paused the download and stopped automatic metadata retries; use Retry to check again manually.` };
   }
   if (!external && /members-only|members only|age-restricted|age restricted|sign in to view this video|confirm your age/i.test(raw)) {
     return { retryable: false, message: 'YouTube limits this video to signed-in or age-verified viewers. YourTube does not use browser sign-in credentials; this video needs to be publicly available to the downloader.' };
@@ -3533,13 +3974,19 @@ function explainDownloadFailure(rawMessage, { external = false } = {}) {
 }
 
 function recordDownloadFailure(id, message) {
-  const external = Boolean(externalMediaSource(id));
+  const sourceRecord = externalMediaSource(id);
+  const external = Boolean(sourceRecord);
+  const sourceLabel = sourceRecord?.provider === 'yahoo' ? 'Yahoo Finance' : external ? 'X' : 'YouTube';
   const previous = database.prepare('SELECT attempts FROM download_retry_queue WHERE video_id = ?').get(id);
   const attempts = (previous?.attempts || 0) + 1;
   const now = new Date();
   const requiresSignIn = /sign in to confirm (?:you(?:'|’)re|you are) not a bot|requires a signed-in session|signed-in session is required/i.test(String(message || ''));
   const requiresYoutubeSignInPause = !external && requiresSignIn && downloadProtectionMode !== 'off';
-  const explanation = explainDownloadFailure(message, { external });
+  const sourceFailure = !external ? classifyYouTubeSourceUnavailable(message) : null;
+  if (sourceFailure) recordYouTubeSourceUnavailable(id, sourceFailure);
+  const explanation = sourceFailure
+    ? { retryable: false, message: `${sourceFailure.message} Automatic download and metadata retries are paused; use Retry to check again manually.` }
+    : explainDownloadFailure(message, { external, provider: sourceRecord?.provider || '' });
   const permanentFailure = !explanation.retryable;
   const paused = attempts >= maxDownloadAttempts || requiresYoutubeSignInPause || permanentFailure;
   const pausedOffline = !paused && (offlinePreparationRequested || networkMode === 'offline');
@@ -3548,8 +3995,8 @@ function recordDownloadFailure(id, message) {
     ? requiresYoutubeSignInPause
       ? 'YouTube requires a signed-in session for this video. YourTube keeps browser credentials out of the download backend, so automatic retries are paused.'
       : attempts >= maxDownloadAttempts
-      ? `Paused after ${maxDownloadAttempts} attempts. ${external ? 'X' : 'YouTube'} asked for sign-in; YourTube keeps browser credentials out of the download backend. Choose Retry to try again later.`
-      : `${external ? 'X' : 'YouTube'} asked for sign-in. YourTube does not pass browser credentials to the downloader; this item remains queued for its scheduled retry.`
+      ? `Paused after ${maxDownloadAttempts} attempts. ${sourceLabel} asked for sign-in; YourTube keeps browser credentials out of the download backend. Choose Retry to try again later.`
+      : `${sourceLabel} asked for sign-in. YourTube does not pass browser credentials to the downloader; this item remains queued for its scheduled retry.`
     : permanentFailure
     ? explanation.message
     : attempts >= maxDownloadAttempts
@@ -3758,6 +4205,17 @@ function getComments(id) {
   return { status: row.status, comments, message: row.message, updatedAt: row.updatedAt, channel, channelStatus };
 }
 
+function localizeUnavailableSourceComments(id, payload) {
+  if (!payload || !isYouTubeSourceUnavailable(id)) return payload;
+  return {
+    ...payload,
+    comments: (Array.isArray(payload.comments) ? payload.comments : []).map(comment => {
+      const cached = comment.authorThumbnail ? existingCachedImage(comment.authorThumbnail) : null;
+      return { ...comment, authorThumbnail: cached ? `/api/images/${cached.key}` : '' };
+    })
+  };
+}
+
 function commentsNeedThreadRefresh(cached) {
   const comments = Array.isArray(cached?.comments) ? cached.comments : [];
   const message = String(cached?.message || '');
@@ -3893,7 +4351,9 @@ function saveVideoMetadataFromInfo(id, info) {
   if (!info || typeof info !== 'object') return;
   saveVideoPublication(id, info);
   const publication = publicationFromInfo(info);
-  const channel = String(info.channel || info.uploader || '').trim().slice(0, 200);
+  const channel = cleanChannelName(info.channel || info.uploader);
+  const existingChannel = String(database.prepare('SELECT channel FROM videos WHERE video_id = ?').get(id)?.channel || '');
+  const repairRepeatedChannel = existingChannel && cleanChannelName(existingChannel) !== existingChannel ? 1 : 0;
   const channelId = String(info.channel_id || info.uploader_id || '').trim();
   const channelKey = cleanChannelKey(info.channel_url || info.uploader_url || (/^UC[A-Za-z0-9_-]{20,32}$/.test(channelId) ? `channel/${channelId}` : ''));
   const channelUrl = channelKey ? `https://www.youtube.com/${channelKey}` : '';
@@ -3906,14 +4366,14 @@ function saveVideoMetadataFromInfo(id, info) {
   database.prepare(`UPDATE videos SET
     title = CASE WHEN ? <> '' AND (trim(title) = '' OR lower(trim(title)) = lower(video_id)) THEN ? ELSE title END,
     channel = CASE WHEN ? <> '' AND lower(?) NOT IN ('youtube', 'channel unavailable')
-      AND (trim(channel) = '' OR lower(trim(channel)) IN ('youtube', 'channel unavailable')) THEN ? ELSE channel END,
+      AND (trim(channel) = '' OR lower(trim(channel)) IN ('youtube', 'channel unavailable') OR ? = 1) THEN ? ELSE channel END,
     channel_key = CASE WHEN trim(channel_key) = '' AND ? <> '' THEN ? ELSE channel_key END,
     channel_url = CASE WHEN trim(channel_url) = '' AND ? <> '' THEN ? ELSE channel_url END,
     thumbnail = CASE WHEN trim(thumbnail) = '' AND ? <> '' THEN ? ELSE thumbnail END,
     avatar = CASE WHEN trim(avatar) = '' AND ? <> '' THEN ? ELSE avatar END,
     duration = CASE WHEN ? <> '' AND (trim(duration) = '' OR upper(trim(duration)) IN ('LIVE', 'UPCOMING') AND ? NOT IN ('LIVE', 'UPCOMING')) THEN ? ELSE duration END
     WHERE video_id = ?`).run(
-      title, title, channel, channel, channel, channelKey, channelKey, channelUrl, channelUrl,
+      title, title, channel, channel, repairRepeatedChannel, channel, channelKey, channelKey, channelUrl, channelUrl,
       thumbnail, thumbnail, avatar, avatar, duration, duration, duration, id
     );
 
@@ -3927,8 +4387,8 @@ function saveVideoMetadataFromInfo(id, info) {
     id: text(info.id || id, 40), title, fulltitle: text(info.fulltitle, 1000), alt_title: text(info.alt_title, 1000),
     description: text(info.description, 20_000), extractor: text(info.extractor, 100), extractor_key: text(info.extractor_key, 100),
     webpage_url: text(info.webpage_url, 2_000), original_url: text(info.original_url, 2_000),
-    uploader: text(info.uploader, 500), uploader_id: text(info.uploader_id, 300), uploader_url: text(info.uploader_url, 2_000),
-    channel: text(info.channel, 500), channel_id: text(info.channel_id, 300), channel_url: text(info.channel_url, 2_000), channel_follower_count: Number(info.channel_follower_count) || null,
+    uploader: text(cleanChannelName(info.uploader), 500), uploader_id: text(info.uploader_id, 300), uploader_url: text(info.uploader_url, 2_000),
+    channel: text(cleanChannelName(info.channel), 500), channel_id: text(info.channel_id, 300), channel_url: text(info.channel_url, 2_000), channel_follower_count: Number(info.channel_follower_count) || null,
     duration_string: text(info.duration_string, 80), upload_date: text(info.upload_date, 40), release_date: text(info.release_date, 40), modified_date: text(info.modified_date, 40),
     publishedAt: publication.publishedAt, publishedAtPrecision: publication.precision, publishedAge: publication.publishedAge,
     live_status: text(info.live_status, 80), availability: text(info.availability, 80), language: text(info.language, 80), license: text(info.license, 200),
@@ -3976,6 +4436,77 @@ function saveVideoMetadataFromInfo(id, info) {
     .run(id, JSON.stringify({ ...previous, ...metadata }), new Date().toISOString());
 }
 
+function watchMetadataFromStored(metadataJson) {
+  let metadata = {};
+  try { metadata = JSON.parse(metadataJson || '{}'); } catch {}
+  const extractor = metadata.extractorFields && typeof metadata.extractorFields === 'object' ? metadata.extractorFields : {};
+  const stringValue = (...values) => {
+    const value = values.find(item => typeof item === 'string' && item.trim());
+    return value ? value.trim().slice(0, 20_000) : '';
+  };
+  const numberValue = (...values) => {
+    const value = values.find(item => item !== null && item !== undefined && item !== '' && Number.isFinite(Number(item)));
+    return value === undefined ? null : Number(value);
+  };
+  const listValue = (...values) => {
+    const value = values.find(item => Array.isArray(item) && item.length);
+    return value ? value.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim().slice(0, 500)).slice(0, 250) : [];
+  };
+  const technical = [
+    ['Resolution', stringValue(extractor.resolution, metadata.resolution) || (numberValue(extractor.width, metadata.width) && numberValue(extractor.height, metadata.height) ? `${numberValue(extractor.width, metadata.width)} × ${numberValue(extractor.height, metadata.height)}` : '')],
+    ['Frame rate', numberValue(extractor.fps, metadata.fps) ? `${numberValue(extractor.fps, metadata.fps)} fps` : ''],
+    ['Aspect ratio', stringValue(extractor.aspect_ratio, metadata.aspect_ratio)],
+    ['Format', stringValue(extractor.format, metadata.format, extractor.format_note, metadata.format_note)],
+    ['Video codec', stringValue(extractor.vcodec, metadata.vcodec)],
+    ['Audio codec', stringValue(extractor.acodec, metadata.acodec)],
+    ['Dynamic range', stringValue(extractor.dynamic_range, metadata.dynamic_range)],
+    ['Estimated source size', numberValue(extractor.filesize, metadata.filesize) || numberValue(extractor.filesize_approx, metadata.filesize_approx)],
+    ['Bitrate', numberValue(extractor.tbr, metadata.tbr) ? `${numberValue(extractor.tbr, metadata.tbr)} kb/s` : '']
+  ].filter(([, value]) => value !== '' && value !== null).map(([label, value]) => ({ label, value }));
+  const externalAcquisition = metadata.externalAcquisition && typeof metadata.externalAcquisition === 'object' ? metadata.externalAcquisition : {};
+  const ageLimit = numberValue(metadata.age_limit, extractor.age_limit);
+  const context = [
+    ['Full title', stringValue(metadata.fulltitle)], ['Alternate title', stringValue(metadata.alt_title)],
+    ['Uploader', stringValue(metadata.uploader, extractor.uploader)],
+    ['Uploaded', stringValue(metadata.upload_date, extractor.upload_date)],
+    ['Released', stringValue(metadata.release_date, extractor.release_date)],
+    ['Last updated', stringValue(metadata.modified_date, extractor.modified_date)],
+    ['Release year', numberValue(metadata.release_year, extractor.release_year)],
+    ['Availability', stringValue(metadata.availability, extractor.availability)],
+    ['Live status', stringValue(metadata.live_status, extractor.live_status)],
+    ['Artist', stringValue(metadata.artist, extractor.artist)], ['Album', stringValue(metadata.album, extractor.album)],
+    ['Track', stringValue(metadata.track, extractor.track)], ['Series', stringValue(metadata.series, extractor.series)],
+    ['Season', numberValue(metadata.season_number, extractor.season_number)],
+    ['Episode', stringValue(metadata.episode, extractor.episode) || numberValue(metadata.episode_number, extractor.episode_number)],
+    ['Language', stringValue(metadata.language, extractor.language)], ['License', stringValue(metadata.license, extractor.license)],
+    ['Age rating', ageLimit === 0 ? 'All ages' : ageLimit]
+  ].filter(([, value]) => value !== '' && value !== null).map(([label, value]) => ({ label, value }));
+  const sourceId = stringValue(externalAcquisition.sourceId);
+  if (sourceId) context.push({ label: 'Original source ID', value: sourceId });
+  const cleanChapters = (Array.isArray(metadata.chapters) ? metadata.chapters : Array.isArray(extractor.chapters) ? extractor.chapters : [])
+    .slice(0, 200).map(chapter => ({ start: Number(chapter?.start_time) || 0, title: String(chapter?.title || '').trim().slice(0, 500) })).filter(chapter => chapter.title);
+  return {
+    description: stringValue(metadata.description, metadata.sourceDescription),
+    categories: listValue(metadata.categories, extractor.categories),
+    tags: listValue(metadata.tags, extractor.tags),
+    sourceViews: numberValue(metadata.view_count, metadata.publicMetrics?.view_count, extractor.view_count),
+    likes: numberValue(metadata.like_count, metadata.publicMetrics?.like_count, extractor.like_count),
+    comments: numberValue(metadata.comment_count, metadata.publicMetrics?.comment_count, extractor.comment_count),
+    channelFollowers: numberValue(metadata.channel_follower_count, extractor.channel_follower_count),
+    capturedAt: stringValue(metadata.capturedAt, metadata.sourceCapturedAt),
+    metadataSource: stringValue(metadata.metadataSource),
+    technical,
+    context,
+    chapters: cleanChapters
+  };
+}
+
+function watchVideoProvenance(videoId) {
+  return database.prepare(`SELECT source_type AS sourceType, source_label AS sourceLabel, source_url AS sourceUrl,
+      first_seen AS firstSeen, last_seen AS lastSeen, observations
+    FROM video_provenance WHERE video_id = ? ORDER BY first_seen, source_type, source_key`).all(videoId);
+}
+
 function saveLocalVideoMetadataSnapshot(id, localAssets = []) {
   const video = database.prepare(`SELECT video_id AS id, url, title, channel, channel_key AS channelKey, channel_url AS channelUrl,
     thumbnail, avatar, duration, meta, kind, section, topic, published_at AS publishedAt,
@@ -4009,6 +4540,176 @@ function setDurationLookup(id, status, message = '', nextAttemptAt = '') {
     ON CONFLICT(video_id) DO UPDATE SET status = excluded.status, message = excluded.message,
       updated_at = excluded.updated_at, next_attempt_at = excluded.next_attempt_at`)
     .run(id, status, String(message).slice(0, 500), new Date().toISOString(), String(nextAttemptAt || ''));
+}
+
+const terminalYouTubeAvailabilityStatuses = new Set(['removed']);
+function youtubeSourceAvailability(id) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || '')) || externalMediaSource(id)) return null;
+  return videoSourceAvailabilityById.get(id) || null;
+}
+
+function isYouTubeSourceUnavailable(id) {
+  return !youtubeSourcePolicy(id, { method: 'public-server' }).allowed;
+}
+
+function youtubeSourcePolicy(id, options = {}) {
+  return youtubeAcquisitionDecision(youtubeSourceAvailability(id), options);
+}
+
+function isYouTubeSourceRemoved(id) {
+  return terminalYouTubeAvailabilityStatuses.has(youtubeSourceAvailability(id)?.status);
+}
+
+function isYouTubeBrowserCaptureAllowed(id, { manual = false } = {}) {
+  return youtubeSourcePolicy(id, { method: 'signed-in-browser', manual }).allowed;
+}
+
+function hasYouTubeBrowserAccess(id) {
+  return youtubeSourceAvailability(id)?.browserStatus === 'accessible';
+}
+
+function classifyYouTubeSourceUnavailable(reason) {
+  return classifyYouTubeSourceFailure(reason);
+}
+
+function classifyYouTubeInfoUnavailable(info) {
+  return classifyYouTubeInfoFailure(info);
+}
+
+function recordYouTubeAvailability(id, status, reason = '') {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || '')) || externalMediaSource(id)) return;
+  const now = new Date().toISOString();
+  const previous = youtubeSourceAvailability(id);
+  const safeReason = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  const confidence = status === 'unavailable' ? 'uncertain' : status === 'available' ? 'observed' : 'explicit';
+  const nextCheckAt = status === 'unavailable'
+    ? new Date(Date.now() + YOUTUBE_SOURCE_RECHECK_COOLDOWN_MS).toISOString()
+    : status === 'private' || status === 'removed' ? 'never' : '';
+  const firstUnavailableAt = ['private', 'removed', 'unavailable'].includes(status)
+    ? (!previous || previous.status === 'available' ? now : previous.firstUnavailableAt || now)
+    : previous?.firstUnavailableAt || '';
+  const firstAvailableAt = status === 'available'
+    ? previous?.firstAvailableAt || now
+    : previous?.firstAvailableAt || '';
+  database.prepare(`INSERT INTO video_source_availability
+    (video_id, provider, status, reason, first_available_at, last_available_at, first_unavailable_at, last_checked_at,
+      confidence, access_method, next_check_at)
+    VALUES (?, 'youtube', ?, ?, ?, ?, ?, ?, ?, 'public-server', ?)
+    ON CONFLICT(video_id) DO UPDATE SET provider = 'youtube', status = excluded.status, reason = excluded.reason,
+      first_available_at = excluded.first_available_at,
+      last_available_at = CASE WHEN excluded.status = 'available' THEN excluded.last_checked_at ELSE video_source_availability.last_available_at END,
+      first_unavailable_at = excluded.first_unavailable_at,
+      last_checked_at = excluded.last_checked_at, confidence = excluded.confidence,
+      access_method = excluded.access_method, next_check_at = excluded.next_check_at`)
+    .run(id, status, safeReason, firstAvailableAt, status === 'available' ? now : previous?.lastAvailableAt || '',
+      firstUnavailableAt, now, confidence, nextCheckAt);
+  videoSourceAvailabilityById.set(id, database.prepare(`SELECT video_id AS videoId, provider, status, reason,
+    first_available_at AS firstAvailableAt, last_available_at AS lastAvailableAt,
+    first_unavailable_at AS firstUnavailableAt, last_checked_at AS lastCheckedAt,
+    confidence, access_method AS accessMethod, next_check_at AS nextCheckAt,
+    browser_status AS browserStatus, browser_reason AS browserReason,
+    browser_checked_at AS browserCheckedAt, browser_attempts AS browserAttempts
+    FROM video_source_availability WHERE video_id = ?`).get(id));
+  if (!previous || previous.status !== status || previous.reason !== safeReason || previous.confidence !== confidence || status === 'unavailable') {
+    recordYouTubeAvailabilityEvent(id, status, safeReason, 'public-server', confidence, now);
+  }
+}
+
+function recordYouTubeAvailabilityEvent(id, status, reason, accessMethod, confidence = '') {
+  const now = new Date().toISOString();
+  database.prepare(`INSERT INTO video_source_availability_events (video_id, provider, status, reason, observed_at, access_method, confidence)
+    VALUES (?, 'youtube', ?, ?, ?, ?, ?)`).run(id, status, String(reason || '').slice(0, 500), now, accessMethod, confidence);
+}
+
+function recordYouTubeSourceAvailable(id, { confirmedDownload = false, confirmedRecheck = false } = {}) {
+  const previous = youtubeSourceAvailability(id);
+  if (!confirmedDownload && !confirmedRecheck && previous?.status === 'removed') return;
+  recordYouTubeAvailability(id, 'available', confirmedDownload
+    ? 'Media was successfully acquired by yt-dlp.'
+    : confirmedRecheck
+      ? 'A manual server-side yt-dlp source recheck successfully retrieved public metadata.'
+      : 'Server-side yt-dlp metadata was successfully retrieved without browser credentials.');
+  if (confirmedRecheck) recordYouTubeAvailabilityEvent(id, 'manual-recheck-complete', 'The public server recheck retrieved metadata.', 'public-server', 'user-requested');
+}
+
+function recordYouTubeBrowserAccess(id, status, reason = '') {
+  let previous = youtubeSourceAvailability(id);
+  if (!['accessible', 'blocked'].includes(status)) return;
+  const now = new Date().toISOString();
+  const safeReason = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  if (!previous) {
+    database.prepare(`INSERT OR IGNORE INTO video_source_availability
+      (video_id, provider, status, reason, first_available_at, last_available_at, first_unavailable_at, last_checked_at,
+        confidence, access_method, next_check_at)
+      VALUES (?, 'youtube', 'unknown', '', '', '', '', ?, 'observed', 'signed-in-browser', '')`).run(id, now);
+    previous = refreshYouTubeAvailability(id);
+  }
+  database.prepare(`UPDATE video_source_availability SET browser_status = ?, browser_reason = ?, browser_checked_at = ? WHERE video_id = ?`)
+    .run(status, safeReason, now, id);
+  refreshYouTubeAvailability(id);
+  database.prepare(`UPDATE video_source_rechecks SET status = ?, updated_at = ?, message = ?
+    WHERE video_id = ? AND status = 'waiting-extension'`)
+    .run(status === 'accessible' ? 'complete' : 'failed', now,
+      status === 'accessible' ? 'The signed-in browser confirmed access.' : safeReason || 'The signed-in browser could not confirm access.', id);
+  if (previous.browserStatus !== status || previous.browserReason !== safeReason) {
+    recordYouTubeAvailabilityEvent(id, `browser-${status}`, safeReason, 'signed-in-browser', 'observed');
+  }
+}
+
+function refreshYouTubeAvailability(id) {
+  const state = database.prepare(`SELECT video_id AS videoId, provider, status, reason,
+    first_available_at AS firstAvailableAt, last_available_at AS lastAvailableAt,
+    first_unavailable_at AS firstUnavailableAt, last_checked_at AS lastCheckedAt,
+    confidence, access_method AS accessMethod, next_check_at AS nextCheckAt,
+    browser_status AS browserStatus, browser_reason AS browserReason,
+    browser_checked_at AS browserCheckedAt, browser_attempts AS browserAttempts
+    FROM video_source_availability WHERE video_id = ?`).get(id);
+  if (state) videoSourceAvailabilityById.set(id, state);
+  return state || null;
+}
+
+function reserveYouTubeBrowserProbe(id) {
+  const now = new Date().toISOString();
+  const result = database.prepare(`UPDATE video_source_availability SET browser_status = 'pending',
+    browser_attempts = browser_attempts + 1, browser_checked_at = ?, browser_reason = ''
+    WHERE video_id = ? AND status IN ('private', 'unavailable') AND browser_attempts < 1 AND browser_status = 'unknown'`)
+    .run(now, id);
+  if (result.changes) refreshYouTubeAvailability(id);
+  return result.changes === 1;
+}
+
+function recordYouTubeSourceUnavailable(id, classification) {
+  if (!classification) return;
+  recordYouTubeAvailability(id, classification.status, classification.message);
+  const commentJob = commentJobs.get(id);
+  if (commentJob) {
+    commentJobs.delete(id);
+    commentJob.kill('SIGTERM');
+  }
+  const channelLookup = channelLookups.get(id);
+  if (channelLookup) {
+    channelLookup.status = 'unavailable';
+    channelLookup.child?.kill('SIGTERM');
+  }
+  const uncertainRetryAt = classification.status === 'unavailable'
+    ? youtubeSourceAvailability(id)?.nextCheckAt || new Date(Date.now() + YOUTUBE_SOURCE_RECHECK_COOLDOWN_MS).toISOString()
+    : '';
+  setDurationLookup(id, 'unavailable', `${classification.message} Automatic public metadata acquisition is paused.`,
+    classification.status === 'unavailable' ? uncertainRetryAt : 'never');
+  const comments = commentsForMetadata(id);
+  if (comments?.status !== 'ready') {
+    saveComments(id, 'unavailable', comments?.comments || [], `${classification.message} Saved comments, if any, are preserved.`);
+  }
+  updateCommentBackfill(id, classification.status === 'unavailable' ? 'retry' : 'skipped', classification.message, uncertainRetryAt);
+  const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(id);
+  if (downloaded) {
+    const attempts = Number(database.prepare('SELECT attempts FROM download_metadata WHERE video_id = ?').get(id)?.attempts) || 0;
+    updateDownloadedMetadata(id, classification.status === 'removed' ? 'source-unavailable' : 'waiting-extension',
+      'source check', classification.message, { attempts, nextAttemptAt: classification.status === 'unavailable' ? uncertainRetryAt : '' });
+  }
+  if (classification.status !== 'removed' && isYouTubeBrowserCaptureAllowed(id)) {
+    queueExtensionMetadataCapture(id, classification.message, { accessProbe: true });
+  }
 }
 
 const ageConfirmationPattern = /sign in to confirm your age|confirm your age|age[- ]restricted/i;
@@ -4061,11 +4762,18 @@ function saveClassifiedDurationFailure(id, classification) {
   }
 }
 
-function queueExtensionMetadataCapture(id, reason = '', { force = false } = {}) {
+function queueExtensionMetadataCapture(id, reason = '', { force = false, accessProbe = false, manual = false } = {}) {
+  if (isYouTubeSourceRemoved(id)) return false;
+  const sourceState = youtubeSourceAvailability(id);
+  if (sourceState && ['private', 'unavailable'].includes(sourceState.status)) {
+    if (!accessProbe && !manual) return false;
+    if (accessProbe && sourceState.browserStatus === 'accessible' && !manual) return false;
+    if (!isYouTubeBrowserCaptureAllowed(id, { manual })) return false;
+  } else if (isYouTubeSourceUnavailable(id) && !manual) return false;
   const savedDuration = database.prepare('SELECT duration FROM videos WHERE video_id = ?').get(id)?.duration || '';
-  if (!force && String(savedDuration).trim() && !/^UPCOMING$/i.test(String(savedDuration).trim())) {
+  if (!force && !accessProbe && String(savedDuration).trim() && !/^UPCOMING$/i.test(String(savedDuration).trim())) {
     setDurationLookup(id, 'ready', 'Video length is already present in the local library.');
-    return;
+    return false;
   }
   const detail = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 220);
   const reasonText = ageConfirmationPattern.test(detail)
@@ -4081,15 +4789,18 @@ function queueExtensionMetadataCapture(id, reason = '', { force = false } = {}) 
         : /enoent|not installed|unavailable/i.test(detail)
           ? 'yt-dlp could not provide metadata.'
           : detail ? `yt-dlp metadata lookup failed: ${detail}` : 'yt-dlp did not provide complete metadata.';
-  const message = `${reasonText} Waiting for the extension to capture rendered details from the signed-in YouTube page.`;
+  const message = accessProbe
+    ? `${reasonText} YourTube paused public server retries and is checking once through the signed-in browser.`
+    : `${reasonText} Waiting for the extension to capture rendered details from the signed-in YouTube page.`;
   const previous = database.prepare('SELECT status, next_attempt_at AS nextAttemptAt FROM video_duration_lookups WHERE video_id = ?').get(id);
-  if (!force && previous?.status === 'unavailable' && previous.nextAttemptAt === 'never') return;
-  if (force || !['extension', 'capturing', 'extension-retry', 'ready'].includes(previous?.status)) {
+  if (!force && !accessProbe && previous?.status === 'unavailable' && previous.nextAttemptAt === 'never') return false;
+  if ((force && manual) || !['extension', 'capturing', 'extension-retry', 'ready'].includes(previous?.status)) {
     database.prepare('UPDATE video_duration_lookups SET extension_attempts = 0 WHERE video_id = ?').run(id);
   }
   setDurationLookup(id, 'extension', message);
   const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(id);
   if (downloaded) updateDownloadedMetadata(id, 'waiting-extension', 'extension capture', message, { nextAttemptAt: '' });
+  return true;
 }
 
 for (const lookup of database.prepare("SELECT video_id AS id, message, updated_at AS updatedAt FROM video_duration_lookups WHERE status IN ('pending', 'unavailable')").all()) {
@@ -4102,7 +4813,11 @@ for (const lookup of database.prepare("SELECT video_id AS id, message, updated_a
   }
 }
 
-function lookupVideoDuration(id, url) {
+function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
+  if (isYouTubeSourceUnavailable(id) && !manualSourceRecheck) {
+    const state = youtubeSourceAvailability(id);
+    return Promise.resolve({ duration: '', blocked: false, terminal: true, sourceUnavailable: true, message: state?.reason || 'YouTube reports this video as unavailable.' });
+  }
   return new Promise(resolve => {
     database.prepare("UPDATE videos SET duration = '' WHERE video_id = ? AND upper(trim(duration)) = 'UPCOMING'").run(id);
     setDurationLookup(id, 'running');
@@ -4121,8 +4836,14 @@ function lookupVideoDuration(id, url) {
     };
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
-      queueExtensionMetadataCapture(id, 'Metadata lookup timed out.');
-      complete({ duration: '', blocked: false, extensionQueued: true });
+      if (manualSourceRecheck) {
+        const message = 'Manual source recheck timed out; automatic metadata acquisition remains paused.';
+        setDurationLookup(id, 'unavailable', message, 'never');
+        complete({ duration: '', blocked: false, terminal: true, sourceUnavailable: true, message });
+      } else {
+        queueExtensionMetadataCapture(id, 'Metadata lookup timed out.');
+        complete({ duration: '', blocked: false, extensionQueued: true });
+      }
     }, 30_000);
     timeout.unref();
     child.stdout.setEncoding('utf8');
@@ -4133,15 +4854,26 @@ function lookupVideoDuration(id, url) {
     });
     child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-2000); });
     child.once('error', error => {
-      queueExtensionMetadataCapture(id, error.code === 'ENOENT' ? 'yt-dlp is unavailable.' : error.message);
-      complete({ duration: '', blocked: false, fatal: error.code === 'ENOENT', extensionQueued: true });
+      if (manualSourceRecheck) {
+        const message = `Manual source recheck could not run: ${error.code === 'ENOENT' ? 'yt-dlp is unavailable.' : error.message}`;
+        setDurationLookup(id, 'unavailable', `${message} Automatic metadata acquisition remains paused.`, 'never');
+        complete({ duration: '', blocked: false, fatal: error.code === 'ENOENT', terminal: true, sourceUnavailable: true, message });
+      } else {
+        queueExtensionMetadataCapture(id, error.code === 'ENOENT' ? 'yt-dlp is unavailable.' : error.message);
+        complete({ duration: '', blocked: false, fatal: error.code === 'ENOENT', extensionQueued: true });
+      }
     });
     child.once('close', code => {
       if (finished) return;
       let info;
       try { if (code === 0 && output.length <= 2_000_000) info = JSON.parse(output.trim()); } catch {}
-      if (info) saveVideoMetadataFromInfo(id, info);
-      const duration = info ? saveVideoDuration(id, info) : '';
+      const infoSourceFailure = classifyYouTubeInfoUnavailable(info);
+      const sourceAvailable = Boolean(info && !infoSourceFailure);
+      if (sourceAvailable) {
+        saveVideoMetadataFromInfo(id, info);
+        recordYouTubeSourceAvailable(id, { confirmedRecheck: manualSourceRecheck });
+      }
+      const duration = sourceAvailable ? saveVideoDuration(id, info) : '';
       const ageRestricted = !duration && ageConfirmationPattern.test(stderr);
       const rateLimited = /HTTP Error 429|too many requests|rate.?limit/i.test(stderr);
       if (rateLimited) reportYouTubeRateLimit('YouTube returned HTTP 429 Too Many Requests during a video-length lookup.');
@@ -4155,11 +4887,23 @@ function lookupVideoDuration(id, url) {
       } else if (duration) setDurationLookup(id, 'ready');
       else if (rateLimited) setDurationLookup(id, 'pending', 'YouTube is rate limiting requests. The length lookup will retry after the Local-mode pause.', new Date(youtubeRateLimitUntil).toISOString());
       else {
+        const sourceUnavailable = infoSourceFailure || classifyYouTubeSourceUnavailable(stderr);
         const classified = classifyDurationFailure(stderr);
-        if (classified) saveClassifiedDurationFailure(id, classified);
+        if (sourceUnavailable) recordYouTubeSourceUnavailable(id, sourceUnavailable);
+        else if (classified) saveClassifiedDurationFailure(id, classified);
+        else if (manualSourceRecheck && !sourceAvailable) {
+          setDurationLookup(id, 'unavailable', 'Manual source recheck could not confirm that this video is publicly available. Automatic metadata acquisition remains paused.', 'never');
+        }
         else queueExtensionMetadataCapture(id, ageRestricted ? stderr : stderr.trim() || 'No duration metadata was returned.');
       }
-      complete({ duration, blocked, ageRestricted, terminal: !duration && classifyDurationFailure(stderr)?.status === 'unavailable', extensionQueued: !duration && !rateLimited && !classifyDurationFailure(stderr) });
+      const sourceUnavailable = infoSourceFailure || !duration && classifyYouTubeSourceUnavailable(stderr);
+      const manualRecheckFailed = manualSourceRecheck && !sourceAvailable && !sourceUnavailable;
+      complete({ duration, blocked, ageRestricted,
+        terminal: Boolean(sourceUnavailable) || manualRecheckFailed || !duration && classifyDurationFailure(stderr)?.status === 'unavailable',
+        sourceUnavailable: Boolean(sourceUnavailable) || manualRecheckFailed,
+        sourceAvailable,
+        message: sourceUnavailable?.message || (manualRecheckFailed ? 'The source could not be confirmed; automatic metadata acquisition remains paused.' : ''),
+        extensionQueued: !manualSourceRecheck && !duration && !rateLimited && !sourceUnavailable && !classifyDurationFailure(stderr) });
     });
   });
 }
@@ -4213,12 +4957,16 @@ function scheduleBackgroundDurationLookup(currentVideoId = '') {
         COALESCE(l.status, '') AS lookupStatus
       FROM videos v
       LEFT JOIN video_duration_lookups l ON l.video_id = v.video_id
+      LEFT JOIN video_source_availability a ON a.video_id = v.video_id
       LEFT JOIN video_progress p ON p.video_id = v.video_id
       LEFT JOIN downloads d ON d.video_id = v.video_id
       WHERE (trim(v.duration) = '' OR l.status = 'upcoming') AND v.video_id <> ?
+        AND (a.status IS NULL OR (a.status NOT IN ('private', 'removed')
+          AND (a.status <> 'unavailable' OR a.next_check_at = '' OR a.next_check_at <= ?)))
         AND (l.video_id IS NULL OR l.status = 'ready'
           OR (l.status = 'pending' AND l.updated_at <= ?)
-          OR (l.status = 'unavailable' AND l.next_attempt_at <> 'never' AND l.updated_at <= ?)
+          OR (l.status = 'unavailable' AND l.next_attempt_at <> 'never' AND l.next_attempt_at <> '' AND l.next_attempt_at <= ?
+            AND (a.status = 'unavailable' OR l.updated_at <= ?))
           OR (l.status = 'upcoming' AND l.next_attempt_at <> '' AND l.next_attempt_at <= ?))
       ORDER BY CASE WHEN l.status = 'upcoming' AND l.next_attempt_at <= ? THEN 0 ELSE 1 END,
         CASE WHEN COALESCE(p.duration, 0) > 0 OR d.status = 'ready' THEN 0 ELSE 1 END,
@@ -4227,7 +4975,7 @@ function scheduleBackgroundDurationLookup(currentVideoId = '') {
           COALESCE((SELECT MAX(ci.added_at) FROM channel_items ci WHERE ci.video_id = v.video_id), ''),
           COALESCE((SELECT MAX(vp.last_seen) FROM video_provisions vp WHERE vp.video_id = v.video_id), '')) DESC
       LIMIT 1
-    `).get(currentVideoId, pendingBefore, unavailableBefore, nowIso, nowIso);
+    `).get(currentVideoId, nowIso, pendingBefore, nowIso, unavailableBefore, nowIso, nowIso);
     if (!candidate) return;
 
     let duration = formatDurationSeconds(candidate.progressDuration);
@@ -4249,7 +4997,7 @@ function scheduleBackgroundDurationLookup(currentVideoId = '') {
 }
 
 function beginChannelLookup(id) {
-  if (serverShuttingDown || channelLookups.get(id)?.status === 'loading' || commentJobs.has(id)) return;
+  if (serverShuttingDown || isYouTubeSourceUnavailable(id) || channelLookups.get(id)?.status === 'loading' || commentJobs.has(id)) return;
   const video = database.prepare('SELECT url, channel FROM videos WHERE video_id = ?').get(id);
   if (!video || video.channel.trim()) return;
   const lookup = { status: 'loading' };
@@ -4257,6 +5005,7 @@ function beginChannelLookup(id) {
   const child = spawnTracked(process.env.YT_DLP_PATH || 'yt-dlp', [
     '--ignore-config', '--no-cookies', '--no-color', '--no-warnings', '--skip-download', '--dump-single-json', video.url
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  lookup.child = child;
   let output = '';
   let stderr = '';
   child.stdout.setEncoding('utf8');
@@ -4279,14 +5028,31 @@ function beginChannelLookup(id) {
   child.on('close', code => {
     clearTimeout(timeout);
     if (lookup.status !== 'loading') return;
+    if (isYouTubeSourceUnavailable(id)) {
+      lookup.status = 'unavailable';
+      return;
+    }
     if (/HTTP Error 429|too many requests|rate.?limit/i.test(stderr)) {
       reportYouTubeRateLimit('YouTube returned HTTP 429 Too Many Requests during a channel lookup.');
+      lookup.status = 'unavailable';
+      return;
+    }
+    const sourceFailure = classifyYouTubeSourceUnavailable(stderr);
+    if (sourceFailure) {
+      recordYouTubeSourceUnavailable(id, sourceFailure);
       lookup.status = 'unavailable';
       return;
     }
     try {
       if (output.length > 2_000_000) throw new Error('Metadata exceeded the size limit.');
       const info = JSON.parse(output.trim());
+      const sourceFailure = classifyYouTubeInfoUnavailable(info);
+      if (sourceFailure) {
+        recordYouTubeSourceUnavailable(id, sourceFailure);
+        lookup.status = 'unavailable';
+        return;
+      }
+      recordYouTubeSourceAvailable(id);
       lookup.status = saveVideoChannel(id, info) ? 'ready' : 'unavailable';
     } catch {
       lookup.status = 'unavailable';
@@ -4296,6 +5062,13 @@ function beginChannelLookup(id) {
 
 function beginComments(id, { preserveExisting = false, refreshThreadStructure = false, backfill = false } = {}) {
   if (serverShuttingDown || commentJobs.has(id)) return;
+  if (isYouTubeSourceUnavailable(id)) {
+    const state = youtubeSourceAvailability(id);
+    const cached = commentsForMetadata(id);
+    if (cached?.status !== 'ready') saveComments(id, 'unavailable', cached?.comments || [], state?.reason || 'YouTube reports this video as unavailable.');
+    updateCommentBackfill(id, 'skipped', state?.reason || 'YouTube reports this video as unavailable.');
+    return;
+  }
   const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(id);
   if (!video) {
     if (backfill) updateCommentBackfill(id, 'skipped', 'The video stub no longer exists.');
@@ -4305,7 +5078,7 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   const finishBackfill = (status, message, delayMs = 0) => {
     if (!backfill) return;
     const nextAttemptAt = delayMs > 0 ? new Date(Date.now() + delayMs).toISOString() : '';
-    updateCommentBackfill(id, status, message, nextAttemptAt);
+    updateCommentBackfill(isYouTubeSourceUnavailable(id) && status === 'retry' ? 'skipped' : status, message, nextAttemptAt);
   };
   const preserveOnError = message => {
     const preservedComments = getComments(id)?.comments || previousComments;
@@ -4336,6 +5109,12 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-3000); });
   const timeout = setTimeout(() => {
     if (!commentJobs.has(id)) return;
+    if (isYouTubeSourceUnavailable(id)) {
+      finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
+      commentJobs.delete(id);
+      child.kill();
+      return;
+    }
     const message = 'Comment lookup timed out before the larger sample finished.';
     preserveOnError(backfill ? message : `${message} Trying the rendered YouTube page through the extension.`);
     if (backfill) finishBackfill('retry', message, 30 * 60_000);
@@ -4346,6 +5125,11 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   timeout.unref();
   child.on('error', error => {
     clearTimeout(timeout);
+    if (isYouTubeSourceUnavailable(id)) {
+      finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
+      commentJobs.delete(id);
+      return;
+    }
     const message = error.code === 'ENOENT' ? 'yt-dlp is unavailable; comments could not be loaded.' : 'Could not start comment lookup.';
     preserveOnError(message);
     if (backfill) finishBackfill('retry', message, 60 * 60_000);
@@ -4355,10 +5139,23 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   child.on('close', code => {
     clearTimeout(timeout);
     if (!commentJobs.has(id)) return;
+    if (isYouTubeSourceUnavailable(id)) {
+      finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
+      commentJobs.delete(id);
+      return;
+    }
     try {
       if (output.length > 24_000_000) throw new Error('Comment data exceeded the size limit.');
       const info = JSON.parse(output.trim());
+      const sourceUnavailable = classifyYouTubeInfoUnavailable(info);
+      if (sourceUnavailable) {
+        recordYouTubeSourceUnavailable(id, sourceUnavailable);
+        finishBackfill('skipped', sourceUnavailable.message);
+        commentJobs.delete(id);
+        return;
+      }
       const fetchedComments = cleanComments(info.comments);
+      recordYouTubeSourceAvailable(id);
       const latestComments = getComments(id)?.comments || [];
       const comments = cleanComments([...fetchedComments, ...latestComments, ...previousComments]);
       saveVideoChannel(id, info);
@@ -4371,6 +5168,18 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
         finishBackfill('retry', 'No updated comments were returned; the previous snapshot was kept.', 60 * 60_000);
       }
     } catch {
+      const sourceUnavailable = classifyYouTubeSourceUnavailable(stderr);
+      if (sourceUnavailable) {
+        recordYouTubeSourceUnavailable(id, sourceUnavailable);
+        finishBackfill('skipped', sourceUnavailable.message);
+        commentJobs.delete(id);
+        return;
+      }
+      if (isYouTubeSourceUnavailable(id)) {
+        finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
+        commentJobs.delete(id);
+        return;
+      }
       const blocked = /comments? (?:are )?disabled|comments? (?:are )?turned off/i.test(stderr);
       const ageRestricted = ageConfirmationPattern.test(stderr);
       const rateLimited = /HTTP Error 429|too many requests|rate.?limit/i.test(stderr);
@@ -4444,6 +5253,10 @@ function runCommentBackfillQueue() {
       if (serverShuttingDown) break;
       if (started >= availableSlots) break;
       if (commentJobs.has(item.id)) continue;
+      if (isYouTubeSourceUnavailable(item.id)) {
+        updateCommentBackfill(item.id, 'skipped', youtubeSourceAvailability(item.id)?.reason || 'YouTube reports this video as unavailable.');
+        continue;
+      }
       if (String(item.commentsMessage || '').includes(commentSnapshotVersion)) {
         updateCommentBackfill(item.id, 'complete', 'This snapshot already has the 1,000-comment capture version.');
         continue;
@@ -4473,6 +5286,20 @@ function runCommentBackfillQueue() {
 }
 
 function updateDownloadedMetadata(id, status, phase, message, { attempts, nextAttemptAt } = {}) {
+  const sourceState = youtubeSourceAvailability(id);
+  if (sourceState?.status === 'removed' && ['pending', 'retry', 'running', 'waiting-extension'].includes(status)) {
+    status = 'source-unavailable';
+    phase = 'source check';
+    message = sourceState.reason || 'YouTube reports this video as unavailable; automatic metadata and comment acquisition is paused.';
+    nextAttemptAt = '';
+  } else if (isYouTubeSourceUnavailable(id) && !hasYouTubeBrowserAccess(id) && ['pending', 'retry', 'running'].includes(status)) {
+    status = sourceState?.status === 'unavailable' && sourceState.nextCheckAt
+      ? 'retry'
+      : 'source-paused';
+    phase = 'source check';
+    message = sourceState?.reason || 'Public metadata checks are paused; saved media and metadata remain available.';
+    nextAttemptAt = status === 'retry' ? sourceState.nextCheckAt : '';
+  }
   const previous = database.prepare('SELECT attempts FROM download_metadata WHERE video_id = ?').get(id);
   const count = Number.isInteger(attempts) ? attempts : Number(previous?.attempts) || 0;
   const retryAt = nextAttemptAt === undefined ? '' : nextAttemptAt;
@@ -4483,7 +5310,94 @@ function updateDownloadedMetadata(id, status, phase, message, { attempts, nextAt
     .run(id, status, phase, count, retryAt, String(message || '').slice(0, 1000), new Date().toISOString());
 }
 
+function queueYouTubeSourceRecheck(id) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || '')) || externalMediaSource(id)) return { queued: false, error: 'A YouTube video ID is required.' };
+  if (!database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) return { queued: false, error: 'This video is no longer in the local library.' };
+  const source = youtubeSourceAvailability(id);
+  const method = source?.status === 'private' ? 'signed-in-browser' : 'public-server';
+  const current = database.prepare("SELECT status FROM video_source_rechecks WHERE video_id = ?").get(id);
+  if (current && ['queued', 'running', 'waiting-extension'].includes(current.status)) return { queued: true, existing: true, message: 'A source recheck is already in progress.' };
+  const now = new Date().toISOString();
+  database.prepare(`INSERT INTO video_source_rechecks (video_id, method, status, attempts, requested_at, updated_at, message)
+    VALUES (?, ?, 'queued', 0, ?, ?, 'Manual source recheck queued.')
+    ON CONFLICT(video_id) DO UPDATE SET method = excluded.method, status = 'queued', attempts = 0,
+      requested_at = excluded.requested_at, updated_at = excluded.updated_at, message = excluded.message`)
+    .run(id, method, now, now);
+  recordYouTubeAvailabilityEvent(id, 'manual-recheck-queued', 'The user requested a source recheck.', method, 'user-requested');
+  const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(id);
+  if (downloaded) updateDownloadedMetadata(id, 'source-rechecking', 'source check', 'Manual source recheck queued; it will run in the background.');
+  else setDurationLookup(id, 'source-recheck-queued', 'Manual source recheck queued; it will run in the background.');
+  return { queued: true, existing: false, method, message: 'Source recheck queued. You can continue using YourTube.' };
+}
+
+let youtubeSourceRecheckWorkerRunning = false;
+async function runYouTubeSourceRechecks() {
+  if (serverShuttingDown || youtubeSourceRecheckWorkerRunning || networkMode !== 'online' || offlinePreparationRequested || connectivityStatus.available === false) return;
+  const job = database.prepare("SELECT video_id AS id, method FROM video_source_rechecks WHERE status = 'queued' ORDER BY requested_at ASC LIMIT 1").get();
+  if (!job) return;
+  youtubeSourceRecheckWorkerRunning = true;
+  const now = new Date().toISOString();
+  database.prepare("UPDATE video_source_rechecks SET status = 'running', attempts = attempts + 1, updated_at = ?, message = 'Checking source access in the background.' WHERE video_id = ? AND status = 'queued'")
+    .run(now, job.id);
+  try {
+    const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(job.id);
+    if (!video) throw new Error('The video stub no longer exists.');
+    if (job.method === 'signed-in-browser') {
+      database.prepare(`UPDATE video_source_availability SET browser_status = 'unknown', browser_reason = '',
+        browser_checked_at = '', browser_attempts = 0 WHERE video_id = ? AND status <> 'removed'`).run(job.id);
+      refreshYouTubeAvailability(job.id);
+      const queued = queueExtensionMetadataCapture(job.id, 'User requested another signed-in browser check.',
+        { force: true, accessProbe: true, manual: true });
+      if (!queued) throw new Error('The signed-in browser capture could not be queued.');
+      database.prepare("UPDATE video_source_rechecks SET status = 'waiting-extension', updated_at = ?, message = 'Waiting for signed-in browser capture.' WHERE video_id = ?")
+        .run(new Date().toISOString(), job.id);
+      recordYouTubeAvailabilityEvent(job.id, 'manual-recheck-dispatched', 'A signed-in browser capture was queued.', 'signed-in-browser', 'user-requested');
+      return;
+    }
+
+    const result = await lookupVideoDuration(job.id, video.url, { manualSourceRecheck: true });
+    const source = youtubeSourceAvailability(job.id);
+    if (result.sourceAvailable) {
+      const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(job.id);
+      if (downloaded) updateDownloadedMetadata(job.id, 'pending', 'queued', 'Public access was confirmed; local metadata refresh queued.', { attempts: 0, nextAttemptAt: '' });
+      database.prepare("UPDATE video_source_rechecks SET status = 'complete', updated_at = ?, message = 'Public server access confirmed.' WHERE video_id = ?")
+        .run(new Date().toISOString(), job.id);
+      recordYouTubeAvailabilityEvent(job.id, 'manual-recheck-complete', 'The public server check confirmed access.', 'public-server', 'user-requested');
+      return;
+    }
+    if (source && ['private', 'unavailable'].includes(source.status) && isYouTubeBrowserCaptureAllowed(job.id, { manual: true })) {
+      database.prepare(`UPDATE video_source_availability SET browser_status = 'unknown', browser_reason = '',
+        browser_checked_at = '', browser_attempts = 0 WHERE video_id = ?`).run(job.id);
+      refreshYouTubeAvailability(job.id);
+      queueExtensionMetadataCapture(job.id, result.message || 'Public server access remains unavailable.',
+        { force: true, accessProbe: true, manual: true });
+      database.prepare("UPDATE video_source_rechecks SET status = 'waiting-extension', updated_at = ?, message = 'Public access remains blocked; waiting for signed-in browser capture.' WHERE video_id = ?")
+        .run(new Date().toISOString(), job.id);
+      recordYouTubeAvailabilityEvent(job.id, 'manual-recheck-dispatched', 'Public access remains blocked; a signed-in browser capture was queued.', 'signed-in-browser', 'user-requested');
+      return;
+    }
+    const message = result.message || 'The public source recheck could not confirm availability.';
+    database.prepare("UPDATE video_source_rechecks SET status = 'failed', updated_at = ?, message = ? WHERE video_id = ?")
+      .run(new Date().toISOString(), message, job.id);
+    recordYouTubeAvailabilityEvent(job.id, 'manual-recheck-failed', message, job.method, 'user-requested');
+    const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(job.id);
+    if (downloaded) updateDownloadedMetadata(job.id, 'source-paused', 'source check', message);
+    else setDurationLookup(job.id, 'unavailable', message, 'never');
+  } catch (error) {
+    const message = String(error?.message || 'The source recheck failed.').slice(0, 500);
+    database.prepare("UPDATE video_source_rechecks SET status = 'failed', updated_at = ?, message = ? WHERE video_id = ?")
+      .run(new Date().toISOString(), message, job.id);
+    recordYouTubeAvailabilityEvent(job.id, 'manual-recheck-failed', message, job.method, 'user-requested');
+    const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(job.id);
+    if (downloaded) updateDownloadedMetadata(job.id, 'source-paused', 'source check', message);
+    else setDurationLookup(job.id, 'unavailable', message, 'never');
+  } finally {
+    youtubeSourceRecheckWorkerRunning = false;
+  }
+}
+
 function queueDownloadedMetadata(id) {
+  if (isYouTubeSourceUnavailable(id) && !hasYouTubeBrowserAccess(id)) return;
   const now = new Date().toISOString();
   database.prepare(`INSERT OR IGNORE INTO download_metadata (video_id, status, phase, attempts, next_attempt_at, message, updated_at)
     VALUES (?, 'pending', 'queued', 0, '', 'Preparing local metadata for this media.', ?)`)
@@ -4491,6 +5405,7 @@ function queueDownloadedMetadata(id) {
 }
 
 function markDownloadedMetadataDirty(id) {
+  if (isYouTubeSourceUnavailable(id)) return;
   const current = database.prepare('SELECT status FROM download_metadata WHERE video_id = ?').get(id);
   if (current?.status === 'ready') updateDownloadedMetadata(id, 'pending', 'queued', 'Video comments changed; refreshing locally stored assets.', { attempts: 0, nextAttemptAt: '' });
 }
@@ -4510,7 +5425,9 @@ function metadataThumbnailCandidates(video) {
   try { storedMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
   const variants = Array.isArray(storedMetadata.thumbnails) ? storedMetadata.thumbnails.map(item => item?.url) : [];
   const defaults = !isExternal && /^[A-Za-z0-9_-]{11}$/.test(id)
-    ? [`https://i.ytimg.com/vi/${id}/hqdefault.jpg`, `https://i.ytimg.com/vi/${id}/mqdefault.jpg`, `https://i.ytimg.com/vi/${id}/sddefault.jpg`]
+    ? [`https://i.ytimg.com/vi/${id}/hqdefault.jpg`, `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+      `https://i.ytimg.com/vi/${id}/sddefault.jpg`, `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
+      `https://i.ytimg.com/vi/${id}/default.jpg`]
     : [];
   return [...new Set([video?.thumbnail, storedMetadata.thumbnail, ...variants, ...defaults].filter(value => typeof value === 'string' && value.startsWith('https://')))];
 }
@@ -4526,6 +5443,7 @@ async function cacheNextViewedStubThumbnail() {
       AND NOT EXISTS (SELECT 1 FROM cached_images ci WHERE ci.source_url = v.thumbnail)
     ORDER BY w.view_count DESC, w.updated_at DESC, v.video_id LIMIT 250`).all();
   for (const video of rows) {
+    if (isYouTubeSourceUnavailable(video.id)) continue;
     if ((viewedThumbnailRetryAt.get(video.id) || 0) > now) continue;
     const candidates = metadataThumbnailCandidates(video);
     const cached = candidates.find(source => existingCachedImage(source));
@@ -4536,11 +5454,16 @@ async function cacheNextViewedStubThumbnail() {
       continue;
     }
     for (const source of candidates) {
+      if (remoteImageIsPermanentlyUnavailable(source)) continue;
       if (!await cacheRemoteImage(source)) continue;
       rememberVideoThumbnail(video.id, source);
       if (video.thumbnail !== source) database.prepare('UPDATE videos SET thumbnail = ? WHERE video_id = ?').run(source, video.id);
       viewedThumbnailRetryAt.delete(video.id);
       return true;
+    }
+    if (candidates.length && candidates.every(remoteImageIsPermanentlyUnavailable)) {
+      viewedThumbnailRetryAt.set(video.id, now + remoteImageNotFoundRetryMs);
+      continue;
     }
     viewedThumbnailRetryAt.set(video.id, now + 15 * 60_000);
     return false;
@@ -4560,15 +5483,17 @@ function downloadedMetadataGaps(id) {
   if (!external && (!duration || /^(LIVE|UPCOMING)$/i.test(duration))) gaps.push('video length');
   const comments = commentsForMetadata(id);
   if (!external && (!comments || comments.status !== 'ready')) gaps.push('comments');
+  const thumbnailCandidates = metadataThumbnailCandidates(video);
+  const thumbnailUnavailable = thumbnailCandidates.length > 0 && thumbnailCandidates.every(remoteImageIsPermanentlyUnavailable);
   let thumbnailAsset = existingVideoThumbnail(id);
   if (!thumbnailAsset) {
-    const source = metadataThumbnailCandidates(video).find(candidate => existingCachedImage(candidate));
+    const source = thumbnailCandidates.find(candidate => existingCachedImage(candidate));
     if (source) thumbnailAsset = rememberVideoThumbnail(id, source);
   }
-  if (!thumbnailAsset && !external) gaps.push('thumbnail');
+  if (!thumbnailAsset && !thumbnailUnavailable && !external) gaps.push('thumbnail');
   const commentImages = comments?.comments?.map(comment => comment.authorThumbnail).filter(Boolean) || [];
   for (const source of [video.avatar, ...commentImages].filter(Boolean)) {
-    if (!external && !existingCachedImage(source)) gaps.push(source === video.avatar ? 'channel avatar' : 'commenter avatar');
+    if (!external && !existingCachedImage(source) && !remoteImageIsPermanentlyUnavailable(source)) gaps.push(source === video.avatar ? 'channel avatar' : 'commenter avatar');
   }
   let storedMetadata = {};
   let localAssets = [];
@@ -4625,30 +5550,45 @@ async function waitForComments(id, timeoutMs = 100_000) {
 
 async function ensureDownloadedMetadata(id, reportPhase) {
   const external = externalMediaSource(id);
+  const externalLabel = external?.provider === 'yahoo' ? 'Yahoo' : 'X';
+  const assertSourceStillAvailable = () => {
+    if (!external && isYouTubeSourceUnavailable(id) && !hasYouTubeBrowserAccess(id)) {
+      throw new Error(youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
+    }
+  };
+  const reportMetadataPhase = async (phase, message) => {
+    assertSourceStillAvailable();
+    await reportPhase(phase, message);
+    assertSourceStillAvailable();
+  };
   const mediaPath = getStoredMediaPath(id);
   if (!mediaPath) throw new Error('The downloaded media file is missing.');
   let video = database.prepare(`SELECT video_id AS id, url, title, channel, channel_key AS channelKey, channel_url AS channelUrl,
     thumbnail, avatar, duration, meta, kind, section, topic FROM videos WHERE video_id = ?`).get(id);
   if (!video) throw new Error('The video metadata row is missing.');
+  if (isYouTubeSourceUnavailable(id) && !hasYouTubeBrowserAccess(id)) {
+    throw new Error(youtubeSourceAvailability(id)?.reason || 'Public metadata checks are paused until the signed-in browser probe completes.');
+  }
 
   if (external && externalMetadataNeedsRefresh(id)) {
-    await reportPhase('source details', 'Reading X title, creator, and media details…');
+    await reportMetadataPhase('source details', `Reading ${externalLabel} title, creator, and media details…`);
     const info = await readExternalMetadataJson(id);
-    if (!persistExternalInfoJson(id, info)) throw new Error('yt-dlp returned no usable X metadata; it will retry later.');
+    if (!persistExternalInfoJson(id, info)) throw new Error(`yt-dlp returned no usable ${externalLabel} metadata; it will retry later.`);
     video = database.prepare(`SELECT video_id AS id, url, title, channel, channel_key AS channelKey, channel_url AS channelUrl,
       thumbnail, avatar, duration, meta, kind, section, topic FROM videos WHERE video_id = ?`).get(id);
   }
 
   const channelMissing = !String(video.channel || '').trim() || /^(youtube|channel unavailable)$/i.test(String(video.channel || '').trim());
-  if (!external && channelMissing && networkMode === 'online' && !offlinePreparationRequested) {
+  if (!external && !isYouTubeSourceUnavailable(id) && channelMissing && networkMode === 'online' && !offlinePreparationRequested) {
     queueExtensionMetadataCapture(id, 'The channel name is missing from local metadata.', { force: true });
     throw new Error('Channel name is missing; requesting rendered details from the signed-in YouTube page.');
   }
 
-  await reportPhase('video length', 'Checking the saved video length…');
+  await reportMetadataPhase('video length', 'Checking the saved video length…');
   if (!video.duration || /^(LIVE|UPCOMING)$/i.test(String(video.duration).trim())) {
     const playbackDuration = database.prepare('SELECT duration FROM video_progress WHERE video_id = ?').get(id)?.duration;
     const localDuration = await probeLocalDuration(id) || formatDurationSeconds(playbackDuration);
+    assertSourceStillAvailable();
     if (localDuration) {
       database.prepare(`UPDATE videos SET duration = ? WHERE video_id = ? AND (trim(duration) = '' OR upper(trim(duration)) IN ('LIVE', 'UPCOMING'))`).run(localDuration, id);
     } else if (external) {
@@ -4658,12 +5598,13 @@ async function ensureDownloadedMetadata(id, reportPhase) {
 
   let comments = commentsForMetadata(id);
   if (!external) {
-    await reportPhase('comments', 'Storing comments and commenter details…');
-    if (!comments || comments.status !== 'ready') {
+    await reportMetadataPhase('comments', 'Storing comments and commenter details…');
+    if ((!comments || comments.status !== 'ready') && !isYouTubeSourceUnavailable(id)) {
       if (!commentJobs.has(id)) beginComments(id);
       comments = await waitForComments(id);
+      assertSourceStillAvailable();
     }
-    if (!comments || comments.status !== 'ready') throw new Error(comments?.message || 'Comments are not stored yet.');
+    if ((!comments || comments.status !== 'ready') && !isYouTubeSourceUnavailable(id)) throw new Error(comments?.message || 'Comments are not stored yet.');
   }
 
   video = database.prepare(`SELECT video_id AS id, url, title, channel, channel_key AS channelKey, channel_url AS channelUrl,
@@ -4681,41 +5622,50 @@ async function ensureDownloadedMetadata(id, reportPhase) {
   const missingVideoDetails = !external && (!String(video.title || '').trim() || !String(video.channel || '').trim() ||
     /^(youtube|channel unavailable)$/i.test(String(video.channel || '').trim()) || !video.thumbnail ||
     !video.duration || /^(LIVE|UPCOMING)$/i.test(String(video.duration).trim()));
-  if (missingVideoDetails && networkMode === 'online' && !offlinePreparationRequested) {
-    await reportPhase('video details', 'Filling missing video details from yt-dlp…');
+  if (missingVideoDetails && !isYouTubeSourceUnavailable(id) && networkMode === 'online' && !offlinePreparationRequested) {
+    await reportMetadataPhase('video details', 'Filling missing video details from yt-dlp…');
     const result = await lookupVideoDuration(id, video.url);
+    if (result.sourceUnavailable) throw new Error(result.message || 'YouTube reports this video as unavailable.');
     if (result.blocked) throw new Error('YouTube temporarily limited metadata lookup; this video will retry later.');
     if (result.fatal) throw new Error('yt-dlp is unavailable; this video will retry when it is available.');
     video = database.prepare(`SELECT video_id AS id, url, title, channel, channel_key AS channelKey, channel_url AS channelUrl,
       thumbnail, avatar, duration, meta, kind, section, topic FROM videos WHERE video_id = ?`).get(id);
   }
 
-  await reportPhase('thumbnails', external ? 'Saving captured X images…' : 'Caching the video thumbnail and channel image…');
+  await reportMetadataPhase('thumbnails', external ? `Saving ${externalLabel} images…` : 'Caching the video thumbnail and channel image…');
   const thumbnailCandidates = metadataThumbnailCandidates(video);
   let localThumbnail = existingVideoThumbnail(id)?.sourceUrl || thumbnailCandidates.find(source => existingCachedImage(source)) || '';
   for (const source of thumbnailCandidates) {
+    assertSourceStillAvailable();
     if (localThumbnail) break;
+    if (remoteImageIsPermanentlyUnavailable(source)) continue;
     if (await cacheRemoteImage(source)) localThumbnail = source;
+    assertSourceStillAvailable();
   }
-  if (!localThumbnail && !external) throw new Error('The video thumbnail could not be stored locally; it will retry later.');
+  const allThumbnailsUnavailable = thumbnailCandidates.length > 0 && thumbnailCandidates.every(remoteImageIsPermanentlyUnavailable);
+  if (!localThumbnail && !external && !allThumbnailsUnavailable) throw new Error('The video thumbnail could not be stored locally; it will retry later.');
   if (localThumbnail) {
     rememberVideoThumbnail(id, localThumbnail);
     if (video.thumbnail !== localThumbnail) database.prepare('UPDATE videos SET thumbnail = ? WHERE video_id = ?').run(localThumbnail, id);
   } else {
-    updateExternalMediaIssues(id, [externalIssue('thumbnail-cache-failed', 'No locally cached thumbnail is available for this X post.', 'The card uses YourTube’s placeholder; capture the post again when X exposes a stable thumbnail.')]);
+    updateExternalMediaIssues(id, [externalIssue('thumbnail-cache-failed', `No locally cached thumbnail is available for this ${externalLabel} video.`, 'The card uses YourTube’s placeholder; revisit the source when it exposes a stable thumbnail.')]);
   }
 
   const imageSources = [video.avatar, ...(comments?.comments || []).map(comment => comment.authorThumbnail)].filter(Boolean);
   const localAssets = localThumbnail ? [{ type: 'thumbnail', sourceUrl: localThumbnail, cacheKey: existingCachedImage(localThumbnail)?.key }] : [];
   for (const source of [...new Set(imageSources)]) {
-    await reportPhase(source === video.avatar ? 'channel avatar' : 'comment avatars', external ? 'Saving captured creator avatar…' : source === video.avatar ? 'Caching the channel avatar…' : 'Caching commenter avatars…');
+    assertSourceStillAvailable();
+    if (remoteImageIsPermanentlyUnavailable(source)) continue;
+    await reportMetadataPhase(source === video.avatar ? 'channel avatar' : 'comment avatars', external ? 'Saving captured creator avatar…' : source === video.avatar ? 'Caching the channel avatar…' : 'Caching commenter avatars…');
     if (!await cacheRemoteImage(source)) {
       if (!external) throw new Error(`An image used by this video's comments or channel could not be stored locally; it will retry later.`);
-      updateExternalMediaIssues(id, [externalIssue('avatar-cache-failed', 'The captured X creator avatar could not be stored locally.', 'The video remains playable; capture the post again if the avatar should be refreshed.')]);
+      updateExternalMediaIssues(id, [externalIssue('avatar-cache-failed', `The captured ${externalLabel} creator image could not be stored locally.`, 'The video remains playable; revisit the source if the creator image should be refreshed.')]);
       continue;
     }
+    assertSourceStillAvailable();
     localAssets.push({ type: source === video.avatar ? 'channel-avatar' : 'commenter-avatar', sourceUrl: source, cacheKey: existingCachedImage(source)?.key });
   }
+  assertSourceStillAvailable();
   saveLocalVideoMetadataSnapshot(id, localAssets);
   const gaps = downloadedMetadataGaps(id);
   if (gaps.length) throw new Error(`Local metadata is incomplete: ${gaps.join(', ')}.`);
@@ -4752,13 +5702,30 @@ async function runDownloadedMetadataQueue() {
   updateDownloadedMetadata(item.id, 'running', 'starting', 'Checking locally stored media metadata…', { attempts, nextAttemptAt: '' });
   try {
     await ensureDownloadedMetadata(item.id, reportPhase);
-    const message = externalMediaSource(item.id)
-      ? 'X source details and available images are stored locally. X replies are not captured by this flow.'
+    const external = externalMediaSource(item.id);
+    const message = external
+      ? `${external.provider === 'yahoo' ? 'Yahoo' : 'X'} source details and available images are stored locally.`
       : 'Video details, comments, and referenced images are stored locally.';
     updateDownloadedMetadata(item.id, 'ready', 'complete', message, { attempts: 0, nextAttemptAt: '' });
   } catch (error) {
     if (serverShuttingDown) {
       updateDownloadedMetadata(item.id, 'pending', 'queued', 'Metadata preparation paused during server shutdown; it will resume after restart.', { attempts, nextAttemptAt: '' });
+      return;
+    }
+    const sourceFailure = classifyYouTubeSourceUnavailable(error.message);
+    if (sourceFailure) recordYouTubeSourceUnavailable(item.id, sourceFailure);
+    if (isYouTubeSourceUnavailable(item.id)) {
+      const state = youtubeSourceAvailability(item.id);
+      const lookupStatus = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id = ?').get(item.id)?.status;
+      if (lookupStatus === 'extension' || lookupStatus === 'capturing' || lookupStatus === 'extension-retry') {
+        updateDownloadedMetadata(item.id, 'waiting-extension', 'extension capture', 'Waiting for the one signed-in browser capture to finish.', { attempts, nextAttemptAt: '' });
+      } else if (state?.status === 'unavailable' && state.nextCheckAt) {
+        updateDownloadedMetadata(item.id, 'retry', 'source check', state.reason || error.message, { attempts, nextAttemptAt: state.nextCheckAt });
+      } else {
+        updateDownloadedMetadata(item.id, state?.status === 'removed' ? 'source-unavailable' : 'source-paused', 'source check',
+          state?.reason || error.message || 'Public source checks are paused; saved media remains available.', { attempts, nextAttemptAt: '' });
+      }
+      console.info(`[download-metadata] ${item.id}: public source work paused; saved metadata and media were preserved.`);
       return;
     }
     const lookupStatus = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id = ?').get(item.id)?.status;
@@ -4804,7 +5771,15 @@ async function beginDownload(id) {
   const video = database.prepare('SELECT url, duration FROM videos WHERE video_id = ?').get(id);
   if (!video) return null;
 
-  const external = Boolean(externalMediaSource(id));
+  const externalSource = externalMediaSource(id);
+  const external = Boolean(externalSource);
+  let downloadUrl = video.url;
+  if (externalSource?.provider === 'yahoo') {
+    try {
+      const storedMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}');
+      downloadUrl = validatedYahooStreamUrl(storedMetadata.sourceContentUrl, externalSource.sourceId) || downloadUrl;
+    } catch {}
+  }
   const allowMp4Fallback = hasFiniteVideoDuration(video.duration);
   const format = external
     ? (ffmpegAvailable ? 'bestvideo+bestaudio/best' : 'best')
@@ -4861,7 +5836,7 @@ async function beginDownload(id) {
       ].flatMap(([label, field]) => ['--print', `before_dl:YT_EXTERNAL_META:${label}:%(${field})j`]),
       '--print', 'before_dl:YT_EXTERNAL_META_DONE:1'
     ] : []),
-    '--merge-output-format', external ? 'mp4' : 'webm/mp4', '--output', outputTemplate, video.url
+    '--merge-output-format', external ? 'mp4' : 'webm/mp4', '--output', outputTemplate, downloadUrl
   ];
   let job;
   try {
@@ -4989,6 +5964,7 @@ async function beginDownload(id) {
           const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(id);
           await finishPartialDownload(id, video?.url || '', job);
         }
+        await markCompletedDownloadPlayableDuringIntegrity(id, job);
         await verifyLocalMediaIntegrity(id, { downloadJob: job });
         saveDownload(id, 'ready', '', 100, 'Ready to play');
         await markFreshMediaAcquisition(id);
@@ -5009,6 +5985,7 @@ async function beginDownload(id) {
     if (job.endRequested) {
       try {
         await finalizePartialWebm(id, { allowLongerAudio: true });
+        await markCompletedDownloadPlayableDuringIntegrity(id, job);
         await verifyLocalMediaIntegrity(id, { downloadJob: job });
         saveDownload(id, 'ready', '', 100, 'Ready to play');
         await markFreshMediaAcquisition(id);
@@ -5072,6 +6049,7 @@ async function beginDownload(id) {
     }
     try {
       if (!getStoredMediaPath(id)) throw new Error('No complete local media file was created.');
+      await markCompletedDownloadPlayableDuringIntegrity(id, job);
       await verifyLocalMediaIntegrity(id, { downloadJob: job });
       saveDownload(id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(id);
@@ -5101,7 +6079,7 @@ async function beginDownload(id) {
         ? `${external ? 'The source' : 'YouTube'} did not offer a compatible media format for this video.`
         : code === 0
           ? 'yt-dlp finished, but no playable WebM or MP4 file was produced.'
-          : lastErrorLine || `This ${external ? 'X media' : 'video'} could not be acquired as a local playable file. It may be unavailable or require unsupported access.`;
+          : lastErrorLine || `This ${external ? (externalMediaSource(id)?.provider === 'yahoo' ? 'Yahoo media' : 'X media') : 'video'} could not be acquired as a local playable file. It may be unavailable or require unsupported access.`;
       saveDownload(id, 'error', message, job.progress, 'Download failed');
       recordDownloadFailure(id, message);
     }
@@ -5111,6 +6089,13 @@ async function beginDownload(id) {
 }
 
 async function serveMedia(request, response, id) {
+  const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
+  const activeJob = jobs.get(id);
+  const provisionalPlayback = download?.status === 'downloading' && activeJob?.downloadCompleteForPlayback === true;
+  if (download?.status !== 'ready' && !provisionalPlayback) {
+    response.writeHead(404).end('Media is not ready for playback');
+    return;
+  }
   const filePath = getStoredMediaPath(id);
   if (!filePath) { response.writeHead(404).end('Media not found'); return; }
   let fileInfo;
@@ -5167,7 +6152,10 @@ async function discardDownloadFiles(id) {
 async function cleanupExpiredMedia() {
   if (!autoDeleteEnabled) return;
   const now = new Date().toISOString();
-  const expired = database.prepare("SELECT video_id AS id, expires_at AS expiresAt FROM downloads WHERE status = 'ready' AND expires_at <> '' AND expires_at <= ? ORDER BY expires_at").all(now);
+  const expired = database.prepare(`SELECT d.video_id AS id, d.expires_at AS expiresAt FROM downloads d
+    WHERE d.status = 'ready' AND d.expires_at <> '' AND d.expires_at <= ?
+      AND NOT EXISTS (SELECT 1 FROM video_preferences pref WHERE pref.video_id = d.video_id AND pref.kept = 1)
+    ORDER BY d.expires_at`).all(now);
   for (const item of expired) {
     if (!autoDeleteEnabled) return;
     if (jobs.has(item.id)) continue;
@@ -5177,7 +6165,8 @@ async function cleanupExpiredMedia() {
     database.exec('BEGIN IMMEDIATE');
     try {
       const savedSetting = database.prepare("SELECT setting_value AS value FROM app_settings WHERE setting_key = 'auto_delete_enabled'").get();
-      const current = database.prepare("SELECT expires_at AS expiresAt FROM downloads WHERE video_id = ? AND status = 'ready'").get(item.id);
+      const current = database.prepare(`SELECT d.expires_at AS expiresAt FROM downloads d WHERE d.video_id = ? AND d.status = 'ready'
+        AND NOT EXISTS (SELECT 1 FROM video_preferences pref WHERE pref.video_id = d.video_id AND pref.kept = 1)`).get(item.id);
       if (savedSetting?.value !== 'true') {
         autoDeleteEnabled = false;
         database.exec('COMMIT');
@@ -5193,7 +6182,8 @@ async function cleanupExpiredMedia() {
         catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
       const deleted = database.prepare(`UPDATE downloads SET status = 'expired', message = 'The local media copy expired; saved video metadata was retained.',
-        progress = 0, stage = 'Expired', updated_at = ? WHERE video_id = ? AND status = 'ready' AND expires_at = ?`)
+        progress = 0, stage = 'Expired', updated_at = ? WHERE video_id = ? AND status = 'ready' AND expires_at = ?
+        AND NOT EXISTS (SELECT 1 FROM video_preferences pref WHERE pref.video_id = downloads.video_id AND pref.kept = 1)`)
         .run(new Date().toISOString(), item.id, item.expiresAt);
       database.exec('COMMIT');
       if (deleted.changes) console.log(`Auto-deleted expired local media ${item.id}; retained its metadata.`);
@@ -5428,6 +6418,7 @@ function resumePendingLiveFinishRecoveries() {
   saveDownload(item.id, 'downloading', '', job.progress, job.stage);
   void finalizePartialWebm(item.id, { allowLongerAudio: true })
     .then(async () => {
+      await markCompletedDownloadPlayableDuringIntegrity(item.id, job);
       await verifyLocalMediaIntegrity(item.id, { downloadJob: job });
       saveDownload(item.id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(item.id);
@@ -5493,6 +6484,7 @@ function resumePendingFinishRecoveries() {
   saveDownload(item.id, 'downloading', '', job.progress, job.stage);
   void finishPartialDownload(item.id, item.url, job)
     .then(async () => {
+      await markCompletedDownloadPlayableDuringIntegrity(item.id, job);
       await verifyLocalMediaIntegrity(item.id, { downloadJob: job });
       saveDownload(item.id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(item.id);
@@ -5562,7 +6554,7 @@ async function getHistoryOverview() {
     const sourceMix = [...sourceTotals.values()].sort((a, b) => b.count - a.count).map(item => ({
       ...item,
       percent: availableFiles.length ? Math.round(item.count * 100 / availableFiles.length) : 0,
-      label: item.provider === 'x' ? 'X / Twitter' : item.provider === 'youtube' ? 'YouTube' : item.provider
+      label: item.provider === 'x' ? 'X / Twitter' : item.provider === 'yahoo' ? 'Yahoo Finance' : item.provider === 'youtube' ? 'YouTube' : item.provider
     }));
 
     let savedComments = 0;
@@ -5885,19 +6877,44 @@ const server = createServer(async (request, response) => {
     const videoId = /^[A-Za-z0-9_-]{11}$/.test(requestedVideoId) && database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(requestedVideoId)
       ? requestedVideoId : '';
     let cached = videoId ? existingVideoThumbnail(videoId) : null;
-    if (!cached && !isAllowedYoutubeImageSource(source)) { response.writeHead(400, { 'cache-control': 'no-store' }).end(); return; }
+    if (!cached && !isAllowedYoutubeImageSource(source) && !isAllowedExternalImageSource(source)) { response.writeHead(400, { 'cache-control': 'no-store' }).end(); return; }
     if (!cached) cached = existingCachedImage(source);
-    if (!cached && !isAllowedXImageSource(source) && youtubeRateLimitIsActive()) {
+    if (!cached && !isAllowedExternalImageSource(source) && youtubeRateLimitIsActive()) {
       const retryAfter = Math.max(1, Math.ceil((youtubeRateLimitUntil - Date.now()) / 1000));
       response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': 'youtube-rate-limit' }).end('YouTube image requests are temporarily paused after rate limiting.');
       return;
     }
     if (!cached && !await cacheRemoteImage(source)) {
-      const retry = remoteImageRetryAfter.get(source);
-      const retryAfter = retry?.retryAt > Date.now() ? Math.max(1, Math.ceil((retry.retryAt - Date.now()) / 1000)) : 2;
-      const reason = retry?.reason || 'image-fetch-unavailable';
-      response.writeHead(retry?.status || 503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': reason.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 120) }).end(reason);
-      return;
+      let retry = remoteImageRetryAfter.get(source);
+      if (videoId && retry?.status === 404) {
+        for (const candidate of metadataThumbnailCandidates({ id: videoId, thumbnail: source })) {
+          if (candidate === source) continue;
+          let alternate = existingCachedImage(candidate);
+          if (!alternate && await cacheRemoteImage(candidate)) alternate = existingCachedImage(candidate);
+          if (!alternate) continue;
+          rememberVideoThumbnail(videoId, candidate);
+          updateVideoThumbnailCanonical.run(candidate, videoId, candidate);
+          cached = existingVideoThumbnail(videoId) || alternate;
+          break;
+        }
+      }
+      if (!cached) {
+        retry = remoteImageRetryAfter.get(source);
+        if (videoId && retry?.status === 404) {
+          try {
+            const placeholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
+            response.writeHead(200, {
+              'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=3600',
+              'content-length': placeholder.length, 'x-yourtube-image-reason': 'thumbnail-unavailable'
+            }).end(placeholder);
+            return;
+          } catch {}
+        }
+        const retryAfter = retry?.retryAt > Date.now() ? Math.max(1, Math.ceil((retry.retryAt - Date.now()) / 1000)) : 2;
+        const reason = retry?.reason || 'image-fetch-unavailable';
+        response.writeHead(retry?.status || 503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': reason.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 120) }).end(reason);
+        return;
+      }
     }
     // Once a video has a canonical local thumbnail, a stale source URL must not
     // trigger another network lookup or replace the image we already saved.
@@ -6142,14 +7159,42 @@ const server = createServer(async (request, response) => {
         v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision,
         v.published_age AS publishedAge, d.acquired_at AS acquiredAt, d.expires_at AS expiresAt,
         COALESCE(w.view_count, 0) AS viewCount, COALESCE(p.current_time, 0) AS currentTime,
-        COALESCE(p.completed, 0) AS completed, pref.updated_at AS likedAt,
+        COALESCE(p.completed, 0) AS completed, pref.liked_at AS likedAt, COALESCE(pref.kept, 0) AS kept,
+        COALESCE(ems.provider, 'youtube') AS sourceProvider,
         CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded, 1 AS liked
       FROM video_preferences pref JOIN videos v ON v.video_id = pref.video_id
       LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
       LEFT JOIN video_views w ON w.video_id = v.video_id
       LEFT JOIN video_progress p ON p.video_id = v.video_id
+      LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
       WHERE pref.liked = 1
-      ORDER BY pref.updated_at DESC, v.last_seen DESC, v.video_id
+      ORDER BY pref.liked_at DESC, v.last_seen DESC, v.video_id
+    `).all();
+    const videos = rows.map(video => {
+      if (!getStoredMediaPath(video.id, video.kind)) video.downloaded = 0;
+      return localizeCachedImages(video);
+    });
+    sendJson(response, 200, videos);
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/kept') {
+    const rows = database.prepare(`
+      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
+        v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.meta, v.kind, v.section, v.topic,
+        v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision,
+        v.published_age AS publishedAge, d.acquired_at AS acquiredAt, '' AS expiresAt,
+        COALESCE(w.view_count, 0) AS viewCount, COALESCE(p.current_time, 0) AS currentTime,
+        COALESCE(p.completed, 0) AS completed, pref.kept_at AS keptAt, COALESCE(pref.liked, 0) AS liked,
+        COALESCE(ems.provider, 'youtube') AS sourceProvider, 1 AS kept,
+        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded
+      FROM video_preferences pref JOIN videos v ON v.video_id = pref.video_id
+      LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
+      LEFT JOIN video_views w ON w.video_id = v.video_id
+      LEFT JOIN video_progress p ON p.video_id = v.video_id
+      LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
+      WHERE pref.kept = 1
+      ORDER BY pref.kept_at DESC, v.last_seen DESC, v.video_id
     `).all();
     const videos = rows.map(video => {
       if (!getStoredMediaPath(video.id, video.kind)) video.downloaded = 0;
@@ -6749,12 +7794,21 @@ const server = createServer(async (request, response) => {
       }
       if (action === 'like') {
         const liked = body.liked === true || body.liked === 1;
-        database.prepare(`INSERT INTO video_preferences (video_id, liked, updated_at) VALUES (?, ?, ?)
-          ON CONFLICT(video_id) DO UPDATE SET liked = excluded.liked, updated_at = excluded.updated_at`).run(videoId, liked ? 1 : 0, now);
+        database.prepare(`INSERT INTO video_preferences (video_id, liked, liked_at, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(video_id) DO UPDATE SET liked = excluded.liked, liked_at = excluded.liked_at, updated_at = excluded.updated_at`)
+          .run(videoId, liked ? 1 : 0, liked ? now : '', now);
         shortsApiCache = null;
         shortsApiCacheExpiresAt = 0;
         invalidateHistoryOverviewCache();
         sendJson(response, 200, { saved: true, action, liked });
+        return;
+      }
+      if (action === 'keep') {
+        const kept = body.kept === true || body.kept === 1;
+        database.prepare(`INSERT INTO video_preferences (video_id, kept, kept_at, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(video_id) DO UPDATE SET kept = excluded.kept, kept_at = excluded.kept_at, updated_at = excluded.updated_at`)
+          .run(videoId, kept ? 1 : 0, kept ? now : '', now);
+        sendJson(response, 200, { saved: true, action, kept });
         return;
       }
       if (action === 'dont-recommend-channel') {
@@ -7331,8 +8385,11 @@ const server = createServer(async (request, response) => {
     const durationLookupActive = Boolean(database.prepare("SELECT 1 FROM video_duration_lookups WHERE status = 'running' LIMIT 1").get());
     const pendingDurations = database.prepare(`SELECT COUNT(*) AS total FROM videos v
       LEFT JOIN video_duration_lookups l ON l.video_id = v.video_id
+      LEFT JOIN video_source_availability a ON a.video_id = v.video_id
       WHERE trim(v.duration) = '' AND (l.video_id IS NULL OR l.status IN ('pending', 'running', 'ready', 'extension', 'capturing', 'extension-retry')
-        OR (l.status = 'unavailable' AND l.next_attempt_at <> 'never' AND l.updated_at <= ?))`).get(new Date(Date.now() - backgroundDurationUnavailableRetryMs).toISOString()).total;
+        OR (l.status = 'unavailable' AND l.next_attempt_at NOT IN ('', 'never') AND l.next_attempt_at <= ?
+          AND (a.status = 'unavailable' OR l.updated_at <= ?)))`)
+      .get(new Date().toISOString(), new Date(Date.now() - backgroundDurationUnavailableRetryMs).toISOString()).total;
     const downloadMetadataCounts = database.prepare(`SELECT COUNT(*) AS total,
       COALESCE(SUM(CASE WHEN m.status = 'ready' THEN 1 ELSE 0 END), 0) AS ready,
       COALESCE(SUM(CASE WHEN m.status = 'running' THEN 1 ELSE 0 END), 0) AS active
@@ -7447,9 +8504,21 @@ const server = createServer(async (request, response) => {
     // Browser captures can pause for a user-solved CAPTCHA or age check.
     // Match the extension's ten-minute grace period before re-queuing the stub.
     const staleBefore = new Date(Date.now() - 10 * 60_000).toISOString();
+    const staleBrowserProbes = database.prepare(`SELECT a.video_id AS id FROM video_source_availability a
+      JOIN video_duration_lookups l ON l.video_id = a.video_id
+      WHERE a.status IN ('private', 'unavailable') AND a.browser_status = 'pending'
+        AND l.status = 'capturing' AND l.updated_at <= ?`).all(staleBefore);
+    for (const item of staleBrowserProbes) {
+      recordYouTubeBrowserAccess(item.id, 'blocked', 'The signed-in browser capture did not finish. Use Retry to start another check.');
+      setDurationLookup(item.id, 'unavailable', 'The one automatic signed-in browser check did not finish.', 'never');
+      updateDownloadedMetadata(item.id, 'source-paused', 'source check', 'The signed-in browser check did not finish. Use Retry to start another check.');
+    }
     database.prepare("UPDATE video_duration_lookups SET status = 'extension-retry', message = 'The extension capture tab did not finish; it will retry automatically.', updated_at = ? WHERE status = 'capturing' AND updated_at <= ?")
       .run(now, staleBefore);
-    const exhausted = database.prepare("SELECT video_id AS id FROM video_duration_lookups WHERE status IN ('extension', 'extension-retry') AND extension_attempts >= 3").all();
+    const exhausted = database.prepare(`SELECT l.video_id AS id FROM video_duration_lookups l
+      WHERE l.status IN ('extension', 'extension-retry') AND l.extension_attempts >= 3
+        AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = l.video_id AND
+          (a.status = 'removed' OR a.status IN ('private', 'unavailable') AND a.browser_status <> 'accessible'))`).all();
     for (const item of exhausted) {
       const message = 'The YouTube page did not provide a video length after three browser attempts. YourTube will retry its metadata lookup later.';
       setDurationLookup(item.id, 'unavailable', message);
@@ -7462,6 +8531,9 @@ const server = createServer(async (request, response) => {
     const job = database.prepare(`SELECT v.video_id AS videoId, v.url, v.title, v.duration
       FROM video_duration_lookups l JOIN videos v ON v.video_id = l.video_id
       WHERE l.extension_attempts < 3 AND (l.status = 'extension' OR (l.status = 'extension-retry' AND l.updated_at <= ?))
+        AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = l.video_id AND
+          (a.status = 'removed' OR a.status IN ('private', 'unavailable') AND
+            (a.browser_status = 'blocked' OR a.browser_attempts >= 1 AND a.browser_status <> 'accessible')))
       ORDER BY CASE l.status WHEN 'extension' THEN 0 ELSE 1 END, l.updated_at ASC LIMIT 1`).get(retryBefore);
     if (!job) {
       sendJson(response, 200, { job: null, mode: reportedNetworkMode() });
@@ -7475,6 +8547,7 @@ const server = createServer(async (request, response) => {
     if (!fields.length) fields.push('duration');
     database.prepare("UPDATE video_duration_lookups SET status = 'capturing', extension_attempts = extension_attempts + 1, message = 'The extension is opening this video in the signed-in YouTube browser to read its rendered metadata.', updated_at = ? WHERE video_id = ? AND status IN ('extension', 'extension-retry')")
       .run(now, job.videoId);
+    if (['private', 'unavailable'].includes(youtubeSourceAvailability(job.videoId)?.status)) reserveYouTubeBrowserProbe(job.videoId);
     sendJson(response, 200, { job: { ...job, fields }, mode: reportedNetworkMode() });
     return;
   }
@@ -7486,6 +8559,9 @@ const server = createServer(async (request, response) => {
       if (!/^[A-Za-z0-9_-]{11}$/.test(id)) { sendJson(response, 400, { error: 'A valid video ID is required.' }); return; }
       const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(id);
       if (!video) { sendJson(response, 404, { error: 'The video stub no longer exists.' }); return; }
+      if (isYouTubeSourceRemoved(id)) {
+        sendJson(response, 409, { error: 'YouTube explicitly reports this source as removed. Use Retry to run a manual source recheck.' }); return;
+      }
       const now = new Date().toISOString();
       const current = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id = ?').get(id);
       if (!current || !['capturing', 'extension', 'extension-retry'].includes(current.status)) {
@@ -7495,12 +8571,32 @@ const server = createServer(async (request, response) => {
       const requestedChannelMissing = requestedFields.has('channel') && !cleanChannelName(parsed.channel);
       const requestedDurationMissing = requestedFields.has('duration') && !(Number(parsed.durationSeconds) > 0 || cleanDurationLabel(parsed.duration));
       const hasPageData = Boolean(parsed.title || parsed.channel || parsed.thumbnail || parsed.avatar || Number(parsed.durationSeconds) > 0 || parsed.commentsCaptured === true || parsed.publishedAt || parsed.publishedAge);
+      if (hasPageData) recordYouTubeBrowserAccess(id, 'accessible', 'The signed-in YouTube page returned rendered video metadata.');
       if (parsed.failed === true && (!hasPageData || requestedChannelMissing || requestedDurationMissing)) {
         const missingField = requestedChannelMissing ? 'channel name' : requestedDurationMissing ? 'video length' : '';
         const defaultMessage = missingField
           ? `YouTube did not expose the requested ${missingField} in the browser page.`
           : 'YouTube did not expose the requested metadata in the browser page.';
         const message = String(parsed.message || defaultMessage).replace(/\s+/g, ' ').slice(0, 400);
+        const sourceFailure = classifyYouTubeSourceUnavailable(message);
+        if (sourceFailure?.status === 'removed') {
+          recordYouTubeSourceUnavailable(id, sourceFailure);
+          sendJson(response, 200, { accepted: true, retry: false, sourceUnavailable: true, message: sourceFailure.message });
+          return;
+        }
+        const publicSourcePaused = isYouTubeSourceUnavailable(id);
+        if (publicSourcePaused) {
+          if (!hasPageData) recordYouTubeBrowserAccess(id, 'blocked', message);
+          const state = youtubeSourceAvailability(id);
+          const retryAt = state?.status === 'unavailable' ? state.nextCheckAt : '';
+          setDurationLookup(id, 'unavailable', message, retryAt || 'never');
+          const downloaded = database.prepare("SELECT 1 FROM downloads WHERE video_id = ? AND status = 'ready'").get(id);
+          if (downloaded) updateDownloadedMetadata(id, retryAt ? 'retry' : 'source-paused', 'source check',
+            'The one signed-in browser check did not provide all requested fields. Use Retry to check again.',
+            { nextAttemptAt: retryAt });
+          sendJson(response, 200, { accepted: true, retry: false, browserAccess: hasPageData ? 'accessible' : 'blocked', message: 'The signed-in browser check did not provide all requested fields. Automatic retries are paused.' });
+          return;
+        }
         const attempts = Number(database.prepare('SELECT extension_attempts AS attempts FROM video_duration_lookups WHERE video_id = ?').get(id)?.attempts) || 0;
         const exhausted = attempts >= 3;
         const retryMessage = exhausted
@@ -7516,7 +8612,7 @@ const server = createServer(async (request, response) => {
       }
 
       const title = String(parsed.title || '').trim().slice(0, 500);
-      const channel = cleanRepeatedLabel(parsed.channel).slice(0, 200);
+      const channel = cleanChannelName(parsed.channel);
       const channelId = String(parsed.channelId || '').trim().slice(0, 100);
       const channelKey = cleanChannelKey(parsed.channelKey || parsed.channelUrl || (/^UC[A-Za-z0-9_-]{20,32}$/.test(channelId) ? `channel/${channelId}` : ''));
       const channelUrl = channelKey ? `https://www.youtube.com/${channelKey}` : '';
@@ -7540,6 +8636,7 @@ const server = createServer(async (request, response) => {
         webpage_url: video.url, extractor: 'youtube-page', extractor_key: 'YoutubePage',
         metadata_source: 'youtube-page', extractorMetadataCaptured: false
       };
+      recordYouTubeBrowserAccess(id, 'accessible', 'The signed-in YouTube page returned rendered video metadata.');
       saveVideoMetadataFromInfo(id, info);
       if (duration) saveVideoDuration(id, { duration: durationSeconds || undefined, duration_string: duration });
       if (Array.isArray(parsed.comments) && parsed.commentsCaptured === true) {
@@ -7620,24 +8717,38 @@ const server = createServer(async (request, response) => {
           FROM download_metadata m JOIN downloads d ON d.video_id = m.video_id
           LEFT JOIN video_duration_lookups l ON l.video_id = m.video_id
           WHERE m.video_id = ? AND d.status = 'ready'`).get(id);
-        if (!row || !['retry', 'waiting-extension'].includes(row.status)) { sendJson(response, 409, { error: 'This local metadata job is no longer retryable.' }); return; }
+        if (!row || !['retry', 'waiting-extension', 'source-unavailable', 'source-paused'].includes(row.status)) { sendJson(response, 409, { error: 'This local metadata job is no longer retryable.' }); return; }
+        if (['source-unavailable', 'source-paused'].includes(row.status)) {
+          const result = queueYouTubeSourceRecheck(id);
+          if (!result.queued) { sendJson(response, 404, { error: result.error || 'The source recheck could not be queued.' }); return; }
+          sendJson(response, 202, result);
+          return;
+        }
         if (row.status === 'waiting-extension' && ['capturing', 'running'].includes(row.durationStatus)) { sendJson(response, 409, { error: 'The extension is already capturing this video metadata.' }); return; }
-        if (row.status === 'waiting-extension') queueExtensionMetadataCapture(id, 'Manual retry requested.', { force: true });
+        if (row.status === 'waiting-extension') queueExtensionMetadataCapture(id, 'Manual retry requested.', { force: true, manual: true });
         else updateDownloadedMetadata(id, 'pending', 'queued', 'Manual retry requested; waiting for the metadata worker.', { attempts: 0, nextAttemptAt: '' });
         sendJson(response, 202, { queued: true, message: 'Local metadata retry queued.' });
         return;
       }
       if (type === 'video-length') {
-        const video = database.prepare('SELECT duration FROM videos WHERE video_id = ?').get(id);
+        const video = database.prepare('SELECT url, duration FROM videos WHERE video_id = ?').get(id);
         const lookup = database.prepare('SELECT status, next_attempt_at AS nextAttemptAt FROM video_duration_lookups WHERE video_id = ?').get(id);
-        if (!video || String(video.duration || '').trim() && !/^UPCOMING$/i.test(String(video.duration).trim()) || ['running', 'capturing', 'ready'].includes(lookup?.status) || lookup?.status === 'unavailable' && lookup.nextAttemptAt === 'never') {
+        const sourceUnavailable = isYouTubeSourceUnavailable(id);
+        if (!video || String(video.duration || '').trim() && !/^UPCOMING$/i.test(String(video.duration).trim()) || ['running', 'capturing', 'ready', 'source-recheck-queued'].includes(lookup?.status) || lookup?.status === 'unavailable' && lookup.nextAttemptAt === 'never' && !sourceUnavailable) {
           sendJson(response, 409, { error: 'This video-length job is no longer retryable.' }); return;
         }
-        queueExtensionMetadataCapture(id, 'Manual video-length retry requested.', { force: true });
+        if (sourceUnavailable || ['private', 'removed', 'unavailable'].includes(youtubeSourceAvailability(id)?.status)) {
+          const result = queueYouTubeSourceRecheck(id);
+          if (!result.queued) { sendJson(response, 404, { error: result.error || 'The source recheck could not be queued.' }); return; }
+          sendJson(response, 202, result);
+          return;
+        }
+        queueExtensionMetadataCapture(id, 'Manual video-length retry requested.', { force: true, manual: true });
         sendJson(response, 202, { queued: true, message: 'Video-length capture queued for the extension.' });
         return;
       }
       if (type === 'comments') {
+        if (isYouTubeSourceUnavailable(id)) { sendJson(response, 409, { error: 'YouTube reports this source as unavailable; comment capture is paused.' }); return; }
         const comments = database.prepare("SELECT status FROM video_comments WHERE video_id = ?").get(id);
         if (comments?.status !== 'error') { sendJson(response, 409, { error: 'This comment job is no longer retryable.' }); return; }
         beginComments(id);
@@ -7645,6 +8756,7 @@ const server = createServer(async (request, response) => {
         return;
       }
       if (type === 'comment-backfill') {
+        if (isYouTubeSourceUnavailable(id)) { sendJson(response, 409, { error: 'YouTube reports this source as unavailable; comment expansion is paused.' }); return; }
         const row = database.prepare("SELECT status FROM comment_backfill_queue WHERE video_id = ?").get(id);
         if (row?.status !== 'retry') { sendJson(response, 409, { error: 'This comment expansion is no longer retryable.' }); return; }
         database.prepare(`UPDATE comment_backfill_queue SET status = 'queued', attempts = 0, next_attempt_at = '',
@@ -7723,7 +8835,7 @@ const server = createServer(async (request, response) => {
       WHERE d.status = 'ready' AND COALESCE(m.status, 'pending') <> 'ready'
       ORDER BY CASE m.status WHEN 'running' THEN 0 WHEN 'retry' THEN 2 ELSE 1 END,
       d.acquired_at DESC`).all()
-      .map(item => ({ ...item, retryAction: item.status === 'retry' || item.status === 'waiting-extension' && ['extension', 'extension-retry', 'unavailable'].includes(item.durationStatus) ? { type: 'downloaded-metadata', id: item.videoId } : null }));
+      .map(item => ({ ...item, retryAction: item.status === 'retry' || item.status === 'source-unavailable' || item.status === 'waiting-extension' && ['extension', 'extension-retry', 'unavailable'].includes(item.durationStatus) ? { type: 'downloaded-metadata', id: item.videoId } : null }));
     const durationRows = database.prepare(`SELECT v.video_id AS videoId, v.title, v.channel,
       CASE l.status WHEN 'extension' THEN 'waiting-extension' WHEN 'capturing' THEN 'capturing' WHEN 'extension-retry' THEN 'retrying' ELSE COALESCE(l.status, 'queued') END AS status,
       l.status AS lookupStatus, l.next_attempt_at AS nextAttemptAt,
@@ -7731,16 +8843,20 @@ const server = createServer(async (request, response) => {
       COALESCE(NULLIF(l.message, ''), 'A local video length has not been saved yet.') AS message,
       l.updated_at AS updatedAt
       FROM videos v LEFT JOIN video_duration_lookups l ON l.video_id = v.video_id
+      LEFT JOIN video_source_availability a ON a.video_id = v.video_id
       WHERE trim(v.duration) = '' AND (l.video_id IS NULL OR l.status IN ('pending', 'running', 'extension', 'capturing', 'extension-retry')
-        OR (l.status = 'unavailable' AND l.next_attempt_at <> 'never' AND l.updated_at <= ?))
+        OR (l.status = 'unavailable' AND l.next_attempt_at NOT IN ('', 'never') AND l.next_attempt_at <= ?
+          AND (a.status = 'unavailable' OR l.updated_at <= ?)))
       ORDER BY CASE l.status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 WHEN 'unavailable' THEN 2 ELSE 3 END,
-        v.last_seen DESC`).all(new Date(Date.now() - backgroundDurationUnavailableRetryMs).toISOString())
+        v.last_seen DESC`).all(new Date().toISOString(), new Date(Date.now() - backgroundDurationUnavailableRetryMs).toISOString())
       .map(item => ({ ...item, retryAction: !item.lookupStatus || ['pending', 'extension', 'extension-retry'].includes(item.lookupStatus) || item.lookupStatus === 'unavailable' && item.nextAttemptAt !== 'never' ? { type: 'video-length', id: item.videoId } : null }));
     const durationLimits = database.prepare(`SELECT v.video_id AS videoId, v.title, v.channel, 'unavailable' AS status,
-      'Video length' AS phase, l.message, l.updated_at AS updatedAt
+      a.status AS sourceAvailabilityStatus, 'Video length' AS phase, l.message, l.updated_at AS updatedAt
       FROM video_duration_lookups l JOIN videos v ON v.video_id = l.video_id
+      LEFT JOIN video_source_availability a ON a.video_id = v.video_id
       WHERE trim(v.duration) = '' AND l.status = 'unavailable' AND l.next_attempt_at = 'never'
-      ORDER BY l.updated_at DESC`).all();
+      ORDER BY l.updated_at DESC`).all()
+      .map(item => ({ ...item, retryAction: ['private', 'removed', 'unavailable'].includes(item.sourceAvailabilityStatus) ? { type: 'video-length', id: item.videoId } : null }));
     const comments = database.prepare(`SELECT c.video_id AS videoId, v.title, v.channel, c.status,
       'Comments' AS phase, c.message, c.updated_at AS updatedAt
       FROM video_comments c JOIN videos v ON v.video_id = c.video_id
@@ -8113,6 +9229,7 @@ const server = createServer(async (request, response) => {
       LEFT JOIN video_progress p ON p.video_id = v.video_id
       LEFT JOIN video_views w ON w.video_id = v.video_id
       WHERE v.video_id <> ? AND v.kind <> 'short' AND d.expires_at > ? AND d.expires_at <= ?
+        AND NOT EXISTS (SELECT 1 FROM video_preferences pref WHERE pref.video_id = v.video_id AND pref.kept = 1)
       ORDER BY d.expires_at ASC LIMIT 12
     `).all(recommendationsMatch[1], new Date().toISOString(), new Date(Date.now() + 60 * 60 * 1000).toISOString()) : [];
     const deletingSoonIds = new Set(deletingSoon.map(video => video.id));
@@ -8172,16 +9289,22 @@ const server = createServer(async (request, response) => {
     const video = database.prepare('SELECT video_id FROM videos WHERE video_id = ?').get(id);
     if (!video) { sendJson(response, 404, { error: 'Video is not in the local feed.' }); return; }
     const cached = getComments(id);
+    const sourceUnavailable = isYouTubeSourceUnavailable(id);
+    if (sourceUnavailable && cached?.status !== 'ready') {
+      const state = youtubeSourceAvailability(id);
+      sendJson(response, 200, localizeUnavailableSourceComments(id, { status: 'unavailable', comments: cached?.comments || [], message: state?.reason || cached?.message || 'YouTube reports this video as unavailable.' }));
+      return;
+    }
     if (networkMode === 'offline' && (!cached || cached.status === 'error')) {
       sendJson(response, 200, { status: 'unavailable', comments: [], message: cached?.message || 'Comments were not cached before Offline mode was enabled.' });
       return;
     }
     if (cached && cached.status !== 'error') {
-      if (networkMode !== 'offline' && commentsNeedThreadRefresh(cached) && !commentJobs.has(id)) {
+      if (!sourceUnavailable && networkMode !== 'offline' && commentsNeedThreadRefresh(cached) && !commentJobs.has(id)) {
         beginComments(id, { preserveExisting: true, refreshThreadStructure: true });
       }
-      if (!cached.channel && networkMode !== 'offline') beginChannelLookup(id);
-      sendJson(response, 200, getComments(id) || cached);
+      if (!sourceUnavailable && !cached.channel && networkMode !== 'offline') beginChannelLookup(id);
+      sendJson(response, 200, localizeUnavailableSourceComments(id, getComments(id) || cached));
       return;
     }
     beginComments(id);
@@ -8199,12 +9322,26 @@ const server = createServer(async (request, response) => {
         return;
       }
       const existing = database.prepare(`SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey,
-          v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration,
-          COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked
-        FROM videos v LEFT JOIN video_views w ON w.video_id = v.video_id
+          v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.topic,
+          vm.metadata_json AS metadataJson,
+          COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
+          COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
+          COALESCE(NULLIF(v.published_age, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge'), '') AS publishedAge,
+          COALESCE(NULLIF(ems.provider, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceProvider'), 'youtube') AS sourceProvider,
+          COALESCE(NULLIF(ems.source_id, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceId'), '') AS sourceId,
+          COALESCE(NULLIF(ems.source_url, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceUrl'), '') AS sourceUrl,
+          d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
+          COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept
+        FROM videos v LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
+        LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
+        LEFT JOIN downloads d ON d.video_id = v.video_id
+        LEFT JOIN video_views w ON w.video_id = v.video_id
         LEFT JOIN video_preferences pref ON pref.video_id = v.video_id WHERE v.video_id = ?`).get(id);
       if (existing) {
-        sendJson(response, 200, existing);
+        existing.details = watchMetadataFromStored(existing.metadataJson);
+        existing.provenance = watchVideoProvenance(id);
+        delete existing.metadataJson;
+        sendJson(response, 200, localizeCachedImages(existing));
         return;
       }
       if (isAcquisitionExcluded(id)) {
@@ -8225,10 +9362,18 @@ const server = createServer(async (request, response) => {
         ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
       recordVideoProvenance(id, null, now, { sourceType: 'direct-id', sourceKey: id, sourceLabel: 'Direct video ID' });
       const video = database.prepare(`SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey,
-          v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration,
-          COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked
+          v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.topic,
+          d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
+          v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
+          COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept
         FROM videos v LEFT JOIN video_views w ON w.video_id = v.video_id
+        LEFT JOIN downloads d ON d.video_id = v.video_id
         LEFT JOIN video_preferences pref ON pref.video_id = v.video_id WHERE v.video_id = ?`).get(id);
+      if (video) {
+        video.sourceProvider = 'youtube';
+        video.details = watchMetadataFromStored('{}');
+        video.provenance = watchVideoProvenance(id);
+      }
       sendJson(response, 201, video);
     } catch (error) {
       const tooLarge = error instanceof RangeError;
@@ -8240,12 +9385,42 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && videoMatch) {
     const video = database.prepare(`
       SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
-        v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.kind, COALESCE(w.view_count, 0) AS viewCount,
-        COALESCE(pref.liked, 0) AS liked
-      FROM videos v LEFT JOIN video_views w ON w.video_id = v.video_id
+        v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.kind, v.topic,
+        vm.metadata_json AS metadataJson,
+        COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
+        COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
+        COALESCE(NULLIF(v.published_age, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge'), '') AS publishedAge,
+        COALESCE(NULLIF(ems.provider, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceProvider'), 'youtube') AS sourceProvider,
+        COALESCE(NULLIF(ems.source_id, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceId'), '') AS sourceId,
+        COALESCE(NULLIF(ems.source_url, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceUrl'), '') AS sourceUrl,
+        d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
+        COALESCE(w.view_count, 0) AS viewCount,
+        COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept
+      FROM videos v LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
+      LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
+      LEFT JOIN downloads d ON d.video_id = v.video_id
+      LEFT JOIN video_views w ON w.video_id = v.video_id
       LEFT JOIN video_preferences pref ON pref.video_id = v.video_id WHERE v.video_id = ?
     `).get(videoMatch[1]);
-    sendJson(response, video ? 200 : 404, video ? localizeCachedImages(video) : { error: 'Video is not in the local feed.' });
+    if (video) {
+      video.details = watchMetadataFromStored(video.metadataJson);
+      video.provenance = watchVideoProvenance(video.id);
+      delete video.metadataJson;
+    }
+    const localizedVideo = video ? localizeCachedImages(video) : null;
+    if (localizedVideo && video.sourceProvider === 'youtube') {
+      const sourceAvailability = localizedVideo.sourceAvailability || youtubeSourceAvailability(video.id);
+      const events = database.prepare(`SELECT status, reason, observed_at AS observedAt, access_method AS accessMethod, confidence
+        FROM video_source_availability_events WHERE video_id = ? ORDER BY observed_at DESC LIMIT 16`).all(video.id);
+      const recheck = database.prepare(`SELECT method, status, attempts, requested_at AS requestedAt, updated_at AS updatedAt, message
+        FROM video_source_rechecks WHERE video_id = ?`).get(video.id) || null;
+      if (sourceAvailability || events.length || recheck) localizedVideo.sourceAvailability = {
+        ...(sourceAvailability || {}),
+        events,
+        recheck
+      };
+    }
+    sendJson(response, video ? 200 : 404, localizedVideo || { error: 'Video is not in the local feed.' });
     return;
   }
 
@@ -8616,6 +9791,52 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  const dismissDownloadMatch = /^\/api\/downloads\/([A-Za-z0-9_-]{11})\/dismiss$/.exec(url.pathname);
+  if (request.method === 'POST' && dismissDownloadMatch) {
+    const id = dismissDownloadMatch[1];
+    if (jobs.has(id) || downloadStartingIds.has(id) || mediaFolderImports.has(id) || mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id)) {
+      sendJson(response, 409, { error: 'This item is active. Pause it before dismissing it from downloads.' });
+      return;
+    }
+    const retry = database.prepare('SELECT status FROM download_retry_queue WHERE video_id = ?').get(id);
+    const dismissibleStatuses = ['pending', 'waiting-live', 'paused', 'paused-offline', 'paused-limit', 'exhausted'];
+    if (!retry || !dismissibleStatuses.includes(retry.status)) {
+      sendJson(response, 404, { error: 'This item is no longer waiting in the download queue.' });
+      return;
+    }
+    const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
+    if (!download) { sendJson(response, 404, { error: 'This download record no longer exists.' }); return; }
+    if (['downloading', 'importing', 'ready'].includes(download.status)) {
+      sendJson(response, 409, { error: 'This item is active or already saved locally.' });
+      return;
+    }
+
+    const localMediaPreserved = Boolean(getStoredMediaPath(id));
+    const now = new Date().toISOString();
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      const removed = database.prepare(`DELETE FROM download_retry_queue WHERE video_id = ?
+        AND status IN ('pending', 'waiting-live', 'paused', 'paused-offline', 'paused-limit', 'exhausted')`).run(id);
+      if (!removed.changes) {
+        database.exec('ROLLBACK');
+        sendJson(response, 409, { error: 'The item started processing before it could be dismissed. Refresh downloads and try again.' });
+        return;
+      }
+      database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+      if (!localMediaPreserved) {
+        database.prepare(`UPDATE downloads SET status = 'discarded', message = 'Removed from the download queue.',
+          progress = 0, stage = 'Dismissed', updated_at = ? WHERE video_id = ? AND status NOT IN ('downloading', 'importing', 'ready')`).run(now, id);
+      }
+      database.exec('COMMIT');
+      sendJson(response, 200, { dismissed: true, id, localMediaPreserved });
+    } catch (error) {
+      try { database.exec('ROLLBACK'); } catch {}
+      console.error(`Could not dismiss queued download ${id}:`, error);
+      sendJson(response, 500, { error: 'This queued download could not be dismissed.' });
+    }
+    return;
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/downloads/delete-group') {
     try {
       const body = await readBody(request);
@@ -8762,7 +9983,15 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/api/downloads') {
     const includeFileStats = url.searchParams.get('includeFileStats') === '1';
     const sourceRows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge, d.acquired_at AS acquiredAt, d.expires_at AS expiresAt, 1 AS downloaded, COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked,
+      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic,
+        COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
+        COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN
+          CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
+        COALESCE(NULLIF(v.published_age, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge'), '') AS publishedAge,
+        COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceCapturedAt'), '') AS sourceCapturedAt,
+        d.acquired_at AS acquiredAt, CASE WHEN COALESCE(pref.kept, 0) = 1 THEN '' ELSE d.expires_at END AS expiresAt,
+        1 AS downloaded, COALESCE(w.view_count, 0) AS viewCount,
+        COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept,
         COALESCE(CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.like_count') AS INTEGER), CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.publicMetrics.like_count') AS INTEGER), 0) AS likeCount,
         COALESCE(p.current_time, 0) AS currentTime, COALESCE(p.completed, 0) AS completed, d.integrity_status AS integrityStatus, d.integrity_checksum AS integrityChecksum, d.integrity_file_size AS fileSizeBytes,
         ta.status AS transcriptionStatus, ta.audio_relative_path AS transcriptionAudioPath,
@@ -8908,16 +10137,23 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'POST' && url.pathname === '/api/external-media' && localExtensionRequest) {
+    let externalProviderLabel = 'X';
     try {
       if (networkMode !== 'online' || offlinePreparationRequested) {
-        sendJson(response, 409, { error: 'X media acquisition is unavailable while YourTube is Offline or switching Offline.', mode: reportedNetworkMode() });
+        sendJson(response, 409, { error: 'External media acquisition is unavailable while YourTube is Offline or switching Offline.', mode: reportedNetworkMode() });
         return;
       }
       if (connectivityStatus.available === false) {
-        sendJson(response, 503, { error: 'YourTube is Online, but the internet connection is unavailable. The X item was not queued.' });
+        sendJson(response, 503, { error: 'YourTube is Online, but the internet connection is unavailable. The external item was not queued.' });
         return;
       }
       const body = await readBody(request, 40_000);
+      externalProviderLabel = body.provider === 'yahoo' ? 'Yahoo' : 'X';
+      if (body.provider === 'yahoo') {
+        const queued = await queueYahooMediaCapture(body);
+        sendJson(response, queued.download.status === 'ready' ? 200 : 202, queued);
+        return;
+      }
       const parsed = parseXStatusUrl(body.sourceUrl);
       if (!parsed) { sendJson(response, 400, { error: 'Open a supported X post containing a video, then use its YourTube download control.' }); return; }
 
@@ -9016,7 +10252,7 @@ const server = createServer(async (request, response) => {
       sendJson(response, download.status === 'ready' ? 200 : 202, { id, provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, issues, download });
     } catch (error) {
       const tooLarge = error instanceof RangeError;
-      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? 'X capture details were too large.' : error.message || 'X media could not be queued.' });
+      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? `${externalProviderLabel} capture details were too large.` : error.message || `${externalProviderLabel} media could not be queued.` });
     }
     return;
   }
@@ -9297,6 +10533,8 @@ const staleCaptureTimer = setInterval(() => {
 staleCaptureTimer.unref();
 const downloadedMetadataTimer = setInterval(() => runDownloadedMetadataQueue().catch(error => console.error('Downloaded metadata preparation:', error)), 5_000);
 downloadedMetadataTimer.unref();
+const youtubeSourceRecheckTimer = setInterval(() => runYouTubeSourceRechecks().catch(error => console.error('YouTube source recheck:', error)), 2_000);
+youtubeSourceRecheckTimer.unref();
 const commentBackfillTimer = setInterval(() => {
   try { runCommentBackfillQueue(); }
   catch (error) { console.error('Historical comment expansion:', error); }
@@ -9330,7 +10568,7 @@ function stopBackgroundWork() {
     saveOfflinePreparationCheckpoint(offlinePreparation);
   }
   for (const timer of [downloadRetryTimer, finishRecoveryTimer, mediaCleanupTimer, mediaFolderPeriodicScanTimer,
-    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, commentBackfillTimer]) {
+    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer]) {
     clearInterval(timer);
   }
   clearTimeout(mediaFolderScanTimer);
@@ -9505,6 +10743,7 @@ server.listen(port, host, () => {
   resumePendingFinishRecoveries();
   setTimeout(() => scheduleBackgroundDurationLookup(), 1500).unref();
   setTimeout(() => runDownloadedMetadataQueue().catch(error => console.error('Downloaded metadata preparation:', error)), 5000).unref();
+  setTimeout(() => runYouTubeSourceRechecks().catch(error => console.error('YouTube source recheck:', error)), 1500).unref();
   if (offlinePreparationRequested && networkMode !== 'offline') {
     setTimeout(() => {
       if (offlinePreparationRequested) prepareOfflineCache().catch(error => console.error('Offline cache preparation:', error));

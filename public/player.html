@@ -176,7 +176,10 @@
       @media (max-width: 760px) { .stage.is-acquiring { min-height: 0; padding: 0; background: transparent; } .acquisition-card { min-height: 0; grid-template-columns: minmax(0, 1fr); border-radius: 14px; } .acquisition-art { aspect-ratio: 16 / 8.2; min-height: 0; } .acquisition-copy { min-height: 320px; padding: 22px; } .acquisition-title { margin-top: 13px; font-size: clamp(19px, 5vw, 26px); } .acquisition-progress { padding-top: 23px; } }
       @media (prefers-reduced-motion: reduce) { .acquisition-art-kicker::before, .acquisition-status.is-retrying::before { animation: none; } .acquisition-queue-button { transition: none; } }
       .player-shell { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 72vh; overflow: hidden; background: #000; color: #fff; outline: none; }
-      .player-shell:fullscreen { width: 100vw; height: 100vh; max-height: none; aspect-ratio: auto; }
+      #stage:fullscreen { display: grid; width: 100vw; height: 100vh; min-height: 0; max-width: none; max-height: none; aspect-ratio: auto; place-items: center; overflow: hidden; border: 0; border-radius: 0; background: #000; box-shadow: none; }
+      #stage:fullscreen .player-shell { width: 100%; height: 100%; max-height: none; aspect-ratio: auto; border-radius: 0; }
+      body.yourtube-shorts-page #stage:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; aspect-ratio: auto; border: 0; border-radius: 0; }
+      body.yourtube-shorts-page #stage:fullscreen .player-shell { width: 100%; height: 100%; max-height: none; aspect-ratio: auto; border-radius: 0; }
       .player-shell video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
       .center-play { position: absolute; z-index: 2; top: 50%; left: 50%; display: grid; width: 68px; height: 68px; place-items: center; transform: translate(-50%, -50%); border: 0; border-radius: 50%; background: #e62117; color: #fff; font-size: 27px; cursor: pointer; box-shadow: 0 2px 14px #0008; }
       .center-play:hover { background: #f12b20; transform: translate(-50%, -50%) scale(1.06); }
@@ -237,6 +240,11 @@
       .active-download-thumb-action svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; }
       .active-download-paused-overlay { position: absolute; inset: 0; display: grid; place-items: center; background: #0009; color: #ddd; font-size: 12px; font-weight: 700; letter-spacing: .08em; }
       .active-download-title { margin: 0 0 3px; overflow: hidden; font-size: 15px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+      .active-download-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+      .active-download-title-row .active-download-title { min-width: 0; flex: 1; margin-bottom: 0; }
+      .active-download-dismiss { flex: none; padding: 4px 10px; border: 1px solid #45464c; border-radius: 999px; background: #191a1e; color: #c5c6cc; font: inherit; font-size: 11px; cursor: pointer; }
+      .active-download-dismiss:hover { border-color: #777981; background: #25262b; color: #fff; }
+      .active-download-dismiss:disabled { opacity: .55; cursor: progress; }
       .active-download-detail { margin-bottom: 9px; color: #aaa; font-size: 12px; }
       .active-download-size { margin: -4px 0 9px; color: #bbb; font-size: 12px; }
       .active-download-progress { height: 7px; overflow: hidden; border-radius: 8px; background: #383838; }
@@ -568,17 +576,78 @@
       }
       @media (prefers-reduced-motion: reduce) { .shorts-rail-button { transition: none; } }
       @media (prefers-reduced-motion: reduce) { .comments-skeleton-line { animation: none; } .comment { transition: none; } }
-      h1 { margin: 18px 0 2px; font-size: 21px; }
-      .channel, .muted { color: #aaa; }
-      .watch-channel-link { color: #aaa; text-decoration: none; }
-      .watch-channel-link:hover { color: #f1f1f1; text-decoration: underline; }
-      .view-count { margin-top: 4px; color: #aaa; font-size: 13px; }
-      .source-origin { display: flex; width: max-content; max-width: 100%; align-items: center; gap: 7px; margin-top: 5px; color: #aeb6c0; font-size: 12px; }
+      .watch-video-details { display: grid; gap: 18px; margin-top: 17px; padding: clamp(17px, 2.2vw, 28px); overflow: hidden; border: 1px solid #ffffff12; border-radius: 18px; background: linear-gradient(145deg, #1b1d21 0%, #15171a 64%, #141518 100%); box-shadow: 0 16px 40px #0003, inset 0 1px #ffffff08; }
+      .watch-video-details[hidden] { display: none !important; }
+      .video-details-kicker { display: flex; align-items: center; gap: 8px; color: #a3a6ad; font-size: 10px; font-weight: 750; letter-spacing: .16em; text-transform: uppercase; }
+      .video-details-kicker::before { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #ff4158; box-shadow: 0 0 12px #ff415866; content: ''; }
+      .video-details-title { margin: 0; color: #f5f4f3; font-size: clamp(22px, 2.15vw, 31px); font-weight: 720; letter-spacing: -.045em; line-height: 1.16; text-wrap: pretty; overflow-wrap: anywhere; }
+      .video-identity-row { display: flex; min-width: 0; align-items: center; gap: 12px; }
+      .video-channel-avatar { display: grid; width: 42px; height: 42px; flex: 0 0 42px; place-items: center; overflow: hidden; border: 1px solid #ffffff20; border-radius: 50%; background: #292c32; color: #d9dbe0; font-size: 13px; font-weight: 750; }
+      .video-channel-avatar img { width: 100%; height: 100%; object-fit: cover; }
+      .video-channel-avatar img[hidden] { display: none !important; }
+      .video-identity-copy { display: grid; min-width: 0; flex: 1 1 auto; gap: 3px; }
+      .video-identity-copy .channel { overflow: hidden; color: #ececef; font-size: 14px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+      .watch-channel-link { color: inherit; text-decoration: none; }
+      .watch-channel-link:hover { color: #fff; text-decoration: underline; text-underline-offset: 3px; }
+      .published-info { margin: 0; color: #9da3ab; font-size: 12px; line-height: 1.4; }
+      .published-info[hidden] { display: none !important; }
+      .source-availability-info { margin: 0; color: #efb0a9; font-size: 12px; line-height: 1.45; }
+      .source-availability-info summary { width: fit-content; max-width: 100%; cursor: pointer; text-underline-offset: 3px; }
+      .source-availability-info summary:hover, .source-availability-info summary:focus-visible { color: #ffd0ca; }
+      .source-availability-events { display: grid; gap: 7px; max-height: 176px; margin: 8px 0 0; padding: 0 0 0 17px; overflow: auto; color: #b9bbc2; }
+      .source-availability-events li { padding-left: 2px; }
+      .source-availability-event-time { color: #858b95; font-size: 11px; }
+      .source-availability-info[hidden] { display: none !important; }
+      .video-preference-actions { display: flex; align-items: center; justify-content: space-between; min-height: 42px; margin: -3px 0 -2px; }
+      .video-preference-actions[hidden] { display: none !important; }
+      .video-preference-pill[hidden] { display: none !important; }
+      .video-preference-pill { display: inline-flex; width: 42px; height: 38px; flex: 0 0 auto; align-items: center; justify-content: flex-start; gap: 0; padding: 0 11px; overflow: hidden; border: 1px solid #ffffff18; border-radius: 999px; background: #202126; color: #c9cbd1; cursor: pointer; transition: width .22s ease, gap .18s ease, border-color .18s ease, background .18s ease, color .18s ease; }
+      .video-preference-pill svg { width: 18px; height: 18px; flex: 0 0 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+      .video-preference-pill-label { max-width: 0; overflow: hidden; opacity: 0; font-size: 12px; font-weight: 680; white-space: nowrap; transition: max-width .22s ease, opacity .16s ease; }
+      .video-preference-pill:hover, .video-preference-pill:focus-visible, .video-preference-pill[aria-pressed="true"] { width: 104px; gap: 8px; }
+      .video-preference-pill:hover .video-preference-pill-label, .video-preference-pill:focus-visible .video-preference-pill-label, .video-preference-pill[aria-pressed="true"] .video-preference-pill-label { max-width: 58px; opacity: 1; }
+      .video-preference-like { border-color: #b84b5838; background: #2a1c20; color: #db7680; }
+      .video-preference-like:hover, .video-preference-like:focus-visible, .video-preference-like[aria-pressed="true"] { border-color: #d95e6a; background: #43242a; color: #ff99a3; }
+      .video-preference-like[aria-pressed="true"] svg { fill: currentColor; }
+      .video-preference-keep { flex-direction: row-reverse; border-color: #3976a338; background: #19232c; color: #7fb4e1; }
+      .video-preference-keep:hover, .video-preference-keep:focus-visible, .video-preference-keep[aria-pressed="true"] { border-color: #538fc1; background: #20374b; color: #a5d4fb; }
+      .video-preference-keep[aria-pressed="true"] svg { fill: currentColor; }
+      .video-preference-pill:disabled { opacity: .62; cursor: progress; }
+      .video-preference-pill:focus-visible { outline: 2px solid #dce8f8; outline-offset: 3px; }
+      .video-details-origin { flex: 0 0 auto; margin-left: auto; }
+      .source-origin { display: flex; width: max-content; max-width: 100%; align-items: center; gap: 7px; margin: 0; color: #aeb6c0; font-size: 12px; }
       .source-origin[hidden] { display: none !important; }
       .source-origin-mark { display: inline-grid; width: 19px; height: 19px; place-items: center; border: 1px solid #ffffff2b; border-radius: 6px; background: #252a30; color: #fff; font-size: 11px; font-weight: 800; }
+      .source-origin-mark.is-youtube { border-color: #ff415855; background: #d92d40; }
       .source-origin a { color: inherit; text-decoration: none; }
       .source-origin a:hover { color: #fff; text-decoration: underline; }
-      body.yourtube-shorts-page #source-origin { display: none !important; }
+      .video-details-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); overflow: hidden; border: 1px solid #ffffff10; border-radius: 13px; background: #ffffff04; }
+      .video-detail-fact { display: grid; min-width: 0; gap: 4px; padding: 11px 14px; border-right: 1px solid #ffffff0d; }
+      .video-detail-fact:last-child { border-right: 0; }
+      .video-detail-fact[hidden] { display: none !important; }
+      .video-detail-label { color: #8e929a; font-size: 10px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+      .video-detail-value { overflow: hidden; color: #e7e7ea; font-size: 14px; font-weight: 680; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+      .video-detail-fact.is-local .video-detail-value { color: #a7d9b4; }
+      .video-description, .video-extra-details { border-top: 1px solid #ffffff10; }
+      .video-description summary, .video-extra-details summary { display: flex; min-height: 42px; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 2px; color: #d9d9dd; font-size: 12px; font-weight: 650; cursor: pointer; list-style: none; }
+      .video-description summary::-webkit-details-marker, .video-extra-details summary::-webkit-details-marker { display: none; }
+      .video-description summary::after, .video-extra-details summary::after { color: #9297a0; content: '⌄'; font-size: 17px; transition: transform .18s ease; }
+      .video-description[open] summary::after, .video-extra-details[open] summary::after { transform: rotate(180deg); }
+      .video-description-copy { max-height: 300px; margin: 0; padding: 0 2px 13px; overflow: auto; color: #afb2b9; font-size: 12px; line-height: 1.65; white-space: pre-line; overflow-wrap: anywhere; scrollbar-width: thin; }
+      .video-metadata-groups { display: grid; gap: 15px; padding: 2px 0 6px; }
+      .video-metadata-group { display: grid; gap: 7px; }
+      .video-metadata-group[hidden] { display: none !important; }
+      .video-metadata-group-title { color: #8f949d; font-size: 10px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
+      .video-metadata-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+      .video-metadata-chip { max-width: 100%; padding: 5px 9px; overflow: hidden; border: 1px solid #ffffff10; border-radius: 999px; background: #ffffff06; color: #c4c6cb; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+      .video-metadata-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; border: 1px solid #ffffff0d; border-radius: 11px; background: #ffffff0d; }
+      .video-metadata-item { display: grid; min-width: 0; gap: 3px; padding: 9px 11px; background: #17191c; }
+      .video-metadata-item[hidden] { display: none !important; }
+      .video-metadata-item span { color: #858a93; font-size: 10px; }
+      .video-metadata-item strong { overflow-wrap: anywhere; color: #d8d9dd; font-size: 11px; font-weight: 600; }
+      body.yourtube-shorts-page #video-details { display: none !important; }
+      @media (max-width: 560px) { .watch-video-details { gap: 14px; margin-top: 12px; padding: 16px 14px; border-radius: 15px; } .video-details-title { font-size: 22px; } .video-channel-avatar { width: 38px; height: 38px; flex-basis: 38px; } .video-identity-row { gap: 10px; flex-wrap: wrap; } .video-details-origin { margin-left: 48px; } .video-details-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .video-detail-fact { padding: 9px 11px; } .video-detail-fact:nth-child(2n) { border-right: 0; } .video-detail-fact:nth-child(n+3) { border-top: 1px solid #ffffff0d; } }
+      @media (prefers-reduced-motion: reduce) { .video-preference-pill, .video-preference-pill-label { transition: none; } }
       .error { max-width: 620px; padding: 0 20px; text-align: center; }
       .error h2 { color: #ff9b9b; }
       .shorts-caught-up { max-width: 420px; padding: 24px; color: #eee; text-align: center; }
@@ -629,7 +698,8 @@
       <a class="watch-nav-link" href="/?view=history"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-history"></use></svg></span><span class="watch-nav-label">History</span></a>
       <a class="watch-nav-link" href="/?view=playlists"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span><span class="watch-nav-label">Playlists</span></a>
       <a class="watch-nav-link" href="/?view=playlists&amp;playlist=watch-later"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-clock"></use></svg></span><span class="watch-nav-label">Watch later</span></a>
-      <a class="watch-nav-link" href="/"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-heart"></use></svg></span><span class="watch-nav-label">Liked videos</span></a>
+      <a class="watch-nav-link" href="/?view=liked"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-heart"></use></svg></span><span class="watch-nav-label">Liked videos</span></a>
+      <a class="watch-nav-link" href="/?view=kept"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-bookmark"></use></svg></span><span class="watch-nav-label">Kept videos</span></a>
       <a class="watch-nav-link" href="/"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-video"></use></svg></span><span class="watch-nav-label">Your videos</span></a>
       <button id="watch-nav-more" class="watch-nav-link watch-nav-more" type="button"><svg class="ui-icon"><use href="#yt-icon-chevron-down"></use></svg><span class="watch-nav-label">Show more</span></button>
       <a id="watch-nav-clips" class="watch-nav-link" href="/" hidden><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-clips"></use></svg></span><span class="watch-nav-label">Clips</span></a>
@@ -653,11 +723,43 @@
     <div class="watch-content">
     <main class="watch-layout">
       <section class="watch-main">
-        <div id="watch-stage" class="watch-only"><div id="stage" class="stage"></div>
-        <h1 id="title"></h1>
-        <div id="channel" class="channel"></div>
-        <div id="source-origin" class="source-origin" hidden><span class="source-origin-mark" aria-label="Source X">𝕏</span><a id="source-origin-link" href="" target="_blank" rel="noreferrer">Original post on X</a></div>
-        <div id="view-count" class="view-count"></div>
+        <div id="watch-stage" class="watch-only">
+        <div id="stage" class="stage"></div>
+        <section id="video-details" class="watch-video-details" aria-labelledby="title" hidden>
+          <div class="video-details-kicker"><span id="video-source-kicker">YouTube</span><span aria-hidden="true">·</span><span>Video details</span></div>
+          <h1 id="title" class="video-details-title"></h1>
+          <div class="video-identity-row">
+            <span id="channel-avatar-wrap" class="video-channel-avatar" aria-hidden="true"><img id="channel-avatar" alt="" hidden /><span id="channel-avatar-initial">YT</span></span>
+            <div class="video-identity-copy"><div id="channel" class="channel"></div><div id="published-info" class="published-info" hidden></div><details id="source-availability-info" class="source-availability-info" hidden><summary id="source-availability-summary"></summary><ol id="source-availability-events" class="source-availability-events"></ol></details></div>
+            <div id="source-origin" class="source-origin video-details-origin" hidden><span class="source-origin-mark" aria-label="Source X">𝕏</span><a id="source-origin-link" href="" target="_blank" rel="noreferrer">Original post</a></div>
+          </div>
+          <div class="video-preference-actions" aria-label="Video preferences">
+            <button id="watch-video-like" class="video-preference-pill video-preference-like" type="button" aria-pressed="false" aria-label="Like this video" title="Like this video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.3 5.8a5.2 5.2 0 0 0-7.4 0L12 6.7l-.9-.9a5.2 5.2 0 0 0-7.4 7.4L12 21l8.3-7.8a5.2 5.2 0 0 0 0-7.4Z"/></svg><span id="watch-video-like-label" class="video-preference-pill-label">Like</span></button>
+            <button id="watch-video-keep" class="video-preference-pill video-preference-keep" type="button" aria-pressed="false" aria-label="Keep this video" title="Keep this video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.75A1.75 1.75 0 0 1 7.75 3h8.5A1.75 1.75 0 0 1 18 4.75V21l-6-4-6 4z"/></svg><span id="watch-video-keep-label" class="video-preference-pill-label">Keep</span></button>
+          </div>
+          <div class="video-details-facts" aria-label="Video facts">
+            <div id="detail-duration-fact" class="video-detail-fact" hidden><span class="video-detail-label">Length</span><strong id="detail-duration" class="video-detail-value"></strong></div>
+            <div id="detail-views-fact" class="video-detail-fact" hidden><span class="video-detail-label">Source views</span><strong id="detail-views" class="video-detail-value"></strong></div>
+            <div id="detail-likes-fact" class="video-detail-fact" hidden><span class="video-detail-label">Likes</span><strong id="detail-likes" class="video-detail-value"></strong></div>
+            <div id="detail-comments-fact" class="video-detail-fact" title="Public comment count reported by the source" hidden><span class="video-detail-label">Public comments</span><strong id="detail-comments" class="video-detail-value"></strong></div>
+            <div class="video-detail-fact is-local"><span class="video-detail-label">YourTube plays</span><strong id="view-count" class="video-detail-value">0</strong></div>
+          </div>
+          <details id="video-description-details" class="video-description" hidden>
+            <summary>Description</summary>
+            <p id="video-description-copy" class="video-description-copy"></p>
+          </details>
+          <details id="video-extra-details" class="video-extra-details" hidden>
+            <summary><span>More metadata</span><span id="video-extra-summary-count" class="muted"></span></summary>
+            <div class="video-metadata-groups">
+              <section id="video-categories-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Categories</div><div id="video-categories" class="video-metadata-chips"></div></section>
+              <section id="video-tags-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Tags</div><div id="video-tags" class="video-metadata-chips"></div></section>
+              <section id="video-provenance-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Found via</div><div id="video-provenance" class="video-metadata-chips"></div></section>
+              <section id="video-technical-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Format &amp; technical</div><div id="video-technical" class="video-metadata-grid"></div></section>
+              <section id="video-context-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Additional context</div><div id="video-context" class="video-metadata-grid"></div></section>
+              <section id="video-chapters-group" class="video-metadata-group" hidden><div class="video-metadata-group-title">Chapters</div><div id="video-chapters" class="video-metadata-grid"></div></section>
+            </div>
+          </details>
+        </section>
         <div id="shorts-rail" class="shorts-rail" hidden aria-label="Shorts controls">
           <span id="shorts-position" class="shorts-position">—</span>
           <button id="shorts-previous" class="shorts-rail-button" type="button" aria-label="Previous Short" title="Previous Short"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 14 6-6 6 6"/></svg></button><span class="shorts-rail-label">Previous</span>
@@ -750,8 +852,14 @@
     </div>
     </div>
     <script>
-      const isDownloadsView = location.pathname === '/downloads';
-      let shortsMode = /^\/shorts\/[A-Za-z0-9_-]{11}\/?$/.test(location.pathname);
+      const initialPlayerRouteUrl = (() => {
+        try { return new URL(window.__yourtubePlayerInitialPath || location.href, location.origin); }
+        catch { return new URL(location.href); }
+      })();
+      const isDownloadsView = window.__yourtubePlayerRouteKind
+        ? window.__yourtubePlayerRouteKind === 'downloads'
+        : initialPlayerRouteUrl.pathname === '/downloads';
+      let shortsMode = /^\/shorts\/[A-Za-z0-9_-]{11}\/?$/.test(initialPlayerRouteUrl.pathname);
       const navigateApp = path => window.yourtubeNavigate?.(path) || location.assign(path);
       const initialPlayerVideoId = String(window.__yourtubePlayerInitialVideoId || '');
       const isMiniRestoreStartup = Boolean(window.__yourtubePlayerInitialMiniRestore);
@@ -761,8 +869,36 @@
         : null;
       let videoId = isDownloadsView ? ''
         : /^[A-Za-z0-9_-]{11}$/.test(initialPlayerVideoId) ? initialPlayerVideoId
-          : location.pathname.split('/').pop();
+          : initialPlayerRouteUrl.pathname.split('/').pop();
       let activePlayerGlobalListeners = null;
+      const playbackAudioStorageKey = 'yourtube-playback-audio-v1';
+      const clampPlaybackVolume = value => Math.max(0, Math.min(1, Number(value) || 0));
+      const readPlaybackAudioSettings = () => {
+        try {
+          const saved = JSON.parse(localStorage.getItem(playbackAudioStorageKey) || 'null');
+          if (saved && Number.isFinite(Number(saved.volume))) {
+            const volume = clampPlaybackVolume(saved.volume);
+            return {
+              volume,
+              muted: Boolean(saved.muted) || volume === 0,
+              lastAudibleVolume: clampPlaybackVolume(saved.lastAudibleVolume) || (volume > 0 ? volume : 1)
+            };
+          }
+        } catch {}
+        return { volume: 1, muted: false, lastAudibleVolume: 1 };
+      };
+      const savePlaybackAudioSettings = video => {
+        const previous = readPlaybackAudioSettings();
+        const volume = clampPlaybackVolume(video.volume);
+        const settings = {
+          volume,
+          muted: Boolean(video.muted) || volume === 0,
+          lastAudibleVolume: volume > 0 ? volume : previous.lastAudibleVolume
+        };
+        try { localStorage.setItem(playbackAudioStorageKey, JSON.stringify(settings)); } catch {}
+        window.__yourtubePlaybackAudioSettings = settings;
+        return settings;
+      };
       const clearPlayerGlobalListeners = () => {
         if (!activePlayerGlobalListeners) return;
         document.removeEventListener('keydown', activePlayerGlobalListeners.keydown);
@@ -770,12 +906,12 @@
         window.removeEventListener('pagehide', activePlayerGlobalListeners.pagehide);
         activePlayerGlobalListeners = null;
       };
-      let recommendationSearchId = new URLSearchParams(location.search).get('yourtubeSearchId') || '';
-      let queueItemId = new URLSearchParams(location.search).get('yourtubeQueueItem') || '';
-      let playlistId = new URLSearchParams(location.search).get('yourtubePlaylist') || '';
-      let requestedPlaylistPosition = Math.max(0, Number.parseInt(new URLSearchParams(location.search).get('yourtubePlaylistPosition') || '0', 10) || 0);
-      let playlistLocalOnly = new URLSearchParams(location.search).get('yourtubePlaylistLocal') === '1';
-      let playlistQueueMode = new URLSearchParams(location.search).get('yourtubePlaylistQueue') === '1';
+      let recommendationSearchId = initialPlayerRouteUrl.searchParams.get('yourtubeSearchId') || '';
+      let queueItemId = initialPlayerRouteUrl.searchParams.get('yourtubeQueueItem') || '';
+      let playlistId = initialPlayerRouteUrl.searchParams.get('yourtubePlaylist') || '';
+      let requestedPlaylistPosition = Math.max(0, Number.parseInt(initialPlayerRouteUrl.searchParams.get('yourtubePlaylistPosition') || '0', 10) || 0);
+      let playlistLocalOnly = initialPlayerRouteUrl.searchParams.get('yourtubePlaylistLocal') === '1';
+      let playlistQueueMode = initialPlayerRouteUrl.searchParams.get('yourtubePlaylistQueue') === '1';
       const playerRouteRoot = window.__yourtubePlayerRootForStartup || document;
       const watchApp = playerRouteRoot.querySelector('#watch-app') || document.querySelector('#watch-app');
       watchApp.classList.toggle('shorts-mode', shortsMode);
@@ -849,9 +985,24 @@
       let shortsNavigationBusy = false;
       const title = watchApp.querySelector('#title');
       const channel = watchApp.querySelector('#channel');
+      const publishedInfo = watchApp.querySelector('#published-info');
+      const sourceAvailabilityInfo = watchApp.querySelector('#source-availability-info');
+      const sourceAvailabilitySummary = watchApp.querySelector('#source-availability-summary');
+      const sourceAvailabilityEvents = watchApp.querySelector('#source-availability-events');
       const sourceOrigin = watchApp.querySelector('#source-origin');
       const sourceOriginLink = watchApp.querySelector('#source-origin-link');
       const viewCount = watchApp.querySelector('#view-count');
+      const videoDetails = watchApp.querySelector('#video-details');
+      const watchVideoLikeButton = watchApp.querySelector('#watch-video-like');
+      const watchVideoKeepButton = watchApp.querySelector('#watch-video-keep');
+      const watchVideoLikeLabel = watchApp.querySelector('#watch-video-like-label');
+      const watchVideoKeepLabel = watchApp.querySelector('#watch-video-keep-label');
+      const videoSourceKicker = watchApp.querySelector('#video-source-kicker');
+      const channelAvatar = watchApp.querySelector('#channel-avatar');
+      const channelAvatarInitial = watchApp.querySelector('#channel-avatar-initial');
+      const videoDescriptionDetails = watchApp.querySelector('#video-description-details');
+      const videoDescriptionCopy = watchApp.querySelector('#video-description-copy');
+      const videoExtraDetails = watchApp.querySelector('#video-extra-details');
       const autoplayToggle = watchApp.querySelector('#autoplay-toggle');
       const recommendationsList = watchApp.querySelector('#recommendations');
       const playbackQueuePanel = watchApp.querySelector('#playback-queue-panel');
@@ -1005,6 +1156,9 @@
         } catch { return { enabled: false }; }
       })();
       let activeVideoInfo = null;
+      let videoPreferenceRequestToken = 0;
+      let videoPreferenceSaving = false;
+      let publishedInfoTimer = null;
       let progressQueueActionVideoId = '';
       let progressQueueActionStatus = 'idle';
       let progressQueueActionMessage = '';
@@ -1642,6 +1796,8 @@
       shortsNextButton?.addEventListener('click', () => navigateShort(1));
       shortsUnseenButton?.addEventListener('click', navigateToNextUnseenShort);
       shortsLikeButton?.addEventListener('click', toggleShortsLike);
+      watchVideoLikeButton?.addEventListener('click', () => void toggleWatchVideoPreference('like'));
+      watchVideoKeepButton?.addEventListener('click', () => void toggleWatchVideoPreference('keep'));
       shortsCommentsButton?.addEventListener('click', () => {
         const opened = !document.body.classList.contains('yourtube-shorts-comments-open');
         document.body.classList.toggle('yourtube-shorts-comments-open', opened);
@@ -1916,12 +2072,16 @@
         if (!networkModeTimer) networkModeTimer = setInterval(refreshNetworkMode, 2500);
         if (!autoDeleteTimer) autoDeleteTimer = setInterval(refreshAutoDelete, 15000);
         if (!sidebarStatsTimer) sidebarStatsTimer = setInterval(refreshSidebarStats, 10000);
+        if (!publishedInfoTimer) publishedInfoTimer = setInterval(() => {
+          if (activeVideoInfo && !shortsMode) setPublishedInfo(activeVideoInfo);
+        }, 60_000);
       }
       function stopPlayerPolling() {
         clearInterval(networkModeTimer);
         clearInterval(autoDeleteTimer);
         clearInterval(sidebarStatsTimer);
-        networkModeTimer = autoDeleteTimer = sidebarStatsTimer = null;
+        clearInterval(publishedInfoTimer);
+        networkModeTimer = autoDeleteTimer = sidebarStatsTimer = publishedInfoTimer = null;
       }
       startPlayerPolling();
       let searchSource = 'youtube';
@@ -2503,7 +2663,7 @@
       }
 
       function showProgress(result = {}) {
-        const percent = Math.max(0, Math.min(99, Number(result.progress) || 0));
+        const percent = result.playableDuringIntegrity ? 100 : Math.max(0, Math.min(99, Number(result.progress) || 0));
         const known = percent > 0;
         const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
         const timeText = elapsed < 60 ? `${elapsed}s elapsed` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s elapsed`;
@@ -2527,13 +2687,13 @@
         const queueFailed = progressQueueActionStatus === 'error' && !isQueued;
         const queueLabel = queueBusy ? 'Adding…' : isQueued ? 'In Up next' : queueFailed ? 'Try again' : 'Add to Up next';
         const queueIcon = queueBusy ? '…' : isQueued ? '✓' : queueFailed ? '↻' : '+';
-        const statusLabel = retrying ? 'Retry scheduled' : result.status === 'downloading' || known ? 'Downloading locally' : ['queued', 'pending'].includes(result.status) ? 'In download queue' : 'Preparing local copy';
+        const statusLabel = retrying ? 'Retry scheduled' : result.playableDuringIntegrity ? 'Playing · integrity check' : result.status === 'downloading' || known ? 'Downloading locally' : ['queued', 'pending'].includes(result.status) ? 'In download queue' : 'Preparing local copy';
         const statusClass = retrying ? 'is-retrying' : result.status === 'downloading' || known ? 'is-active' : '';
         const phaseText = String(result.stage || (known ? 'Saving the video to your library…' : 'Preparing the local copy…'));
-        const integrityActive = Boolean(result.integrityChecking);
+        const integrityActive = Boolean(result.integrityChecking || result.integrityQueued);
         const integrityKnown = result.integrityProgress !== null && result.integrityProgress !== undefined && Number.isFinite(Number(result.integrityProgress));
         const integrityPercent = integrityKnown ? Math.max(0, Math.min(100, Number(result.integrityProgress))) : 0;
-        const integrityPhase = String(result.integrityPhase || 'Checking local media integrity…');
+        const integrityPhase = String(result.integrityPhase || (result.integrityQueued ? 'Waiting for an integrity check slot…' : 'Checking local media integrity…'));
         const queueMessage = progressQueueActionMessage || (isQueued && progressQueueActionStatus !== 'queued' ? 'This clip is already in Up next.' : '');
         stage.innerHTML = `
           <section class="acquisition-card" aria-label="Local video download progress">
@@ -2557,10 +2717,10 @@
               <div class="acquisition-progress">
                 <div class="acquisition-progress-top"><span class="acquisition-progress-stage" title="${escapeHtml(phaseText)}">${escapeHtml(phaseText)}</span><strong class="acquisition-percent">${known ? `${Math.floor(percent)}%` : '···'}</strong></div>
                 <div class="acquisition-meter progress-track ${known ? '' : 'indeterminate'}" role="progressbar" aria-label="Download progress" ${known ? `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(percent)}"` : 'aria-valuetext="Preparing download"'}><div class="progress-fill" style="width:${known ? percent : 0}%"></div></div>
-                <div class="acquisition-progress-meta"><span>${known ? 'Video transfer' : 'Transfer starts when a download slot is available'}</span><span>${timeText}</span></div>
+                <div class="acquisition-progress-meta"><span>${result.playableDuringIntegrity ? 'Download complete' : known ? 'Video transfer' : 'Transfer starts when a download slot is available'}</span><span>${timeText}</span></div>
                 ${integrityActive ? `<div class="acquisition-integrity"><div class="acquisition-progress-top"><span class="acquisition-progress-stage" title="${escapeHtml(integrityPhase)}">${escapeHtml(integrityPhase)}</span><strong class="acquisition-integrity-percent">${integrityKnown ? `${Math.floor(integrityPercent)}%` : 'Checking…'}</strong></div><div class="acquisition-meter acquisition-integrity-meter progress-track ${integrityKnown ? '' : 'indeterminate'}" role="progressbar" aria-label="Media integrity check" ${integrityKnown ? `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(integrityPercent)}"` : 'aria-valuetext="Checking local media integrity"'}><div class="progress-fill" style="width:${integrityKnown ? integrityPercent : 0}%"></div></div></div>` : ''}
               </div>
-              <p class="acquisition-note">Playback will start here automatically when the local copy is ready.</p>
+              <p class="acquisition-note">${result.playableDuringIntegrity ? 'Playback starts now. YourTube is checking the completed file before adding it to your saved library.' : 'Playback will start here automatically when the local copy is ready.'}</p>
               ${feedback ? `<p class="acquisition-feedback">${escapeHtml(feedback)}</p>` : ''}
               <div class="acquisition-queue-message${queueFailed ? ' is-error' : ''}" aria-live="polite">${escapeHtml(queueMessage)}</div>
             </div>
@@ -2658,8 +2818,12 @@
 
       async function start(explicitRetry = false) {
         const startToken = ++playerStartToken;
+        videoPreferenceRequestToken++;
+        videoPreferenceSaving = false;
         const activeVideoId = videoId;
         const activeQueueItemId = queueItemId;
+        setPublishedInfo(null);
+        videoDetails.hidden = true;
         if (shortsMode) {
           await loadShortsFeed({ coordinate: false });
           if (startToken !== playerStartToken) return;
@@ -2700,15 +2864,17 @@
             activeVideoInfo = {
               id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '',
               thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration),
-              liked: Number(info.liked) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || ''
+              sourceAvailability: info.sourceAvailability || null, liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '',
+              publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '',
+              viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null
             };
+            setPublishedInfo(activeVideoInfo);
             updateSourceIdentity(activeVideoInfo);
+            renderVideoDetails(activeVideoInfo);
+            if (!activeVideoInfo.details) void hydratePrefetchedVideoDetails(activeVideoId, startToken);
             setShortsLikeState(activeVideoInfo.liked, !shortsMode);
-            title.textContent = activeVideoInfo.title;
             if (shortsMode) document.title = `${activeVideoInfo.title} · Shorts · YourTube`;
             activeVideoChannelKey = info.channelKey || '';
-            setChannelContent(channel, info.channel, activeVideoChannelKey);
-            if (info.viewCount > 0) viewCount.textContent = viewedLabel(info.viewCount);
             loadComments();
             if (!shortsMode) {
               loadPlaylistContext();
@@ -2746,14 +2912,13 @@
           }
           if (startToken !== playerStartToken) return;
           if (!infoResponse.ok) throw new Error(info.error || 'This video ID could not be added to YourTube.');
-          activeVideoInfo = { id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '', thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration), liked: Number(info.liked) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '' };
+          activeVideoInfo = { ...info, id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '', thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration), liked: Number(info.liked) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '', publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '', viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null };
+          setPublishedInfo(activeVideoInfo);
           updateSourceIdentity(activeVideoInfo);
+          renderVideoDetails(activeVideoInfo);
           setShortsLikeState(activeVideoInfo.liked, !shortsMode);
-          title.textContent = activeVideoInfo.title;
           if (shortsMode) document.title = `${activeVideoInfo.title} · Shorts · YourTube`;
           activeVideoChannelKey = info.channelKey || '';
-          setChannelContent(channel, info.channel, activeVideoChannelKey);
-          if (info.viewCount > 0) viewCount.textContent = viewedLabel(info.viewCount);
           loadComments();
           if (!shortsMode) {
             loadPlaylistContext();
@@ -2777,7 +2942,7 @@
             if (!response.ok && response.status !== 202) throw new Error(result.error || 'Could not start the local acquisition.');
           }
           if (result.status !== 'ready') showProgress(result);
-          while (result.status === 'downloading') {
+          while (result.status === 'downloading' && !result.playableDuringIntegrity) {
             await wait(1000);
             if (startToken !== playerStartToken) return;
             response = await fetch(`/api/downloads/${activeVideoId}`);
@@ -2785,7 +2950,7 @@
             if (startToken !== playerStartToken) return;
             if (result.status !== 'ready') showProgress(result);
           }
-          while (result.status !== 'ready' && ['pending', 'running'].includes(result.retryStatus)) {
+          while (result.status !== 'ready' && !result.playableDuringIntegrity && ['pending', 'running'].includes(result.retryStatus)) {
             const secondsLeft = result.retryAt ? Math.max(0, Math.ceil((Date.parse(result.retryAt) - Date.now()) / 1000)) : 0;
             showProgress({
               ...result,
@@ -2803,7 +2968,7 @@
             if (result.status === 'downloading') showProgress(result);
           }
           if (startToken !== playerStartToken) return;
-          if (result.status !== 'ready') throw new Error(result.message || 'The local video could not be prepared.');
+          if (result.status !== 'ready' && !result.playableDuringIntegrity) throw new Error(result.message || 'The local video could not be prepared.');
           stage.classList.remove('playing', 'is-acquiring');
           stage.replaceChildren();
 
@@ -2926,6 +3091,19 @@
           const heading = document.createElement('h2');
           heading.className = 'active-download-title';
           heading.textContent = item.title || 'Untitled video';
+          const titleRow = document.createElement('div');
+          titleRow.className = 'active-download-title-row';
+          titleRow.append(heading);
+          if (queued || paused) {
+            const dismissButton = document.createElement('button');
+            dismissButton.className = 'active-download-dismiss';
+            dismissButton.type = 'button';
+            dismissButton.textContent = 'Dismiss';
+            dismissButton.title = queued ? 'Remove this video from the download queue' : 'Dismiss this paused download';
+            dismissButton.setAttribute('aria-label', dismissButton.title);
+            dismissButton.addEventListener('click', () => dismissQueuedDownload(item.id, dismissButton));
+            titleRow.append(dismissButton);
+          }
           const detail = document.createElement('div');
           detail.className = 'active-download-detail';
           detail.textContent = item.channel || 'Channel unavailable';
@@ -2962,7 +3140,7 @@
             ? attempts ? `Next ${retryCountdown(item.retryAt)}` : 'Queued'
             : item.isLive ? 'LIVE' : progress > 0 ? `${Math.round(progress)}%` : 'Working…';
           status.append(stageText, percentage);
-          info.append(heading, detail, fileSize, track, status);
+          info.append(titleRow, detail, fileSize, track, status);
           if (item.integrityChecking) {
             const integrityKnown = item.integrityProgress !== null && item.integrityProgress !== undefined && Number.isFinite(Number(item.integrityProgress));
             const integrityProgress = integrityKnown ? Math.max(0, Math.min(100, Number(item.integrityProgress))) : 0;
@@ -3101,6 +3279,23 @@
           button.disabled = false;
           button.title = error.message;
           button.setAttribute('aria-label', error.message);
+        }
+      }
+
+      async function dismissQueuedDownload(id, button) {
+        button.disabled = true;
+        button.textContent = 'Removing…';
+        try {
+          const response = await fetch(`/api/downloads/${id}/dismiss`, { method: 'POST' });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Could not dismiss this queued download.');
+          await refreshActiveDownloads();
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = 'Dismiss';
+          button.title = error.message;
+          button.setAttribute('aria-label', error.message);
+          watchApp.querySelector('#downloads-subtitle').textContent = error.message;
         }
       }
 
@@ -3945,7 +4140,7 @@
           const itemChannel = document.createElement(item.channelKey ? 'span' : 'div');
           itemChannel.className = `recommendation-channel${item.channelKey ? ' recommendation-channel-link' : ''}`;
           if (item.channelKey) { itemChannel.setAttribute('role', 'link'); itemChannel.tabIndex = 0; itemChannel.dataset.channelKey = item.channelKey; }
-          itemChannel.textContent = cleanRepeatedLabel(item.channel) || 'Channel unavailable';
+          itemChannel.textContent = cleanChannelLabel(item.channel) || 'Channel unavailable';
           text.append(itemTitle, itemChannel);
           const textLink = document.createElement('a');
           textLink.className = 'recommendation-text-link recommendation-link';
@@ -4083,7 +4278,7 @@
             const videoChannel = document.createElement(video.channelKey ? 'span' : 'div');
             videoChannel.className = `recommendation-channel${video.channelKey ? ' recommendation-channel-link' : ''}`;
             if (video.channelKey) { videoChannel.setAttribute('role', 'link'); videoChannel.tabIndex = 0; videoChannel.dataset.channelKey = video.channelKey; }
-            videoChannel.textContent = cleanRepeatedLabel(video.channel) || 'Channel unavailable';
+            videoChannel.textContent = cleanChannelLabel(video.channel) || 'Channel unavailable';
             text.append(videoTitle, videoChannel);
             const published = publishedLabel(video);
             if (published) {
@@ -4322,22 +4517,233 @@
         const raw = String(video?.publishedAt || '');
         const precision = video?.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date');
         const exactTime = precision === 'exact' ? Date.parse(raw) : NaN;
+        const platform = video?.sourceProvider === 'yahoo' ? 'Yahoo Finance' : video?.sourceProvider === 'x' ? 'X' : 'YouTube';
         if (Number.isFinite(exactTime) && exactTime <= now) {
           const elapsed = now - exactTime;
           if (elapsed < 86_400_000) {
             const minutes = Math.max(1, Math.floor(elapsed / 60_000));
-            return `First published on YouTube ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`;
+            return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`;
           }
-          return `First published on YouTube ${new Date(exactTime).toLocaleString()}`;
+          return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`;
         }
         const age = video?.publishedAge || video?.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || '';
-        if (age) return `First published on YouTube ${age}`;
-        if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on YouTube ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`;
+        if (age) return `First published on ${platform} ${age}`;
+        if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`;
         return '';
       }
 
+      function setPublishedInfo(video) {
+        const label = !shortsMode && video ? publishedLabel(video) : '';
+        publishedInfo.textContent = label;
+        publishedInfo.hidden = !label;
+      }
+
+      function setSourceAvailabilityInfo(video) {
+        const availability = video?.sourceAvailability || {};
+        const publicStatus = availability.status === 'private' ? 'Public check: private' : availability.status === 'removed' ? 'YouTube reports removed' : availability.status === 'unavailable' ? 'Public check: uncertain' : availability.status === 'available' && availability.firstUnavailableAt ? 'Public access restored' : '';
+        const browserStatus = availability.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : availability.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : '';
+        const recheckStatus = availability.recheck?.status === 'queued' || availability.recheck?.status === 'running' ? 'Checking source access' : availability.recheck?.status === 'waiting-extension' ? 'Waiting for signed-in browser' : availability.recheck?.status === 'complete' ? 'Source access check complete' : availability.recheck?.status === 'failed' ? 'Source access check failed' : '';
+        const observedAt = Date.parse(availability.firstUnavailableAt || availability.lastCheckedAt || '');
+        const observation = publicStatus && Number.isFinite(observedAt) ? ` · first observed ${new Date(observedAt).toLocaleString()}` : '';
+        sourceAvailabilitySummary.textContent = [publicStatus && `${publicStatus}${observation}`, browserStatus, recheckStatus].filter(Boolean).join(' · ') || 'Source access history';
+        const lastAvailableAt = Date.parse(availability.lastAvailableAt || '');
+        const nextCheckAt = Date.parse(availability.nextCheckAt || '');
+        const browserCheckedAt = Date.parse(availability.browserCheckedAt || '');
+        sourceAvailabilityInfo.title = `Public server check · ${availability.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailableAt) ? new Date(lastAvailableAt).toLocaleString() : 'not confirmed'}.${nextCheckAt > Date.now() ? ` Next public check: ${new Date(nextCheckAt).toLocaleString()}.` : ''}${browserStatus ? ` Signed-in browser checked: ${Number.isFinite(browserCheckedAt) ? new Date(browserCheckedAt).toLocaleString() : 'unknown'}.` : ''} ${availability.reason || availability.browserReason || ''}`;
+        sourceAvailabilityEvents.replaceChildren();
+        for (const event of availability.events || []) {
+          const item = document.createElement('li');
+          const summary = document.createElement('span');
+          const method = String(event.accessMethod || '').replaceAll('-', ' ');
+          summary.textContent = `${String(event.status || 'check').replaceAll('-', ' ')}${method ? ` · ${method}` : ''}${event.confidence ? ` · ${event.confidence} confidence` : ''}`;
+          item.append(summary);
+          if (event.reason) {
+            const reason = document.createElement('div');
+            reason.textContent = event.reason;
+            item.append(reason);
+          }
+          const time = Date.parse(event.observedAt || '');
+          if (Number.isFinite(time)) {
+            const timestamp = document.createElement('div');
+            timestamp.className = 'source-availability-event-time';
+            timestamp.textContent = new Date(time).toLocaleString();
+            item.append(timestamp);
+          }
+          sourceAvailabilityEvents.append(item);
+        }
+        sourceAvailabilityInfo.hidden = !publicStatus && !browserStatus && !recheckStatus;
+      }
+
+      function renderVideoDetails(info, resetDisclosure = true) {
+        if (!videoDetails || !info) { if (videoDetails) videoDetails.hidden = true; return; }
+        const descriptionWasOpen = videoDescriptionDetails.open;
+        const metadataWasOpen = videoExtraDetails.open;
+        videoDetails.hidden = false;
+        title.textContent = info.title || info.id || '';
+        setSourceAvailabilityInfo(info);
+        setChannelContent(channel, info.channel, info.channelKey || '');
+        const avatarUrl = String(info.avatar || '').trim();
+        channelAvatar.hidden = !avatarUrl;
+        channelAvatarInitial.hidden = Boolean(avatarUrl);
+        channelAvatarInitial.textContent = String(info.channel || 'YT').trim().split(/\s+/).map(part => part[0]).join('').slice(0, 2).toUpperCase() || 'YT';
+        if (avatarUrl) {
+          channelAvatar.onerror = () => { channelAvatar.hidden = true; channelAvatarInitial.hidden = false; };
+          channelAvatar.src = avatarUrl;
+        } else channelAvatar.removeAttribute('src');
+        const details = info.details && typeof info.details === 'object' ? info.details : {};
+        const setFact = (factId, valueId, value) => {
+          const fact = watchApp.querySelector(`#${factId}`);
+          const target = watchApp.querySelector(`#${valueId}`);
+          const present = value !== null && value !== undefined && value !== '';
+          fact.hidden = !present;
+          target.textContent = present ? String(value) : '';
+        };
+        const duration = Number(info.duration) > 0 ? formatTime(Number(info.duration)) : String(info.duration || '').trim();
+        setFact('detail-duration-fact', 'detail-duration', duration);
+        setFact('detail-views-fact', 'detail-views', details.sourceViews == null ? '' : formatStatCount(details.sourceViews));
+        setFact('detail-likes-fact', 'detail-likes', details.likes == null ? '' : formatStatCount(details.likes));
+        setFact('detail-comments-fact', 'detail-comments', details.comments == null ? '' : formatStatCount(details.comments));
+        setLocalPlayCount(info.viewCount);
+        videoDescriptionCopy.textContent = String(details.description || '').trim();
+        videoDescriptionDetails.hidden = !videoDescriptionCopy.textContent;
+        videoDescriptionDetails.open = resetDisclosure ? false : descriptionWasOpen;
+
+        const renderChips = (containerId, groupId, values) => {
+          const container = watchApp.querySelector(`#${containerId}`);
+          const group = watchApp.querySelector(`#${groupId}`);
+          container.replaceChildren();
+          const uniqueValues = [...new Set((Array.isArray(values) ? values : []).map(value => String(value || '').trim()).filter(Boolean))];
+          group.hidden = uniqueValues.length === 0;
+          for (const value of uniqueValues) {
+            const chip = document.createElement('span');
+            chip.className = 'video-metadata-chip';
+            chip.textContent = value;
+            container.append(chip);
+          }
+          return uniqueValues.length;
+        };
+        const renderMetadataGrid = (containerId, groupId, entries, formatValue = item => String(item.value)) => {
+          const container = watchApp.querySelector(`#${containerId}`);
+          const group = watchApp.querySelector(`#${groupId}`);
+          container.replaceChildren();
+          const rows = (Array.isArray(entries) ? entries : []).filter(item => item?.label && item.value !== null && item.value !== undefined && item.value !== '');
+          group.hidden = rows.length === 0;
+          for (const item of rows) {
+            const cell = document.createElement('div');
+            cell.className = 'video-metadata-item';
+            const label = document.createElement('span');
+            label.textContent = item.label;
+            const value = document.createElement('strong');
+            value.textContent = formatValue(item);
+            cell.append(label, value);
+            container.append(cell);
+          }
+          return rows.length;
+        };
+        let groupCount = 0;
+        groupCount += Number(renderChips('video-categories', 'video-categories-group', details.categories) > 0);
+        groupCount += Number(renderChips('video-tags', 'video-tags-group', details.tags) > 0);
+        const provenanceLabels = [...new Set((Array.isArray(info.provenance) ? info.provenance : []).map(item => String(item?.sourceLabel || item?.sourceType || '').trim()).filter(Boolean))];
+        groupCount += Number(renderChips('video-provenance', 'video-provenance-group', provenanceLabels) > 0);
+        groupCount += Number(renderMetadataGrid('video-technical', 'video-technical-group', details.technical, item =>
+          item.label === 'Estimated source size' ? formatBytes(item.value) : String(item.value)) > 0);
+        const contextRows = Array.isArray(details.context) ? [...details.context] : [];
+        if (info.id) contextRows.push({ label: 'Video ID', value: info.id });
+        if (info.topic) contextRows.push({ label: 'YourTube topic', value: info.topic });
+        if (details.channelFollowers != null) contextRows.push({ label: 'Channel subscribers', value: formatStatCount(details.channelFollowers) });
+        if (info.downloadStatus === 'ready' && Number(info.localFileSizeBytes) > 0) {
+          contextRows.push({ label: 'Local copy', value: formatBytes(info.localFileSizeBytes) });
+          const integrityLabels = { verified: 'Verified', 'container-checked': 'Container checked', failed: 'Check failed', unchecked: 'Not checked' };
+          contextRows.push({ label: 'Integrity', value: integrityLabels[info.integrityStatus] || 'Pending check' });
+        }
+        const capturedAt = Date.parse(details.capturedAt || '');
+        if (Number.isFinite(capturedAt)) contextRows.push({ label: 'Metadata captured', value: new Date(capturedAt).toLocaleString() });
+        if (details.metadataSource) contextRows.push({ label: 'Metadata source', value: details.metadataSource });
+        groupCount += Number(renderMetadataGrid('video-context', 'video-context-group', contextRows) > 0);
+        const chapterRows = (Array.isArray(details.chapters) ? details.chapters : []).map(chapter => ({
+          label: formatTime(Number(chapter.start) || 0), value: String(chapter.title || '').trim()
+        }));
+        groupCount += Number(renderMetadataGrid('video-chapters', 'video-chapters-group', chapterRows) > 0);
+        videoExtraDetails.hidden = groupCount === 0;
+        watchApp.querySelector('#video-extra-summary-count').textContent = groupCount ? `${groupCount} ${groupCount === 1 ? 'group' : 'groups'}` : '';
+        videoExtraDetails.open = resetDisclosure ? false : metadataWasOpen;
+        setWatchPreferenceState(info);
+      }
+
+      function setWatchPreferenceState(info = activeVideoInfo) {
+        if (!watchVideoLikeButton || !watchVideoKeepButton) return;
+        const hasVideo = Boolean(info?.id) && !shortsMode;
+        const actions = watchVideoLikeButton.closest('.video-preference-actions');
+        if (actions) actions.hidden = !hasVideo;
+        const liked = Number(info?.liked) === 1 || info?.liked === true;
+        const kept = Number(info?.kept) === 1 || info?.kept === true;
+        watchVideoLikeButton.hidden = !hasVideo;
+        watchVideoKeepButton.hidden = !hasVideo;
+        watchVideoLikeButton.disabled = !hasVideo || videoPreferenceSaving;
+        watchVideoKeepButton.disabled = !hasVideo || videoPreferenceSaving;
+        watchVideoLikeButton.setAttribute('aria-pressed', String(liked));
+        watchVideoKeepButton.setAttribute('aria-pressed', String(kept));
+        watchVideoLikeButton.setAttribute('aria-label', liked ? 'Unlike this video' : 'Like this video');
+        watchVideoKeepButton.setAttribute('aria-label', kept ? 'Remove this video from Kept' : 'Keep this video');
+        watchVideoLikeButton.title = liked ? 'Unlike this video' : 'Like this video';
+        watchVideoKeepButton.title = kept ? 'Remove this video from Kept' : 'Keep this video safe from auto-delete';
+        watchVideoLikeLabel.textContent = liked ? 'Liked' : 'Like';
+        watchVideoKeepLabel.textContent = kept ? 'Kept' : 'Keep';
+      }
+
+      async function toggleWatchVideoPreference(action) {
+        const info = activeVideoInfo;
+        if (!info?.id || shortsMode || videoPreferenceSaving || !['like', 'keep'].includes(action)) return;
+        const targetId = info.id;
+        const field = action === 'like' ? 'liked' : 'kept';
+        const current = Number(info[field]) === 1 || info[field] === true;
+        const next = !current;
+        const requestToken = ++videoPreferenceRequestToken;
+        let failureMessage = '';
+        videoPreferenceSaving = true;
+        info[field] = next ? 1 : 0;
+        setWatchPreferenceState(info);
+        try {
+          const response = await fetch('/api/video-feedback', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ videoId: targetId, action, [action === 'like' ? 'liked' : 'kept']: next })
+          });
+          const result = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(result.error || 'Your video preference could not be saved.');
+          if (requestToken !== videoPreferenceRequestToken || targetId !== videoId || activeVideoInfo !== info) return;
+          info[field] = result[field] ? 1 : 0;
+        } catch (error) {
+          if (requestToken !== videoPreferenceRequestToken || targetId !== videoId || activeVideoInfo !== info) return;
+          info[field] = current ? 1 : 0;
+          failureMessage = error.message || 'Could not save this preference. Try again.';
+        } finally {
+          if (requestToken === videoPreferenceRequestToken && targetId === videoId && activeVideoInfo === info) {
+            videoPreferenceSaving = false;
+            setWatchPreferenceState(info);
+            if (failureMessage) (action === 'like' ? watchVideoLikeButton : watchVideoKeepButton).title = failureMessage;
+          }
+        }
+      }
+
+      function setLocalPlayCount(count) {
+        viewCount.textContent = formatStatCount(count);
+      }
+
+      async function hydratePrefetchedVideoDetails(id, startToken) {
+        try {
+          const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { cache: 'no-store' });
+          if (!response.ok) return;
+          const info = await response.json();
+          if (startToken !== playerStartToken || videoId !== id || !activeVideoInfo) return;
+          activeVideoInfo = { ...activeVideoInfo, ...info };
+          setPublishedInfo(activeVideoInfo);
+          updateSourceIdentity(activeVideoInfo);
+          renderVideoDetails(activeVideoInfo, false);
+        } catch {}
+      }
+
       function setChannelContent(element, name, channelKey = '') {
-        const label = cleanRepeatedLabel(name) || 'Channel unavailable';
+        const label = cleanChannelLabel(name) || 'Channel unavailable';
         const localUrl = localChannelUrl(channelKey);
         if (localUrl !== '/') {
           const link = document.createElement('a');
@@ -4358,28 +4764,51 @@
       }
 
       function cleanRepeatedLabel(value) {
-        const words = String(value || '').replace(/\s+/g, ' ').trim().split(' ');
-        if (words.length > 1 && words.length % 2 === 0) {
-          const middle = words.length / 2;
-          if (words.slice(0, middle).join(' ').toLowerCase() === words.slice(middle).join(' ').toLowerCase()) return words.slice(0, middle).join(' ');
+        const normalized = String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+        const words = normalized ? normalized.split(' ') : [];
+        for (let phraseLength = 1; phraseLength <= Math.floor(words.length / 2); phraseLength++) {
+          if (words.length % phraseLength !== 0) continue;
+          const phrase = words.slice(0, phraseLength);
+          if (phraseLength === 1 && phrase[0].length < 7) continue;
+          if (words.every((word, index) => word.toLocaleLowerCase() === phrase[index % phraseLength].toLocaleLowerCase())) {
+            return phrase.join(' ');
+          }
         }
-        return words.join(' ');
+        return normalized;
+      }
+
+      function cleanChannelLabel(value) {
+        return cleanRepeatedLabel(String(value || '').replace(/(?:\s*[·•]\s*)+$/u, ''));
       }
 
       function updateSourceIdentity(info) {
-        const isX = info?.sourceProvider === 'x';
-        sourceOrigin.hidden = !isX;
-        if (!isX) {
+        const provider = info?.sourceProvider || '';
+        const isX = provider === 'x';
+        const isYahoo = provider === 'yahoo';
+        const isYouTube = !isX && !isYahoo;
+        videoSourceKicker.textContent = isX ? 'X video' : isYahoo ? 'Yahoo Finance video' : 'YouTube video';
+        if (isYouTube && !info?.id) {
+          sourceOrigin.hidden = true;
           sourceOriginLink.removeAttribute('href');
           return;
         }
         let href = '';
-        try {
+        if (isYouTube && /^[A-Za-z0-9_-]{11}$/.test(String(info.id || ''))) href = `https://www.youtube.com/watch?v=${encodeURIComponent(info.id)}`;
+        else try {
           const source = new URL(info.sourceUrl || '');
-          if (source.protocol === 'https:' && ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(source.hostname)) href = source.href;
+          const allowedHost = isX
+            ? ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(source.hostname)
+            : source.hostname === 'yahoo.com' || source.hostname.endsWith('.yahoo.com');
+          if (source.protocol === 'https:' && allowedHost) href = source.href;
         } catch {}
+        const mark = sourceOrigin.querySelector('.source-origin-mark');
+        mark.classList.toggle('is-youtube', isYouTube);
+        mark.textContent = isX ? '𝕏' : isYahoo ? 'Y!' : '▶';
+        mark.setAttribute('aria-label', isX ? 'Source X' : isYahoo ? 'Source Yahoo Finance' : 'Source YouTube');
+        sourceOriginLink.textContent = isX ? 'Original post on X' : isYahoo ? 'Original video on Yahoo Finance' : 'Original video on YouTube';
         if (href) sourceOriginLink.href = href;
         else sourceOriginLink.removeAttribute('href');
+        sourceOrigin.hidden = !href;
       }
 
       function buildPlayer(source, videoTitle, resumeAt = 0, mediaExtension = 'webm', resumePositionPromise = null) {
@@ -4425,7 +4854,7 @@
         const shortsCaptionTitle = shortsCaption.querySelector('.shorts-caption-title');
         const shortsCaptionSource = shortsCaption.querySelector('.shorts-caption-source');
         const shortsInitial = shortsCaption.querySelector('.shorts-caption-initial');
-        const storedChannelName = cleanRepeatedLabel(activeVideoInfo?.channel || '');
+        const storedChannelName = cleanChannelLabel(activeVideoInfo?.channel || '');
         const channelKey = String(activeVideoChannelKey || '').trim();
         const channelFallback = channelKey.startsWith('@') ? channelKey : 'YouTube creator';
         const captionChannelName = storedChannelName && !/^(?:youtube|channel unavailable)$/i.test(storedChannelName)
@@ -4452,6 +4881,16 @@
         const duration = shell.querySelector('.duration');
         const mute = shell.querySelector('.mute-toggle');
         const controls = shell.querySelector('.player-controls');
+        const initialAudioSettings = readPlaybackAudioSettings();
+        video.volume = initialAudioSettings.volume;
+        video.muted = initialAudioSettings.muted;
+        volume.value = String(initialAudioSettings.volume);
+        const syncVolumeControls = () => {
+          volume.value = String(video.volume);
+          mute.textContent = video.muted || video.volume === 0 ? '🔇' : video.volume < 0.5 ? '🔉' : '🔊';
+          mute.setAttribute('aria-label', video.muted || video.volume === 0 ? 'Unmute' : 'Mute');
+        };
+        syncVolumeControls();
         let hideTimer;
         let wasPlayingBeforeSeek = false;
         let viewRecorded = false;
@@ -4520,17 +4959,21 @@
         const enableShortsSound = event => {
           event?.stopPropagation();
           if (!mutedAutoplayFallback) return;
+          delete video.dataset.yourtubeMutedAutoplayFallback;
           video.muted = false;
           mutedAutoplayFallback = false;
           shortsSoundPrompt.hidden = true;
+          savePlaybackAudioSettings(video);
           video.play().catch(() => {});
         };
         shortsSoundPrompt.addEventListener('click', enableShortsSound);
         const togglePlayback = () => {
           if (mutedAutoplayFallback) {
+            delete video.dataset.yourtubeMutedAutoplayFallback;
             video.muted = false;
             mutedAutoplayFallback = false;
             shortsSoundPrompt.hidden = true;
+            savePlaybackAudioSettings(video);
             if (!video.paused) return;
           }
           video.paused ? video.play().catch(() => {}) : video.pause();
@@ -4567,6 +5010,7 @@
           video.play().catch(async error => {
             if (error?.name === 'NotAllowedError') {
               if (shortsMode && isCurrentPlayer()) {
+                video.dataset.yourtubeMutedAutoplayFallback = 'true';
                 video.muted = true;
                 try {
                   await video.play();
@@ -4578,6 +5022,7 @@
                   shell.querySelector('.center-play').title = 'Tap to start playback.';
                   video.dataset.yourtubeAutoplayBlocked = 'true';
                   window.dispatchEvent(new CustomEvent('yourtube-autoplay-blocked', { detail: { id: activeVideoId } }));
+                  delete video.dataset.yourtubeMutedAutoplayFallback;
                 }
               } else {
                 shell.querySelector('.center-play').title = 'Your browser blocked autoplay. Click to play.';
@@ -4626,7 +5071,7 @@
             const response = await fetch(`/api/views/${activeVideoId}`, { method: 'POST', keepalive: true });
             const result = await response.json();
             if (!response.ok) throw new Error(result.error || 'Could not record local view.');
-            if (videoId === activeVideoId) viewCount.textContent = viewedLabel(result.viewCount);
+            if (videoId === activeVideoId) setLocalPlayCount(result.viewCount);
           } catch {
             viewRecorded = false;
           }
@@ -4820,15 +5265,25 @@
         });
         seek.addEventListener('change', () => { if (wasPlayingBeforeSeek) video.play().catch(() => {}); });
         volume.addEventListener('input', () => {
+          delete video.dataset.yourtubeMutedAutoplayFallback;
           video.volume = Number(volume.value);
           video.muted = video.volume === 0;
-          mute.textContent = video.muted ? '🔇' : video.volume < 0.5 ? '🔉' : '🔊';
-          mute.setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+          syncVolumeControls();
+          savePlaybackAudioSettings(video);
         });
         mute.addEventListener('click', () => {
-          video.muted = !video.muted;
-          mute.textContent = video.muted ? '🔇' : '🔊';
-          mute.setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+          delete video.dataset.yourtubeMutedAutoplayFallback;
+          if (video.muted || video.volume === 0) {
+            if (video.volume === 0) video.volume = readPlaybackAudioSettings().lastAudibleVolume;
+            video.muted = false;
+          } else video.muted = true;
+          syncVolumeControls();
+          savePlaybackAudioSettings(video);
+        });
+        video.addEventListener('volumechange', () => {
+          if (!isCurrentPlayer()) return;
+          syncVolumeControls();
+          if (video.dataset.yourtubeMutedAutoplayFallback !== 'true') savePlaybackAudioSettings(video);
         });
         shell.querySelector('.speed-select').addEventListener('change', event => { video.playbackRate = Number(event.target.value); });
         const repeatToggle = shell.querySelector('.repeat-toggle');
@@ -4871,14 +5326,15 @@
         shell.querySelector('.fullscreen-toggle').addEventListener('click', async () => {
           try {
             if (document.fullscreenElement) await document.exitFullscreen();
-            else await shell.requestFullscreen();
+            else await stage.requestFullscreen();
           } catch {}
         });
         const onFullscreenChange = () => {
           const button = shell.querySelector('.fullscreen-toggle');
-          const isFullscreen = document.fullscreenElement === shell;
+          const isFullscreen = document.fullscreenElement === stage;
           button.textContent = isFullscreen ? '⤢' : '⛶';
           button.setAttribute('aria-label', isFullscreen ? 'Exit full screen' : 'Full screen');
+          button.title = isFullscreen ? 'Exit full screen' : 'Full screen';
         };
         const onDocumentKeydown = event => {
           if (!isCurrentPlayer() || video.closest('#mini-player-video-slot')) return;
@@ -4921,6 +5377,7 @@
         activePlayerGlobalListeners = { keydown: onDocumentKeydown, fullscreenchange: onFullscreenChange, pagehide: onPageHide };
         document.addEventListener('fullscreenchange', onFullscreenChange);
         document.addEventListener('keydown', onDocumentKeydown);
+        onFullscreenChange();
         updatePlayState();
       }
 

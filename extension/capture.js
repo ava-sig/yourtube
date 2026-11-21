@@ -740,7 +740,7 @@
     const imageLabel = String(channelImage?.getAttribute('alt') || '').replace(/^(?:avatar|profile picture)(?:\s+for)?\s+/i, '').trim();
     const channelId = String(channelLink?.getAttribute('data-channel-id') || ownerRoot?.querySelector('[channel-id]')?.getAttribute('channel-id') || document.querySelector('#owner [channel-id]')?.getAttribute('channel-id') || '').trim();
     const channelKey = channelKeyFromLink(channelLink?.href) || (/^UC[A-Za-z0-9_-]{20,32}$/.test(channelId) ? `channel/${channelId}` : '');
-    const channel = dedupeLabel(text(channelLink) || text(ownerRoot?.querySelector('#channel-name, #owner-text, yt-formatted-string#text, .ytReelChannelBarViewModelChannelName')) ||
+    const channel = cleanChannelLabel(text(channelLink) || text(ownerRoot?.querySelector('#channel-name, #owner-text, yt-formatted-string#text, .ytReelChannelBarViewModelChannelName')) ||
       text(document.querySelector('ytd-watch-metadata #channel-name, #owner #channel-name, #owner-text, #upload-info #channel-name, ytd-video-owner-renderer #channel-name, ytd-reel-channel-bar-view-model .ytReelChannelBarViewModelChannelName, [itemprop="author"] [itemprop="name"]')) ||
       channelLabel || document.querySelector('meta[name="author"]')?.content || document.querySelector('meta[itemprop="author"]')?.content || imageLabel || channelKey).slice(0, 200);
     const avatar = imageUrl(channelImage || document.querySelector('ytd-watch-metadata #owner #avatar img, #owner #avatar img, #upload-info #channel-thumbnail img, ytd-video-owner-renderer #avatar img'));
@@ -765,7 +765,7 @@
     const publication = publicationDetails(document, text(document.querySelector('#info-strings, ytd-watch-info-text, #info-container')));
     const tags = (document.querySelector('meta[name="keywords"]')?.content || '').split(',').map(tag => tag.trim()).filter(Boolean).slice(0, 100);
     return {
-      title: title.slice(0, 500), channel: dedupeLabel(channel).slice(0, 200), channelId,
+      title: title.slice(0, 500), channel: cleanChannelLabel(channel).slice(0, 200), channelId,
       channelKey, channelUrl: channelKey ? `https://www.youtube.com/${channelKey}` : '',
       thumbnail, avatar, durationSeconds,
       description, viewCount, likeCount, commentCount, channelFollowerCount, tags, ...publication,
@@ -816,12 +816,21 @@
   }
 
   function dedupeLabel(value) {
-    const words = String(value || '').replace(/\s+/g, ' ').trim().split(' ');
-    if (words.length > 1 && words.length % 2 === 0) {
-      const middle = words.length / 2;
-      if (words.slice(0, middle).join(' ').toLowerCase() === words.slice(middle).join(' ').toLowerCase()) return words.slice(0, middle).join(' ');
+    const normalized = String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+    const words = normalized ? normalized.split(' ') : [];
+    for (let phraseLength = 1; phraseLength <= Math.floor(words.length / 2); phraseLength++) {
+      if (words.length % phraseLength !== 0) continue;
+      const phrase = words.slice(0, phraseLength);
+      if (phraseLength === 1 && phrase[0].length < 7) continue;
+      if (words.every((word, index) => word.toLocaleLowerCase() === phrase[index % phraseLength].toLocaleLowerCase())) {
+        return phrase.join(' ');
+      }
     }
-    return words.join(' ');
+    return normalized;
+  }
+
+  function cleanChannelLabel(value) {
+    return dedupeLabel(String(value || '').replace(/(?:\s*[·•]\s*)+$/u, ''));
   }
 
   function parseDurationLabel(value) {
@@ -986,7 +995,7 @@
     const channelMetadataText = text(channelMetadata).split(/\s+[·•]\s+/)[0];
     const channelLinkLabel = channelLink?.getAttribute('aria-label') || channelLink?.getAttribute('title') || '';
     const usableChannelLinkLabel = /^(?:(?:visit|open|go to)\s+)?channel$/i.test(channelLinkLabel.trim()) ? '' : channelLinkLabel;
-    const channel = dedupeLabel(text(channelLink) || channelMetadataText || usableChannelLinkLabel || card.getAttribute('data-channel-name') || '')
+    const channel = cleanChannelLabel(text(channelLink) || channelMetadataText || usableChannelLinkLabel || card.getAttribute('data-channel-name') || '')
       .replace(/\s*\.\s*New content available\.?$/i, '').trim();
     const duration = readDuration(card);
     const meta = text(card.querySelector('#metadata-line'));
@@ -1171,7 +1180,7 @@
       id,
       title: title.slice(0, 300),
       kind: adapter.kind === 'mix' || /^RD/i.test(id) ? 'mix' : 'playlist',
-      channel: dedupeLabel(text(channelAnchor)).slice(0, 200),
+      channel: cleanChannelLabel(text(channelAnchor)).slice(0, 200),
       thumbnail: image?.currentSrc || image?.getAttribute('src') || '',
       itemCount,
       declaredItemCount: itemCount,
@@ -1214,7 +1223,7 @@
           id: currentId,
           title: title.slice(0, 300),
           kind: /^RD/i.test(currentId) ? 'mix' : 'playlist',
-          channel: dedupeLabel(text(channelAnchor)).slice(0, 200),
+      channel: cleanChannelLabel(text(channelAnchor)).slice(0, 200),
           thumbnail,
           itemCount: Math.max(itemCount || 0, items.length),
           declaredItemCount: itemCount,
@@ -1430,7 +1439,7 @@
     const bannerElement = header?.querySelector('#banner img, yt-image img, img#banner') || document.querySelector('#banner img');
     const descriptionElement = header?.querySelector('#description-container, #description, yt-description-preview-view-model, #description-inline-expander') ||
       document.querySelector('ytd-c4-tabbed-header-renderer #description-container, yt-page-header-view-model #description');
-    const name = dedupeLabel(text(nameElement) || document.title.replace(/\s*-\s*YouTube.*$/i, '').trim());
+    const name = cleanChannelLabel(text(nameElement) || document.title.replace(/\s*-\s*YouTube.*$/i, '').trim());
     return {
       key,
       name: name && !/^YouTube$/i.test(name) ? name.slice(0, 200) : '',

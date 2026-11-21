@@ -32,6 +32,13 @@ Feed-section identification depends on YouTube's rendered markup. Topic assignme
 - Missing post text receives an X-specific fallback title. Missing duration is probed from the local file. Missing or uncacheable images use the placeholder and create a stored issue; metadata work does not repeatedly retry fields X did not expose.
 - The adapter is manual and only reads visible page metadata. It does not capture X feeds, read cookies, or collect replies/comments. yt-dlp runs cookie-free; protected, unavailable, changed-format, or rate-limited X media can fail and appears in the ordinary queue/retry state.
 
+## Yahoo Finance video acquisition
+
+- On Yahoo Finance video pages, the `/videos/` catalog, `/videos/<category>/` listings, and `/videos/series/...` pages, a hover control appears over rendered VOD cards and the main player. Article players can queue all exposed items in their playlist from one control. Metadata comes from JSON-LD and visible cards, with source URLs and Yahoo content IDs validated before acquisition.
+- Clicking a control queues that Yahoo video with its visible metadata and validated HLS stream URL. The extension does not send browser credentials.
+- Yahoo source IDs map to stable YourTube-local IDs in `external_media_sources`. Yahoo captures are normal videos, labeled with Yahoo Finance provenance and a Finance topic, and can be filtered separately in Downloads.
+- The page's HLS URL is accepted only when its Yahoo media host and embedded video UUID match the captured source ID; it bypasses Yahoo's page-to-stream JSON resolver. The original page URL remains stored for provenance. The usual cookie-free yt-dlp pipeline handles download and metadata completion. Comments are recorded as unavailable. Yahoo pages without the expected player/metadata shape are not supported by this first pass; access and stream failures remain visible in the standard download state.
+
 ## Search
 
 - The header search input is available from the home and single-video views. Results appear as the user types; Enter is not needed.
@@ -57,6 +64,7 @@ Search collection requires Online mode and the extension. YouTube-mode results a
 - Playback position is persisted and restored for unfinished videos. The local view-start count increments when playback starts. Separate playback sessions accumulate wall-clock playback time only while the media timeline advances, and content time from timeline movement; seeks and stalls are excluded, replayed sections count again, playback speed affects content time, and mini-player playback counts. Simultaneous browsers are independent sessions, so totals are labeled as media playback rather than attention time.
 - The History overview and persistent sidebar estimate ad breaks avoided from cumulative local playback time. The model assumes about three ad breaks and two to three minutes of ads per ten minutes of playback; this is an illustrative estimate, not a measurement of ads YouTube would have served to a particular viewer.
 - The player supports speed/volume controls, a local download link, autoplay, smooth expanded/theater layout, fullscreen, and a responsive layout that keeps navigation and comments available around the player.
+- The Downloads page's Just Finished play action opens the correct local watch route; the lazy player bootstraps from the destination path and query instead of the page that was active before navigation.
 - The same local `<video>` element continues across internal navigation. On other pages it moves into a draggable mini player; returning to the watch view moves that element back without restarting playback. Its position is saved locally.
 - **Add to queue** on playlist and Up next cards uses the existing server-side playback queue. That queue appears in the mini player and watch view, takes priority when the current clip ends even if Autoplay is off, and removes each item after its local file is ready to play. Unavailable local media is acquired when its queued item starts.
 - Keyboard shortcuts: **J** seeks back 10 seconds, **K** and **Space** toggle play/pause, **L** seeks forward 10 seconds, **0–9** seek to 0–90%, and **F** toggles fullscreen.

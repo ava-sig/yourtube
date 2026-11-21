@@ -48,6 +48,13 @@ function isXPageSender(sender) {
   } catch { return false; }
 }
 
+function isYahooPageSender(sender) {
+  try {
+    const url = new URL(sender.url || '');
+    return url.protocol === 'https:' && (url.hostname === 'yahoo.com' || url.hostname.endsWith('.yahoo.com'));
+  } catch { return false; }
+}
+
 function parseExternalStatusUrl(value) {
   try {
     const url = new URL(String(value || ''));
@@ -69,6 +76,37 @@ async function queueExternalMedia(message, sender) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...capture, sourceUrl })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (result.mode) await saveMode(result.mode);
+  if (!response.ok && response.status !== 202) throw new Error(result.error || `YourTube returned HTTP ${response.status}`);
+  return result;
+}
+
+function parseYahooVideoUrl(value, sourceId = '') {
+  try {
+    const url = new URL(String(value || ''));
+    const isYahooHost = url.hostname === 'yahoo.com' || url.hostname.endsWith('.yahoo.com');
+    const videoPage = /^\/videos?\/.+\d(?:-[a-z]+)?\.html$/i.test(url.pathname);
+    const articlePage = url.hostname === 'finance.yahoo.com'
+      && /^\/(?:markets\/[^/]+\/articles|news)\/[^/]+\.html$/i.test(url.pathname)
+      && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(String(sourceId || ''));
+    return url.protocol === 'https:' && isYahooHost && (videoPage || articlePage) ? url.href : null;
+  } catch { return null; }
+}
+
+async function queueYahooMedia(message, sender) {
+  if (!isYahooPageSender(sender) || sender.tab?.id === undefined) throw new Error('Yahoo download controls only work on a Yahoo page.');
+  const capture = message?.capture && typeof message.capture === 'object' ? message.capture : {};
+  const sourceUrl = parseYahooVideoUrl(capture.sourceUrl, capture.sourceId);
+  const sourceId = String(capture.sourceId || '').trim();
+  if (!sourceUrl || !/^[A-Za-z0-9_-]{8,200}$/.test(sourceId)) throw new Error('The selected Yahoo video did not pass its URL or ID check.');
+  await refreshMode();
+  if (extensionMode !== 'online') throw new Error('Set YourTube Online to queue a new Yahoo download.');
+  const response = await fetch('http://127.0.0.1:4173/api/external-media', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...capture, provider: 'yahoo', sourceId, sourceUrl })
   });
   const result = await response.json().catch(() => ({}));
   if (result.mode) await saveMode(result.mode);
@@ -1182,6 +1220,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tab = await chrome.tabs.create({ url: `http://127.0.0.1:4173/shorts/${encodeURIComponent(id)}`, active: true });
       sendResponse({ ok: true, tabId: tab.id });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the local X media.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:queue-yahoo-media') {
+    queueYahooMedia(message, sender).then(result => sendResponse({ ok: true, ...result }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not queue this Yahoo video.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:get-yahoo-download-progress') {
+    const id = String(message.videoId || '');
+    if (!isYahooPageSender(sender) || !/^[A-Za-z0-9_-]{11}$/.test(id)) {
+      sendResponse({ ok: false, error: 'Invalid Yahoo media download status request.' });
+      return;
+    }
+    readDownloadProgress(id).then(download => sendResponse({ ok: true, download }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not read Yahoo download progress.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:open-yahoo-local-media') {
+    const id = String(message.videoId || '');
+    if (!isYahooPageSender(sender) || !/^[A-Za-z0-9_-]{11}$/.test(id)) {
+      sendResponse({ ok: false, error: 'Invalid Yahoo local playback request.' });
+      return;
+    }
+    (async () => {
+      const download = await readDownloadProgress(id);
+      if (download.status !== 'ready') throw new Error('The local Yahoo copy is not ready to play yet.');
+      const tab = await chrome.tabs.create({ url: `http://127.0.0.1:4173/watch/${encodeURIComponent(id)}`, active: true });
+      sendResponse({ ok: true, tabId: tab.id });
+    })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the local Yahoo video.' }));
     return true;
   }
   if (message?.type === 'yourtube:get-diagnostics') {

@@ -3,6 +3,7 @@
   const homeStyles = document.querySelector('#home-styles');
   const miniPlayer = document.querySelector('#mini-player');
   const miniVideoSlot = document.querySelector('#mini-player-video-slot');
+  const miniFullscreenToggle = document.querySelector('#mini-player-fullscreen');
   const miniTitle = document.querySelector('#mini-player-title');
   const miniState = document.querySelector('#mini-player-state');
   const miniQueuePanel = document.querySelector('#mini-player-queue-panel');
@@ -45,12 +46,39 @@
   const miniSessionStorageKey = 'yourtube-mini-player-session-v1';
   const miniQueueExpandedStorageKey = 'yourtube-mini-player-queue-expanded-v1';
   const miniLayoutStorageKey = 'yourtube-mini-player-layout-v1';
+  const playbackAudioStorageKey = 'yourtube-playback-audio-v1';
+  function readPlaybackAudioSettings() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(playbackAudioStorageKey) || 'null');
+      if (saved && Number.isFinite(Number(saved.volume))) {
+        const volume = Math.max(0, Math.min(1, Number(saved.volume)));
+        return {
+          volume,
+          muted: Boolean(saved.muted) || volume === 0,
+          lastAudibleVolume: Math.max(0, Math.min(1, Number(saved.lastAudibleVolume) || (volume > 0 ? volume : 1)))
+        };
+      }
+    } catch {}
+    return { volume: 1, muted: false, lastAudibleVolume: 1 };
+  }
+  function savePlaybackAudioSettings(video) {
+    const previous = readPlaybackAudioSettings();
+    const volume = Math.max(0, Math.min(1, Number(video.volume) || 0));
+    const settings = {
+      volume,
+      muted: Boolean(video.muted) || volume === 0,
+      lastAudibleVolume: volume > 0 ? volume : previous.lastAudibleVolume
+    };
+    try { localStorage.setItem(playbackAudioStorageKey, JSON.stringify(settings)); } catch {}
+    window.__yourtubePlaybackAudioSettings = settings;
+    return settings;
+  }
   let miniQueueItems = [];
   let miniQueueRequest = 0;
   let miniSessionActive = false;
   let miniRestoreGeneration = 0;
   let miniLayout = 'popup';
-  let miniLastVolume = 1;
+  let miniLastVolume = readPlaybackAudioSettings().lastAudibleVolume;
   let miniServerReconnectTimer = null;
   const routeCaches = new Map();
   const routeLoads = new Map();
@@ -169,6 +197,15 @@
     miniAudioNodes.mute.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
     miniAudioNodes.mute.title = muted ? 'Unmute' : 'Mute';
     miniAudioNodes.mute.querySelector('use').setAttribute('href', muted ? '#yt-icon-volume-mute' : '#yt-icon-volume');
+  }
+
+  function updateMiniFullscreenState() {
+    if (!miniFullscreenToggle) return;
+    const fullscreen = document.fullscreenElement === miniPlayer;
+    miniFullscreenToggle.textContent = fullscreen ? '⤢' : '⛶';
+    miniFullscreenToggle.setAttribute('aria-pressed', String(fullscreen));
+    miniFullscreenToggle.setAttribute('aria-label', fullscreen ? 'Exit full screen' : 'Full screen');
+    miniFullscreenToggle.title = fullscreen ? 'Exit full screen' : 'Full screen';
   }
 
   function setMiniTrackMetadata(info = {}) {
@@ -493,12 +530,15 @@
       root.append(playerHeader, watchApp);
       const fragment = document.createDocumentFragment();
       fragment.append(root);
-      const route = { kind, root, fragment, noticeLayer: null, started: false, initialPath: location.pathname };
+      const initialRouteUrl = new URL(bootOptions.initialPath || location.href, location.origin);
+      const route = { kind, root, fragment, noticeLayer: null, started: false, initialPath: initialRouteUrl.pathname };
       routeCaches.set(kind, route);
       root.hidden = true;
       document.body.insertBefore(root, miniPlayer);
       try {
         window.__yourtubePlayerRootForStartup = root;
+        window.__yourtubePlayerRouteKind = kind;
+        window.__yourtubePlayerInitialPath = initialRouteUrl.href;
         if (bootOptions.initialVideoId) {
           window.__yourtubePlayerInitialVideoId = bootOptions.initialVideoId;
           window.__yourtubePlayerInitialResumeAt = bootOptions.resumeAt;
@@ -513,6 +553,8 @@
           scheduleNoticeLayerStack();
         }
         delete window.__yourtubePlayerRootForStartup;
+        delete window.__yourtubePlayerRouteKind;
+        delete window.__yourtubePlayerInitialPath;
         delete window.__yourtubePlayerInitialVideoId;
         delete window.__yourtubePlayerInitialResumeAt;
         delete window.__yourtubePlayerInitialMiniRestore;
@@ -522,6 +564,8 @@
       } catch (error) {
         route.noticeLayer?.remove();
         delete window.__yourtubePlayerRootForStartup;
+        delete window.__yourtubePlayerRouteKind;
+        delete window.__yourtubePlayerInitialPath;
         delete window.__yourtubePlayerInitialVideoId;
         delete window.__yourtubePlayerInitialResumeAt;
         delete window.__yourtubePlayerInitialMiniRestore;
@@ -558,6 +602,7 @@
       for (const type of ['play', 'pause', 'ended', 'loadedmetadata', 'durationchange', 'volumechange']) video.addEventListener(type, () => {
         if (type === 'play') delete video.dataset.yourtubeAutoplayBlocked;
         updateMiniPlaybackState(video);
+        if (type === 'volumechange' && video.dataset.yourtubeMutedAutoplayFallback !== 'true') savePlaybackAudioSettings(video);
         saveMiniSession(video, type !== 'loadedmetadata');
       });
       video.addEventListener('timeupdate', () => { updateMiniAudioState(video); saveMiniSession(video); });
@@ -630,6 +675,7 @@
     }
     clearMiniSession();
     video.controls = false;
+    video.removeAttribute('controlsList');
     shell.insertBefore(video, shell.firstElementChild);
     setMiniPlayerVisible(false);
   }
@@ -702,7 +748,7 @@
       miniVideoSlot.replaceChildren();
       window.dispatchEvent(new CustomEvent('yourtube-mini-restore-cancelled'));
     }
-    const route = await ensurePlayerRoute(kind);
+    const route = await ensurePlayerRoute(kind, { initialPath: url.href });
     if (token !== navigationToken) return;
     if (activeRoute === 'watch' && kind !== 'watch') handoffWatchPlayback();
     if (kind !== 'watch') document.body.classList.remove('yourtube-shorts-page', 'yourtube-shorts-comments-open');
@@ -725,7 +771,8 @@
       const queueSelection = new URLSearchParams(url.search).get('yourtubeQueueItem');
       const differentLoadedVideo = Boolean(video && video.dataset.yourtubeVideoId !== requestedId);
       const routeWasCreatedForAnotherPath = !video && route.initialPath !== url.pathname;
-      if (window.yourtubeWatchNavigate && (differentLoadedVideo || routeWasCreatedForAnotherPath || queueSelection)) {
+      const shortsModeChanged = Boolean(window.yourtubeIsShortsMode?.()) !== targetIsShorts;
+      if (window.yourtubeWatchNavigate && (differentLoadedVideo || routeWasCreatedForAnotherPath || queueSelection || shortsModeChanged)) {
         window.yourtubeWatchNavigate(url.href, { fromRouter: true, refreshSameVideo: Boolean(queueSelection) });
       }
     }
@@ -798,6 +845,7 @@
       old.remove();
     }
     event.detail.video.controls = true;
+    event.detail.video.setAttribute('controlsList', 'nofullscreen');
     miniTitle.textContent = event.detail.title || event.detail.video.dataset.yourtubeVideoId || 'Your local video';
     miniSessionActive = true;
     if (event.detail.miniRestore || Number(event.detail.resumeAt) > 5) {
@@ -866,7 +914,10 @@
   };
   document.querySelector('#mini-player-return').addEventListener('click', returnToCurrentVideo);
   document.querySelector('#mini-player-audio-return').addEventListener('click', returnToCurrentVideo);
-  document.querySelector('#mini-player-minimize').addEventListener('click', () => {
+  document.querySelector('#mini-player-minimize').addEventListener('click', async () => {
+    if (document.fullscreenElement === miniPlayer) {
+      try { await document.exitFullscreen(); } catch {}
+    }
     setMiniLayout('bar');
     miniAudioNodes.play.focus();
   });
@@ -874,6 +925,17 @@
     setMiniLayout('popup');
     document.querySelector('#mini-player-minimize').focus();
   });
+  miniFullscreenToggle?.addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement === miniPlayer) await document.exitFullscreen();
+      else {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        await miniPlayer.requestFullscreen();
+      }
+    } catch {}
+  });
+  document.addEventListener('fullscreenchange', updateMiniFullscreenState);
+  updateMiniFullscreenState();
   miniAudioNodes.play.addEventListener('click', () => {
     const video = miniVideoSlot.querySelector('video');
     if (!video) return;
@@ -891,18 +953,22 @@
   miniAudioNodes.mute.addEventListener('click', () => {
     const video = miniVideoSlot.querySelector('video');
     if (!video) return;
+    delete video.dataset.yourtubeMutedAutoplayFallback;
     const shouldUnmute = video.muted || video.volume === 0;
-    if (shouldUnmute && video.volume === 0) video.volume = miniLastVolume || 1;
+    if (shouldUnmute && video.volume === 0) video.volume = miniLastVolume || readPlaybackAudioSettings().lastAudibleVolume || 1;
     else if (!shouldUnmute && video.volume > 0) miniLastVolume = video.volume;
     video.muted = !shouldUnmute;
+    savePlaybackAudioSettings(video);
     updateMiniAudioState(video);
   });
   miniAudioNodes.volume.addEventListener('input', () => {
     const video = miniVideoSlot.querySelector('video');
     if (!video) return;
+    delete video.dataset.yourtubeMutedAutoplayFallback;
     video.volume = Math.max(0, Math.min(1, Number(miniAudioNodes.volume.value)));
     if (video.volume > 0) miniLastVolume = video.volume;
     video.muted = video.volume === 0;
+    savePlaybackAudioSettings(video);
     updateMiniAudioState(video);
   });
   const closeMiniPlayer = () => {
