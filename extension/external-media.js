@@ -6,9 +6,17 @@
   const articleControls = new WeakMap();
   const liveControls = new Set();
   const statusPath = /\/(?:@?[\p{L}\p{N}._-]{1,100}\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?/u;
+  const postContainerSelector = '[data-testid="tweet"], article[role="article"], article';
+  const playerSelector = '[data-testid="videoPlayer"], [data-testid="videoComponent"], video';
   let scanTimer = 0;
   let contextInvalidated = false;
 
+  const postContainers = () => {
+    const tweets = [...document.querySelectorAll('[data-testid="tweet"]')];
+    if (tweets.length) return tweets;
+    const roleArticles = [...document.querySelectorAll('article[role="article"]')];
+    return roleArticles.length ? roleArticles : [...document.querySelectorAll('article')];
+  };
   const cleanText = (value, max = 5000) => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
   const safeImage = value => {
     try {
@@ -18,7 +26,7 @@
   };
   const postUrlFrom = article => {
     const links = [...article.querySelectorAll('a[href*="/status/"]')]
-      .filter(link => link.closest('article[data-testid="tweet"]') === article);
+      .filter(link => link.closest(postContainerSelector) === article);
     const candidate = links.map(link => {
       let url;
       try { url = new URL(link.href, location.href); } catch { return null; }
@@ -26,7 +34,13 @@
       if (!match || !/^https:$/.test(url.protocol) || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)) return null;
       return { sourceId: match[1], url };
     }).filter(Boolean);
-    const selected = candidate.find(item => item.url.pathname.includes('/status/'));
+    const routeMatch = location.pathname.match(/^\/(?:@?([\p{L}\p{N}._-]{1,100})\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?$/u);
+    const primaryVideoPost = routeMatch && postContainers()
+      .find(post => post.querySelector(playerSelector));
+    const currentStatus = routeMatch && primaryVideoPost === article
+      ? { sourceId: routeMatch[2], url: new URL(location.href) }
+      : null;
+    const selected = candidate.find(item => item.sourceId === routeMatch?.[2]) || currentStatus || candidate[0] || null;
     if (!selected) return null;
     const statusUrl = new URL(`https://x.com/i/web/status/${selected.sourceId}`);
     const handle = selected.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1]?.replace(/^@/, '');
@@ -199,10 +213,22 @@
     }
   }
 
+  function bindPlayerHover(control, player) {
+    if (control.player === player) return;
+    control.player?.removeEventListener('pointerenter', control.onPlayerEnter);
+    control.player?.removeEventListener('pointerleave', control.onPlayerLeave);
+    control.player = player;
+    control.onPlayerEnter = () => { control.hovered = true; control.host.dataset.hovered = 'true'; };
+    control.onPlayerLeave = () => { control.hovered = false; updateHover(control); };
+    player.addEventListener('pointerenter', control.onPlayerEnter, { passive: true });
+    player.addEventListener('pointerleave', control.onPlayerLeave, { passive: true });
+    control.hovered = player.matches(':hover');
+  }
+
   function addControl(article, player, capture) {
     let control = articleControls.get(article);
     if (control?.host.isConnected) {
-      control.player = player;
+      bindPlayerHover(control, player);
       control.capture = capture;
       const state = postStates.get(capture.sourceId) || { sourceId: capture.sourceId, status: 'idle', progress: 0, issues: [], capture };
       state.capture = capture;
@@ -223,15 +249,15 @@
     const button = shadow.querySelector('button');
     const caption = shadow.querySelector('.caption');
     const issues = shadow.querySelector('.issues');
-    control = { article, player, host, button, caption, issues, sourceId: capture.sourceId, capture, hovered: false };
+    control = { article, host, button, caption, issues, sourceId: capture.sourceId, capture, hovered: false };
+    bindPlayerHover(control, player);
     articleControls.set(article, control);
     liveControls.add(control);
     host.addEventListener('mouseenter', () => { control.hovered = true; host.dataset.hovered = 'true'; });
     host.addEventListener('mouseleave', () => { control.hovered = false; updateHover(control); });
     button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); void activate(control.sourceId); });
-    player.addEventListener('pointerenter', () => { control.hovered = true; host.dataset.hovered = 'true'; }, { passive: true });
-    player.addEventListener('pointerleave', () => { control.hovered = false; updateHover(control); }, { passive: true });
     (document.body || document.documentElement).append(host);
+    if (control.hovered) host.dataset.hovered = 'true';
     position(control);
     const state = postStates.get(capture.sourceId) || { sourceId: capture.sourceId, status: 'idle', progress: 0, issues: [], capture };
     state.capture = capture;
@@ -260,9 +286,15 @@
 
   function scan() {
     scanTimer = 0;
-    const articles = document.querySelectorAll('article[data-testid="tweet"]');
+    const articles = postContainers();
     for (const article of articles) {
-      const player = article.querySelector('[data-testid="videoPlayer"]') || article.querySelector('video')?.parentElement;
+      const players = [...article.querySelectorAll(playerSelector)];
+      const visiblePlayer = players.find(candidate => {
+        const rect = candidate.getBoundingClientRect();
+        return rect.width >= 80 && rect.height >= 70;
+      });
+      const firstPlayer = players[0];
+      const player = visiblePlayer || (firstPlayer?.matches('video') ? firstPlayer.parentElement : firstPlayer);
       if (!player) continue;
       const capture = capturePost(article, player);
       if (!capture) continue;
@@ -286,7 +318,7 @@
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.documentElement, { childList: true, subtree: true });
   document.addEventListener('pointerover', event => {
-    if (event.target?.closest?.('article[data-testid="tweet"]')) scheduleScan();
+    if (event.target?.closest?.(postContainerSelector)) scheduleScan();
   }, { passive: true });
   window.addEventListener('scroll', () => requestAnimationFrame(() => liveControls.forEach(position)), { passive: true });
   window.addEventListener('resize', () => requestAnimationFrame(() => liveControls.forEach(position)), { passive: true });

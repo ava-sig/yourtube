@@ -954,15 +954,21 @@
     return /\/playables?(?:\/|\?|$)/i.test(href) || /\bplayables?\b/i.test(anchor.getAttribute('aria-label') || '');
   }
 
-  function acquisitionExclusionReason(card) {
+  function acquisitionExclusion(card) {
     if (card.closest('ytd-movie-renderer, ytd-grid-movie-renderer, ytd-compact-movie-renderer, ytd-movie-playlist-renderer')) {
-      return 'movie-listing';
+      return { reason: 'movie-listing', evidence: 'YouTube rendered this card as a movie listing.' };
     }
-    const markers = [...card.querySelectorAll('ytd-badge-supported-renderer, .yt-badge, [aria-label*="rent" i], [aria-label*="buy" i], [aria-label*="paid" i], [aria-label*="members only" i], [aria-label*="premium" i], [title*="rent" i], [title*="buy" i], [title*="paid" i], [title*="premium" i]')]
-      .map(element => `${text(element)} ${element.getAttribute('aria-label') || ''} ${element.getAttribute('title') || ''}`).join(' ');
-    return /\b(?:buy or rent|rent or buy|paid(?: content)?|members[- ]only|available to rent|available to buy|rent this movie|buy this movie|purchased|included with (?:youtube )?premium|available with (?:youtube )?premium|youtube premium exclusive)\b/i.test(markers)
-      ? 'paid-content'
-      : '';
+    const paidLabelPattern = /^(?:buy or rent|rent or buy|paid content|members[- ]only|available to rent|available to buy|rent this movie|buy this movie|purchased|included with (?:youtube )?premium|available with (?:youtube )?premium|youtube premium(?: exclusive)?)$/i;
+    const badgeElements = [...card.querySelectorAll('ytd-badge-supported-renderer, .yt-badge')];
+    const explicitAriaLabels = [...card.querySelectorAll('[aria-label]')]
+      .map(element => element.getAttribute('aria-label') || '')
+      .filter(label => paidLabelPattern.test(label.replace(/\s+/g, ' ').trim().replace(/[.!·•]+$/g, '')));
+    const labels = [...badgeElements
+      .flatMap(element => [text(element), element.getAttribute('aria-label') || '', element.getAttribute('title') || '']), ...explicitAriaLabels]
+      .map(value => value.replace(/\s+/g, ' ').trim().replace(/[.!·•]+$/g, ''))
+      .filter(Boolean);
+    const evidence = labels.find(label => paidLabelPattern.test(label));
+    return evidence ? { reason: 'paid-content', evidence: `YouTube card badge: ${evidence}` } : null;
   }
 
   function readCard(card) {
@@ -973,8 +979,8 @@
     const id = videoIdFrom(anchor.href);
     const titleElement = card.querySelector('#video-title, h3, [title]');
     const title = text(titleElement) || titleElement?.getAttribute('title') || anchor.getAttribute('aria-label') || '';
-    const excludedReason = acquisitionExclusionReason(card);
-    if (!id || ((!title || /^watch$/i.test(title.trim())) && !excludedReason)) return null;
+    const exclusion = acquisitionExclusion(card);
+    if (!id || ((!title || /^watch$/i.test(title.trim())) && !exclusion)) return null;
 
     const section = card.closest('ytd-rich-section-renderer');
     const sectionTitle = text(section?.querySelector('#title, h2, yt-formatted-string'));
@@ -1018,7 +1024,8 @@
       ...publication,
       kind: anchor.pathname.startsWith('/shorts/') ? 'short' : 'normal',
       mixId: /^RD/i.test(sourcePlaylistId) ? sourcePlaylistId : '',
-      acquisitionExclusionReason: excludedReason,
+      acquisitionExclusionReason: exclusion?.reason || '',
+      acquisitionExclusionEvidence: exclusion?.evidence || '',
       section: trackedSearch() ? 'search' : new URL(location.href).searchParams.has('list') ? 'playlist' : /top news/i.test(sectionTitle) ? 'news' : 'home',
       topic,
       sourceChannelKey: source?.channelKey || '',
@@ -1672,7 +1679,7 @@
       return;
     }
     const signature = JSON.stringify([
-      cards.map(video => [video.id, video.title, video.channel, video.thumbnail, video.avatar, video.duration, video.acquisitionExclusionReason, video.section, video.topic, video.sourceChannelKey, video.sourceTab, video.provenance]),
+      cards.map(video => [video.id, video.title, video.channel, video.thumbnail, video.avatar, video.duration, video.acquisitionExclusionReason, video.acquisitionExclusionEvidence, video.section, video.topic, video.sourceChannelKey, video.sourceTab, video.provenance]),
       homepageLayout?.sections.map(section => [section.key, section.title, section.kind, section.topic, section.position, section.placements.map(item => [item.id, item.position, item.mixId])]) || null,
       homepageCategories.map(category => [category.key, category.title, category.position]),
       subscriptions.map(subscription => [subscription.key, subscription.name, subscription.avatar])

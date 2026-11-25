@@ -134,6 +134,14 @@ These notes capture the current choices and their practical consequences. They d
 
 **Consequence:** Ordinary failures retry with increasing delays; after ten failures items remain paused. In `auto` mode, a sign-in/bot-check signal starts a shared cooldown and serializes requests. The downloader still does not use cookies.
 
+## Keep system decisions inspectable
+
+**Decision:** Write API write outcomes, consequential state transitions, and policy decisions to an append-only SQLite `system_action_ledger`, including the responsible component/rule and sanitized evidence. Do not record routine read/poll requests or request bodies. Require a video-specific YouTube paid-content diagnostic or an explicit rendered paid badge before excluding a video, and provide a manual, ledgered reversal.
+
+**Reason:** A permanent exclusion deletes the active stub and can look like an ordinary missing-video failure. Without the decision and its evidence, users cannot distinguish a correct policy result from a false positive or recover the item safely.
+
+**Consequence:** API mutation outcomes, download and duration state transitions, failure classifications, exclusions, direct-ID resolver decisions, and reversals are inspectable through `/api/system-ledger`. The ledger starts with this implementation; it cannot reconstruct evidence for earlier decisions, but those records can still be reversed with a new event explaining the review.
+
 ## Online and Offline are policy modes
 
 **Decision:** Online requires connectivity validation. Offline pauses discovery and retries, restricts surfaces to local content, and runs a preparation sequence over downloaded assets. A normal switch waits for active work; an immediate switch pauses preparation for later resume.
@@ -190,6 +198,14 @@ These notes capture the current choices and their practical consequences. They d
 
 **Consequence:** Artist affinity is inferred from channel identity and title prefixes; style affinity is limited to tags discoverable in stored titles, channel descriptions, topic/section fields, and playlist names. It is not an audio fingerprint or a promise that a never-heard artist is similar. Missing tags mean the candidate receives freshness/variety consideration but no invented style affinity.
 
+## Keep automatic playlists as saved rules over the local library
+
+**Decision:** Store a smart playlist's matching rules and resolve its membership from the current video library when the playlist is opened or refreshed. Support source, comma-separated alternative terms matched against title/topic/section/channel, local-only, unwatched-only, liked-only, ordering, and a bounded result count. Keep a short-lived playback snapshot so changes to views or downloads cannot reorder an active playlist session. Exclude Shorts.
+
+**Reason:** A fixed snapshot becomes stale as stubs arrive, downloads finish, and viewing or like state changes. Saved rules make the playlist follow those changes without creating duplicate playlist-item rows or adding a remote recommendation dependency.
+
+**Consequence:** Membership is deterministic for the same database state and criteria. It refreshes on open or explicit refresh; it does not continuously poll while the playlist remains on screen. Source/category matching is limited to metadata already stored locally. A playback snapshot expires after six hours or server restart.
+
 ## Preserve one local player across app navigation
 
 **Decision:** Keep one watch view and one media element alive in the app shell. Move that same element into a draggable mini player when a user navigates away, and restore it on return. Use the existing SQLite playback queue for playlist, card, and mini-player actions.
@@ -221,3 +237,11 @@ These notes capture the current choices and their practical consequences. They d
 **Reason:** Provider IDs have different formats and identity rules. A mapping table keeps the app's video, playback, checksum, and filename references stable while preserving the exact source identity and making future adapters possible.
 
 **Consequence:** X posts can have a post ID, a different yt-dlp media ID, and a YourTube-local ID; all are retained with explicit roles. The browser sends only rendered post metadata and the canonical status URL, never cookies or direct media URLs. This first adapter does not passively collect X feed stubs or comments/replies. X metadata can omit title, author, poster, avatar, or duration, and yt-dlp support or X access policies can change; the app records those gaps and surfaces download errors instead of treating the X pipeline as equivalent to YouTube's richer rendered-page capture.
+
+## Generate Magic Playlists from local signals
+
+**Decision:** Derive temporary homepage playlists from same-day source downloads, recurring named terms in recent unplayed local downloads, and repeated topic labels or phrases in recent unplayed stubs. Match named topics back across the local library so each playlist can include the seed downloads, related viewing history, and matching stubs. Interleave the cards among homepage video grids and keep a generated membership snapshot stable for six hours of playback.
+
+**Reason:** The library already records source, title/topic/section, download time, views, and playback progress. Those signals can create timely, personal playlists without requiring a remote inference service or changing the stored media model.
+
+**Consequence:** Magic Playlists are generated on demand and are not saved as editable user playlists. Offline mode only includes local files; Shorts and X media are excluded. The current theme and entity discovery is a conservative deterministic text heuristic, so a detected “emerging theme” means a repeated stored label or phrase, not a model-verified semantic relationship. Cards use a restrained blue-pink aura and reduced-motion-aware sparkle animation.

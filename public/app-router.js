@@ -249,6 +249,14 @@
     try { localStorage.removeItem(miniSessionStorageKey); } catch {}
   }
 
+  function disposeLivePlayback(video) {
+    if (video?.dataset.yourtubeLivePlayback !== 'true') return;
+    video.dispatchEvent(new Event('yourtube-dispose-live-playback'));
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+
   function saveMiniSession(video, force = false) {
     if (!miniSessionActive || !video || !video.dataset.yourtubeVideoId) return;
     if (video.dataset.yourtubeMediaKind === 'short') {
@@ -278,7 +286,7 @@
       id,
       kind: video.dataset.yourtubeMediaKind || 'normal',
       title: miniTitle.textContent || id,
-      currentTime: Math.max(0, Number(video.currentTime) || 0),
+      currentTime: video.dataset.yourtubeLivePlayback === 'true' ? 0 : Math.max(0, Number(video.currentTime) || 0),
       duration: Number.isFinite(video.duration) ? Math.max(0, video.duration) : 0,
       updatedAt: new Date(now).toISOString()
     };
@@ -291,6 +299,7 @@
   function suppressMiniPlayerForShorts() {
     const video = miniVideoSlot.querySelector('video');
     if (video) {
+      disposeLivePlayback(video);
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -633,6 +642,7 @@
     }
     const previous = miniVideoSlot.querySelector('video');
     if (previous && previous !== video) {
+      disposeLivePlayback(previous);
       previous.pause();
       previous.removeAttribute('src');
       previous.load();
@@ -839,6 +849,7 @@
     }
     const old = miniVideoSlot.querySelector('video');
     if (old && old !== event.detail.video) {
+      disposeLivePlayback(old);
       old.pause();
       old.removeAttribute('src');
       old.load();
@@ -974,6 +985,7 @@
   const closeMiniPlayer = () => {
     const video = miniVideoSlot.querySelector('video');
     if (video) saveMiniSession(video, true);
+    if (video) disposeLivePlayback(video);
     if (video) video.pause();
     clearMiniSession();
     window.dispatchEvent(new CustomEvent('yourtube-mini-restore-cancelled'));

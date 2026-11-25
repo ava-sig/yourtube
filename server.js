@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { Readable } from 'node:stream';
 import { constants as fsConstants, createReadStream, existsSync, readFileSync, unlinkSync, watch as watchFileSystem } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { access, copyFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
@@ -87,12 +88,18 @@ const hostArgument = process.argv.slice(2).find(argument => argument.startsWith(
 const hostIndex = process.argv.indexOf('--host');
 const host = hostArgument || (hostIndex >= 0 ? process.argv[hostIndex + 1] : '') || process.env.HOST || '127.0.0.1';
 const jobs = new Map();
+const livePlaybackSessions = new Map();
+const livePlaybackIdleTimeoutMs = 180_000;
+let livePlaybackCleanupTimer = null;
 const downloadStartingIds = new Set();
 const downloadedMediaFileSizeCache = new Map();
 const downloadedMediaFileSizeCacheTtlMs = 30_000;
 const commentJobs = new Map();
 const channelLookups = new Map();
 let shortsApiCache = null;
+const smartPlaylistSnapshots = new Map();
+const magicPlaylistSnapshots = new Map();
+const magicPlaylistResponseCache = new Map();
 let shortsApiCacheExpiresAt = 0;
 let downloadedMetadataWorkerRunning = false;
 const ffmpegAvailable = spawnSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
@@ -849,6 +856,7 @@ database.exec(`
     source_url TEXT NOT NULL DEFAULT '',
     channel TEXT NOT NULL DEFAULT '',
     thumbnail TEXT NOT NULL DEFAULT '',
+    rules_json TEXT NOT NULL DEFAULT '{}',
     declared_item_count INTEGER NOT NULL DEFAULT 0,
     is_complete INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -1155,6 +1163,26 @@ database.exec(`
     metadata_json TEXT NOT NULL DEFAULT '{}',
     saved_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS system_action_ledger (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'system',
+    action TEXT NOT NULL,
+    entity_type TEXT NOT NULL DEFAULT '',
+    entity_id TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    reason_code TEXT NOT NULL DEFAULT '',
+    source_component TEXT NOT NULL DEFAULT '',
+    rule_id TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX IF NOT EXISTS system_action_ledger_entity_time ON system_action_ledger (entity_type, entity_id, occurred_at DESC);
+  CREATE INDEX IF NOT EXISTS system_action_ledger_action_time ON system_action_ledger (action, occurred_at DESC);
+  CREATE TRIGGER IF NOT EXISTS system_action_ledger_no_update
+    BEFORE UPDATE ON system_action_ledger BEGIN SELECT RAISE(ABORT, 'system_action_ledger is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS system_action_ledger_no_delete
+    BEFORE DELETE ON system_action_ledger BEGIN SELECT RAISE(ABORT, 'system_action_ledger is append-only'); END;
   CREATE TABLE IF NOT EXISTS extension_duration_baseline (
     extension_version TEXT NOT NULL,
     video_id TEXT NOT NULL,
@@ -1199,6 +1227,46 @@ database.exec(`
     PRIMARY KEY (search_id, video_id)
   );
 `);
+
+function sanitizeLedgerText(value, limit = 2000) {
+  return String(value || '')
+    .replace(/https?:\/\/\S+/gi, '[url omitted]')
+    .replace(/(authorization|cookie|set-cookie|token|api[_ -]?key|signature|sig)=?[^\s,;]*/gi, '$1=[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, limit);
+}
+
+function sanitizeLedgerValue(value, depth = 0) {
+  if (typeof value === 'string') return sanitizeLedgerText(value, 2000);
+  if (Array.isArray(value)) return value.slice(0, 100).map(item => sanitizeLedgerValue(item, depth + 1));
+  if (!value || typeof value !== 'object' || depth >= 6) return value;
+  return Object.fromEntries(Object.entries(value).slice(0, 100).map(([key, item]) => [
+    sanitizeLedgerText(key, 100), /password|secret|cookie|authorization|api.?key|credential/i.test(key)
+      ? '[redacted]'
+      : sanitizeLedgerValue(item, depth + 1)
+  ]));
+}
+
+function recordSystemAction({
+  actor = 'system', action, entityType = '', entityId = '', outcome = '', reasonCode = '',
+  sourceComponent = '', ruleId = '', evidence = '', details = {}
+}) {
+  const safeDetails = sanitizeLedgerValue(details && typeof details === 'object' ? details : { value: details });
+  const serialized = JSON.stringify(safeDetails);
+  const boundedDetails = serialized.length <= 16_000
+    ? serialized
+    : JSON.stringify({ truncated: true, originalCharacters: serialized.length, preview: sanitizeLedgerText(serialized, 15_000) });
+  const result = database.prepare(`INSERT INTO system_action_ledger
+    (occurred_at, actor, action, entity_type, entity_id, outcome, reason_code, source_component, rule_id, evidence, details_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(new Date().toISOString(), sanitizeLedgerText(actor, 40), sanitizeLedgerText(action, 120),
+      sanitizeLedgerText(entityType, 80), sanitizeLedgerText(entityId, 200), sanitizeLedgerText(outcome, 120),
+      sanitizeLedgerText(reasonCode, 120), sanitizeLedgerText(sourceComponent, 160), sanitizeLedgerText(ruleId, 160),
+      sanitizeLedgerText(evidence), boundedDetails);
+  return Number(result.lastInsertRowid);
+}
+
 migrateYouTubeSourceAvailability(database);
 try { database.exec('ALTER TABLE video_preferences ADD COLUMN liked INTEGER NOT NULL DEFAULT 0'); }
 catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
@@ -1218,6 +1286,14 @@ if (keepTranscriptionAudio) {
 }
 // Older builds treated permanently unavailable live recordings like paid-content exclusions.
 // Keep those entries eligible for metadata recapture; only paid/movie content is blocklisted.
+for (const row of database.prepare("SELECT video_id AS id, reason FROM acquisition_exclusions WHERE reason = 'unavailable-source'").all()) {
+  recordSystemAction({
+    action: 'acquisition.exclusion_migrated', entityType: 'video', entityId: row.id,
+    outcome: 'removed', reasonCode: row.reason, sourceComponent: 'startup-migration',
+    ruleId: 'unavailable-source-exclusion-cleanup-v1',
+    details: { note: 'Legacy unavailable-source exclusions were made eligible for metadata recapture.' }
+  });
+}
 database.prepare("DELETE FROM acquisition_exclusions WHERE reason = 'unavailable-source'").run();
 database.prepare(`INSERT OR IGNORE INTO download_metadata (video_id, status, phase, attempts, next_attempt_at, message, updated_at)
   SELECT video_id, 'pending', 'queued', 0, '', 'Preparing local metadata for this media.', updated_at
@@ -1368,6 +1444,9 @@ try { database.exec('ALTER TABLE video_progress ADD COLUMN completed INTEGER NOT
   if (!String(error.message).includes('duplicate column name')) throw error;
 }
 try { database.exec("ALTER TABLE playlists ADD COLUMN kind TEXT NOT NULL DEFAULT 'playlist'"); } catch (error) {
+  if (!String(error.message).includes('duplicate column name') && !String(error.message).includes('no such table')) throw error;
+}
+try { database.exec("ALTER TABLE playlists ADD COLUMN rules_json TEXT NOT NULL DEFAULT '{}'"); } catch (error) {
   if (!String(error.message).includes('duplicate column name') && !String(error.message).includes('no such table')) throw error;
 }
 database.prepare("UPDATE playlists SET kind = 'mix', source_url = 'https://www.youtube.com/watch?list=' || playlist_id WHERE source = 'youtube' AND playlist_id GLOB 'RD*'").run();
@@ -1718,11 +1797,32 @@ function formatDurationSeconds(input) {
 const acquisitionExclusionReasons = new Set(['movie-listing', 'paid-content']);
 function normalizeAcquisitionExclusionReason(value) {
   const reason = String(value?.acquisitionExclusionReason || value?.exclusionReason || '').trim();
-  return acquisitionExclusionReasons.has(reason) ? reason : '';
+  if (!acquisitionExclusionReasons.has(reason)) return '';
+  const evidence = String(value?.acquisitionExclusionEvidence || '').replace(/\s+/g, ' ').trim();
+  if (reason === 'movie-listing' && evidence !== 'YouTube rendered this card as a movie listing.') return '';
+  if (reason === 'paid-content' && !/^YouTube card badge:\s*(?:buy or rent|rent or buy|paid content|members[- ]only|available to rent|available to buy|rent this movie|buy this movie|purchased|included with (?:youtube )?premium|available with (?:youtube )?premium|youtube premium(?: exclusive)?)$/i.test(evidence)) return '';
+  return reason;
 }
 
 function isAcquisitionExcluded(id) {
   return Boolean(database.prepare('SELECT 1 FROM acquisition_exclusions WHERE video_id = ?').get(id));
+}
+
+function paidContentDiagnostic(rawMessage, videoId) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(videoId || ''))) return null;
+  const escapedId = String(videoId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const diagnosticPattern = new RegExp(`^\\s*ERROR:\\s*\\[youtube\\]\\s*${escapedId}:\\s*(.+)$`, 'i');
+  const paidReasonPattern = /(?:this video requires (?:a )?payment to watch|paid content|purchase this video|this video is only available to (?:channel )?members|this video is available to (?:this )?channel(?:'s|’s) members|members[- ]only content|join this channel to get access to members[- ]only|requires (?:a )?(?:youtube )?premium|available only with (?:youtube )?premium|included with (?:youtube )?premium)/i;
+  for (const line of String(rawMessage || '').split(/\r?\n/)) {
+    const match = diagnosticPattern.exec(line);
+    if (match && paidReasonPattern.test(match[1])) {
+      return {
+        ruleId: 'youtube-paid-content-diagnostic-v2',
+        evidence: sanitizeLedgerText(line, 1000)
+      };
+    }
+  }
+  return null;
 }
 
 const externalMediaPublicById = new Map(database.prepare(`SELECT video_id AS id, provider, source_id AS sourceId,
@@ -2136,21 +2236,9 @@ function finalizeStalledCaptures() {
   return { channel: stalledSections + orphanedSections, searches: stalledSearches };
 }
 
-function excludeAcquisitionVideo(id, reason) {
+function excludeAcquisitionVideo(id, reason, audit = {}) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || '')) || !acquisitionExclusionReasons.has(reason)) return false;
   const now = new Date().toISOString();
-  database.prepare(`INSERT INTO acquisition_exclusions (video_id, reason, excluded_at) VALUES (?, ?, ?)
-    ON CONFLICT(video_id) DO UPDATE SET reason = excluded.reason, excluded_at = MIN(acquisition_exclusions.excluded_at, excluded.excluded_at)`)
-    .run(id, reason, now);
-
-  const activeJob = jobs.get(id);
-  if (activeJob?.process && activeJob.process.exitCode === null && activeJob.process.signalCode === null) {
-    activeJob.acquisitionExclusionReason = reason;
-    activeJob.discardRequested = true;
-    activeJob.process.kill('SIGTERM');
-    return true;
-  }
-
   const dependentTables = [
     'channel_items', 'playlist_items', 'playback_queue', 'search_results',
     'search_history_results', 'search_history_clicks', 'video_provisions', 'video_provenance',
@@ -2158,21 +2246,134 @@ function excludeAcquisitionVideo(id, reason) {
     'video_views', 'video_preferences', 'download_metadata', 'download_retry_queue',
     'playlist_download_queue', 'extension_duration_baseline', 'downloads'
   ];
-  const existingSnapshot = database.prepare('SELECT metadata_json FROM excluded_acquisition_metadata WHERE video_id = ?').get(id);
-  const hasActiveMetadata = Boolean(database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id));
-  if (hasActiveMetadata && (!existingSnapshot || existingSnapshot.metadata_json === '{}')) {
-    const snapshot = {
-      video: database.prepare('SELECT * FROM videos WHERE video_id = ?').get(id) || null,
-      related: Object.fromEntries(dependentTables.map(table => [table, database.prepare(`SELECT * FROM ${table} WHERE video_id = ?`).all(id)]))
-    };
-    database.prepare(`INSERT INTO excluded_acquisition_metadata (video_id, metadata_json, saved_at) VALUES (?, ?, ?)
-      ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, saved_at = excluded.saved_at`)
-      .run(id, JSON.stringify(snapshot), now);
+  const ownsTransaction = !database.isTransaction;
+  if (ownsTransaction) database.exec('BEGIN IMMEDIATE');
+  let removedRelatedRows = 0;
+  let removedVideoRecord = false;
+  try {
+    const previousExclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(id);
+    database.prepare(`INSERT INTO acquisition_exclusions (video_id, reason, excluded_at) VALUES (?, ?, ?)
+      ON CONFLICT(video_id) DO UPDATE SET reason = excluded.reason, excluded_at = MIN(acquisition_exclusions.excluded_at, excluded.excluded_at)`)
+      .run(id, reason, now);
+
+    const activeJob = jobs.get(id);
+    if (activeJob?.process && activeJob.process.exitCode === null && activeJob.process.signalCode === null) {
+      activeJob.acquisitionExclusionReason = reason;
+      activeJob.acquisitionExclusionAudit = audit;
+      activeJob.discardRequested = true;
+      recordSystemAction({
+        action: 'acquisition.exclusion_requested', entityType: 'video', entityId: id,
+        outcome: 'pending-download-stop', reasonCode: reason,
+        sourceComponent: audit.sourceComponent || 'acquisition-policy',
+        ruleId: audit.ruleId || '', evidence: audit.evidence || '',
+        details: { activeDownload: true, wasAlreadyExcluded: Boolean(previousExclusion), auditDetails: audit.details || {} }
+      });
+      if (ownsTransaction) database.exec('COMMIT');
+      activeJob.process.kill('SIGTERM');
+      return true;
+    }
+
+    const existingSnapshot = database.prepare('SELECT metadata_json FROM excluded_acquisition_metadata WHERE video_id = ?').get(id);
+    const hasActiveMetadata = Boolean(database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id));
+    if (hasActiveMetadata && (!existingSnapshot || existingSnapshot.metadata_json === '{}')) {
+      const snapshot = {
+        video: database.prepare('SELECT * FROM videos WHERE video_id = ?').get(id) || null,
+        related: Object.fromEntries(dependentTables.map(table => [table, database.prepare(`SELECT * FROM ${table} WHERE video_id = ?`).all(id)]))
+      };
+      database.prepare(`INSERT INTO excluded_acquisition_metadata (video_id, metadata_json, saved_at) VALUES (?, ?, ?)
+        ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, saved_at = excluded.saved_at`)
+        .run(id, JSON.stringify(snapshot), now);
+    }
+    for (const table of dependentTables) removedRelatedRows += database.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(id).changes;
+    removedVideoRecord = Boolean(database.prepare('DELETE FROM videos WHERE video_id = ?').run(id).changes);
+    recordSystemAction({
+      action: 'acquisition.excluded', entityType: 'video', entityId: id,
+      outcome: 'excluded-and-cleaned', reasonCode: reason,
+      sourceComponent: audit.sourceComponent || 'acquisition-policy',
+      ruleId: audit.ruleId || '', evidence: audit.evidence || '',
+      details: {
+        wasAlreadyExcluded: Boolean(previousExclusion), previousReason: previousExclusion?.reason || '',
+        removedVideoRecord, removedRelatedRows,
+        snapshotSaved: Boolean(hasActiveMetadata && (!existingSnapshot || existingSnapshot.metadata_json === '{}')),
+        auditDetails: audit.details || {}
+      }
+    });
+    if (ownsTransaction) database.exec('COMMIT');
+  } catch (error) {
+    if (ownsTransaction) database.exec('ROLLBACK');
+    throw error;
   }
-  for (const table of dependentTables) database.prepare(`DELETE FROM ${table} WHERE video_id = ?`).run(id);
-  database.prepare('DELETE FROM videos WHERE video_id = ?').run(id);
   void discardDownloadFiles(id).catch(error => console.error(`Could not clear excluded media for ${id}:`, error));
   return true;
+}
+
+function restoreAcquisitionExclusion(id, { actor = 'user', reasonCode = 'manual-review' } = {}) {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || ''))) throw new Error('A valid YouTube video ID is required.');
+  const exclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(id);
+  if (!exclusion) return { restored: false, alreadyAvailable: Boolean(database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) };
+
+  const allowedTables = [
+    'channel_items', 'playlist_items', 'playback_queue', 'search_results',
+    'search_history_results', 'search_history_clicks', 'video_provisions', 'video_provenance',
+    'video_duration_lookups', 'video_metadata', 'video_thumbnail_assets', 'video_comments', 'comment_backfill_queue', 'video_progress',
+    'video_views', 'video_preferences', 'download_metadata', 'download_retry_queue',
+    'playlist_download_queue', 'extension_duration_baseline', 'downloads'
+  ];
+  const ownsTransaction = !database.isTransaction;
+  if (ownsTransaction) database.exec('BEGIN IMMEDIATE');
+  try {
+    const currentExclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(id);
+    if (!currentExclusion) {
+      if (ownsTransaction) database.exec('COMMIT');
+      return { restored: false, alreadyAvailable: Boolean(database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) };
+    }
+    const snapshotRow = database.prepare('SELECT metadata_json FROM excluded_acquisition_metadata WHERE video_id = ?').get(id);
+    let snapshot = null;
+    try { snapshot = JSON.parse(snapshotRow?.metadata_json || 'null'); } catch {}
+    let restoredRows = 0;
+    if (snapshot?.video && typeof snapshot.video === 'object') {
+      const insertSnapshotRow = (table, row) => {
+        const columns = new Set(database.prepare(`PRAGMA table_info("${table}")`).all().map(column => column.name));
+        const entries = Object.entries(row).filter(([column]) => columns.has(column));
+        if (!entries.length) return 0;
+        const quotedColumns = entries.map(([column]) => `"${column}"`).join(', ');
+        const placeholders = entries.map(() => '?').join(', ');
+        return database.prepare(`INSERT OR IGNORE INTO "${table}" (${quotedColumns}) VALUES (${placeholders})`)
+          .run(...entries.map(([, value]) => value)).changes;
+      };
+      restoredRows += insertSnapshotRow('videos', snapshot.video);
+      for (const table of allowedTables) {
+        const rows = Array.isArray(snapshot.related?.[table]) ? snapshot.related[table] : [];
+        for (const row of rows) if (row && typeof row === 'object') restoredRows += insertSnapshotRow(table, row);
+      }
+    }
+    let createdPlaceholder = false;
+    if (!database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) {
+      const now = new Date().toISOString();
+      database.prepare(`INSERT INTO videos
+        (video_id, url, title, channel, channel_key, channel_url, thumbnail, avatar, duration, meta, kind, section, topic, position, first_seen, last_seen)
+        VALUES (?, ?, ?, '', '', '', ?, '', '', 'Restored after manual review of an acquisition exclusion.', 'normal', 'search', '', 0, ?, ?)`)
+        .run(id, `https://www.youtube.com/watch?v=${id}`, id, `https://i.ytimg.com/vi/${id}/hqdefault.jpg`, now, now);
+      database.prepare(`INSERT OR IGNORE INTO video_provisions (video_id, category, first_seen, last_seen) VALUES (?, 'direct', ?, ?)`)
+        .run(id, now, now);
+      recordVideoProvenance(id, null, now, { sourceType: 'direct-id', sourceKey: id, sourceLabel: 'Restored after exclusion review' });
+      createdPlaceholder = true;
+    }
+    database.prepare('DELETE FROM acquisition_exclusions WHERE video_id = ?').run(id);
+    database.prepare('DELETE FROM excluded_acquisition_metadata WHERE video_id = ?').run(id);
+    const ledgerEventId = recordSystemAction({
+      actor, action: 'acquisition.exclusion_overridden', entityType: 'video', entityId: id,
+      outcome: 'restored-to-library', reasonCode,
+      sourceComponent: 'manual-review', ruleId: 'user-false-positive-review-v1',
+      evidence: 'User reports this is an accessible, normal video; the prior paid-content exclusion was a false positive.',
+      details: { previousReason: currentExclusion.reason, previousExcludedAt: currentExclusion.excludedAt, restoredRows, createdPlaceholder }
+    });
+    if (ownsTransaction) database.exec('COMMIT');
+    return { restored: true, createdPlaceholder, restoredRows, ledgerEventId };
+  } catch (error) {
+    if (ownsTransaction) database.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function cleanVideo(value, position) {
@@ -2185,10 +2386,25 @@ function cleanVideo(value, position) {
     if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
     const exclusionReason = normalizeAcquisitionExclusionReason(value);
     if (exclusionReason) {
-      excludeAcquisitionVideo(id, exclusionReason);
+      excludeAcquisitionVideo(id, exclusionReason, {
+        sourceComponent: 'extension-metadata',
+        ruleId: exclusionReason === 'paid-content' ? 'youtube-paid-card-badge-v2' : 'youtube-movie-card-renderer-v1',
+        evidence: sanitizeLedgerText(value.acquisitionExclusionEvidence || `Extension marked this item with exclusion reason ${exclusionReason}.`, 1000),
+        details: { title: sanitizeLedgerText(value.title, 240), sourceUrl: sanitizeLedgerText(value.url, 200) }
+      });
       return null;
     }
-    if (isAcquisitionExcluded(id)) return null;
+    if (isAcquisitionExcluded(id)) {
+      const exclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(id);
+      recordSystemAction({
+        action: 'acquisition.sync_rejected', entityType: 'video', entityId: id,
+        outcome: 'rejected', reasonCode: exclusion?.reason || 'acquisition-excluded',
+        sourceComponent: 'extension-sync', ruleId: 'acquisition-exclusion-state-v1',
+        evidence: sanitizeLedgerText(value.acquisitionExclusionEvidence || value.title || ''),
+        details: { excludedAt: exclusion?.excludedAt || '', incomingTitle: sanitizeLedgerText(value.title, 240) }
+      });
+      return null;
+    }
     const title = String(value.title || '').trim().slice(0, 500);
     if (!title || /^watch$/i.test(title)) return null;
     const channelKey = cleanChannelKey(value.channelKey || value.channelUrl);
@@ -2394,6 +2610,253 @@ function sendJson(response, status, value) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   response.end(JSON.stringify(normalizeChannelLabels(localizeCachedImages(value))));
 }
+
+function isAllowedYouTubeMediaUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' && (parsed.hostname === 'googlevideo.com' || parsed.hostname.endsWith('.googlevideo.com'));
+  } catch { return false; }
+}
+
+function readYouTubeLiveInfo(videoId) {
+  const url = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+  // YouTube Live may expose a single muxed HLS rendition, or separate HLS
+  // video and audio renditions. Keep the muxed choice first, then let yt-dlp
+  // return a paired HLS selection which we turn into a small HLS master
+  // playlist for the browser below.
+  const format = [
+    'best[protocol^=m3u8_native][vcodec!=none][acodec!=none]',
+    'best[protocol^=m3u8][vcodec!=none][acodec!=none]',
+    'bestvideo[protocol^=m3u8_native]+bestaudio[protocol^=m3u8_native]',
+    'bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]'
+  ].join('/');
+  return new Promise((resolve, reject) => {
+    const child = spawnTracked(process.env.YT_DLP_PATH || 'yt-dlp', [
+      '--ignore-config', '--no-cookies', '--no-playlist', '--no-warnings', '--no-progress',
+      '--skip-download', '--dump-single-json', '--format', format,
+      '--socket-timeout', '15', '--retries', '1', '--extractor-retries', '1', url
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finish(Object.assign(new Error('YouTube did not confirm the live stream in time.'), { code: 'live_lookup_timeout' }));
+    }, 35_000);
+    timer.unref();
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      if (stdout.length > 16_000_000) {
+        child.kill('SIGTERM');
+        finish(Object.assign(new Error('YouTube returned too much format data for live playback.'), { code: 'live_info_too_large' }));
+      }
+    });
+    child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-8000); });
+    child.once('error', error => finish(Object.assign(
+      new Error(error.code === 'ENOENT' ? 'yt-dlp is unavailable; YourTube cannot open a live broadcast.' : 'Could not start the live stream lookup.'),
+      { code: 'live_lookup_failed' }
+    )));
+    child.once('close', code => {
+      if (serverShuttingDown) return finish(Object.assign(new Error('Live playback stopped during server shutdown.'), { code: 'server-shutting-down' }));
+      if (code !== 0) {
+        const detail = stderr.trim().split(/\r?\n/).filter(Boolean).at(-1)?.replace(/https?:\/\/\S+/g, '[URL]') || '';
+        if (/HTTP Error 429|too many requests|rate.?limit/i.test(stderr)) reportYouTubeRateLimit('YouTube returned HTTP 429 while opening an active live broadcast.');
+        const codeName = /live stream recording is not available/i.test(stderr)
+          ? 'live_recording_unavailable'
+          : 'live_hls_unavailable';
+        return finish(Object.assign(new Error(detail || 'yt-dlp could not find a browser-playable HLS stream.'), { code: codeName }));
+      }
+      try {
+        const info = JSON.parse(stdout.trim());
+        finish(null, info);
+      } catch {
+        finish(Object.assign(new Error('yt-dlp returned invalid live stream metadata.'), { code: 'live_info_invalid' }));
+      }
+    });
+  });
+}
+
+function releaseLivePlaybackSession(token, reason = 'client-ended') {
+  const session = livePlaybackSessions.get(token);
+  if (!session) return false;
+  livePlaybackSessions.delete(token);
+  recordSystemAction({
+    actor: reason === 'server-shutdown' || reason === 'idle-timeout' ? 'system' : 'user',
+    action: 'live.playback_session_closed', entityType: 'video', entityId: session.videoId,
+    outcome: 'closed', reasonCode: reason, sourceComponent: 'live-playback-proxy',
+    ruleId: 'online-hls-live-session-v1', details: { resourceCount: session.resources.size }
+  });
+  return true;
+}
+
+function sweepLivePlaybackSessions() {
+  const now = Date.now();
+  for (const [token, session] of livePlaybackSessions) {
+    if (now - session.lastAccessAt > livePlaybackIdleTimeoutMs) {
+      releaseLivePlaybackSession(token, 'idle-timeout');
+      continue;
+    }
+    for (const [resourceId, resource] of session.resources) {
+      if (now - resource.lastUsedAt > livePlaybackIdleTimeoutMs) {
+        session.resources.delete(resourceId);
+        session.resourceIds.delete(resource.url);
+      }
+    }
+  }
+}
+
+function livePlaybackResourcePath(session, resourceUrl) {
+  if (!isAllowedYouTubeMediaUrl(resourceUrl)) throw new Error('YouTube returned a media URL outside the allowed video hosts.');
+  let resourceId = session.resourceIds.get(resourceUrl);
+  if (!resourceId) {
+    resourceId = String(++session.nextResourceId);
+    session.resourceIds.set(resourceUrl, resourceId);
+    session.resources.set(resourceId, { url: resourceUrl, lastUsedAt: Date.now() });
+  }
+  const entries = [...session.resources.entries()];
+  if (entries.length > 1200) {
+    for (const [id, resource] of entries.slice(0, entries.length - 1000)) {
+      session.resources.delete(id);
+      session.resourceIds.delete(resource.url);
+    }
+  }
+  return `/api/live-playback/${session.token}/resource/${resourceId}`;
+}
+
+function pairedLiveMasterPlaylist(session) {
+  const videoPath = livePlaybackResourcePath(session, session.manifestUrl);
+  const audioPath = livePlaybackResourcePath(session, session.audioManifestUrl);
+  const video = session.videoFormat || {};
+  const audio = session.audioFormat || {};
+  const width = Number(video.width);
+  const height = Number(video.height);
+  const resolution = width > 0 && height > 0 ? `,RESOLUTION=${width}x${height}` : '';
+  const codecs = [String(video.vcodec || '').trim(), String(audio.acodec || '').trim() || 'mp4a.40.2'].filter(Boolean);
+  const codecAttribute = codecs.length ? `,CODECS="${codecs.join(',')}"` : '';
+  const bitrate = Math.round(((Number(video.tbr) || 0) + (Number(audio.tbr) || 0)) * 1000);
+  const bandwidth = Math.max(128_000, Number.isFinite(bitrate) && bitrate > 0 ? bitrate : 8_000_000);
+  return [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="yourtube-live-audio",NAME="Live audio",DEFAULT=YES,AUTOSELECT=YES,URI="${audioPath}"`,
+    `#EXT-X-STREAM-INF:BANDWIDTH=${bandwidth}${resolution}${codecAttribute},AUDIO="yourtube-live-audio"`,
+    videoPath
+  ].join('\n');
+}
+
+function rewriteLivePlaylist(playlist, sourceUrl, session) {
+  const proxyUri = rawUri => {
+    const absolute = new URL(rawUri, sourceUrl).href;
+    return livePlaybackResourcePath(session, absolute);
+  };
+  return playlist.split(/\r?\n/).map(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (!trimmed.startsWith('#')) return proxyUri(trimmed);
+    return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${proxyUri(uri)}"`);
+  }).join('\n');
+}
+
+async function proxyLivePlaybackResource(request, response, session, resourceId = '') {
+  session.lastAccessAt = Date.now();
+  if (!resourceId && session.audioManifestUrl) {
+    const master = pairedLiveMasterPlaylist(session);
+    response.writeHead(200, {
+      'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+      'cache-control': 'no-store'
+    });
+    response.end(request.method === 'HEAD' ? '' : master);
+    return;
+  }
+  const resource = resourceId ? session.resources.get(resourceId) : { url: session.manifestUrl, lastUsedAt: Date.now() };
+  if (!resource || !isAllowedYouTubeMediaUrl(resource.url)) {
+    sendJson(response, 404, { error: 'This live stream resource has expired.' });
+    return;
+  }
+  resource.lastUsedAt = Date.now();
+  const controller = new AbortController();
+  request.once('aborted', () => controller.abort());
+  response.once('close', () => { if (!response.writableEnded) controller.abort(); });
+  try {
+    const headers = { ...session.headers };
+    if (request.headers.range) headers.range = request.headers.range;
+    const upstream = await fetch(resource.url, {
+      method: request.method,
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])
+    });
+    if (!isAllowedYouTubeMediaUrl(upstream.url)) {
+      await upstream.body?.cancel().catch(() => {});
+      response.writeHead(502).end('YouTube redirected the stream outside its video hosts.');
+      return;
+    }
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
+      response.writeHead(502, { 'cache-control': 'no-store' }).end('YouTube could not provide this live stream segment.');
+      if (Date.now() - (session.lastProxyErrorAt || 0) > 30_000) {
+        session.lastProxyErrorAt = Date.now();
+        recordSystemAction({ action: 'live.playback_proxy_failed', entityType: 'video', entityId: session.videoId,
+          outcome: 'upstream-error', reasonCode: `http-${upstream.status}`, sourceComponent: 'live-playback-proxy',
+          ruleId: 'online-hls-live-session-v1', details: { statusCode: upstream.status } });
+      }
+      return;
+    }
+    const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
+    const looksLikePlaylist = contentType.includes('mpegurl') || contentType.includes('vnd.apple') || (!resourceId && contentType.startsWith('text/'));
+    if (request.method !== 'HEAD' && looksLikePlaylist) {
+      const body = await upstream.text();
+      if (!body.trimStart().startsWith('#EXTM3U')) {
+        response.writeHead(502).end('YouTube returned an invalid live stream playlist.');
+        return;
+      }
+      const rewritten = rewriteLivePlaylist(body, upstream.url, session);
+      response.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl; charset=utf-8', 'cache-control': 'no-store' });
+      response.end(rewritten);
+      return;
+    }
+    const forwardedHeaders = { 'cache-control': 'no-store' };
+    for (const header of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+      const value = upstream.headers.get(header);
+      if (value) forwardedHeaders[header] = value;
+    }
+    response.writeHead(upstream.status, forwardedHeaders);
+    if (request.method === 'HEAD' || !upstream.body) { response.end(); return; }
+    const upstreamBody = Readable.fromWeb(upstream.body);
+    // A browser seeking away, closing the mini-player, or navigating out of
+    // the Watch view aborts this request on purpose. Node otherwise emits
+    // that AbortError on the converted Readable with nobody listening and
+    // takes the entire server down.
+    upstreamBody.once('error', error => {
+      if (controller.signal.aborted || error?.name === 'AbortError' || response.destroyed || response.writableEnded) return;
+      response.destroy(error);
+    });
+    upstreamBody.pipe(response);
+  } catch (error) {
+    if (response.destroyed || response.writableEnded) return;
+    if (Date.now() - (session.lastProxyErrorAt || 0) > 30_000) {
+      session.lastProxyErrorAt = Date.now();
+      recordSystemAction({ action: 'live.playback_proxy_failed', entityType: 'video', entityId: session.videoId,
+        outcome: 'proxy-error', reasonCode: error.name === 'TimeoutError' ? 'upstream-timeout' : 'proxy-network-error',
+        sourceComponent: 'live-playback-proxy', ruleId: 'online-hls-live-session-v1',
+        details: { error: sanitizeLedgerText(error.message, 240) } });
+    }
+    if (response.headersSent) response.destroy(error);
+    else response.writeHead(502, { 'cache-control': 'no-store' }).end('The live stream connection was interrupted.');
+  }
+}
+
+livePlaybackCleanupTimer = setInterval(sweepLivePlaybackSessions, 30_000);
+livePlaybackCleanupTimer.unref();
 
 const modeSetting = database.prepare("SELECT setting_value AS value FROM app_settings WHERE setting_key = 'network_mode'").get();
 let networkMode = modeSetting?.value === 'offline' ? 'offline' : 'online';
@@ -3318,6 +3781,7 @@ function saveDownload(id, status, message = '', progress = 0, stage = '') {
   const now = new Date().toISOString();
   const nowMs = Date.parse(now);
   const savedDownload = database.prepare('SELECT status, acquired_at AS acquiredAt, started_at AS startedAt, expires_at AS expiresAt, expiry_paused_ms AS pausedMs, origin FROM downloads WHERE video_id = ?').get(id) || null;
+  const priorStatus = savedDownload?.status || 'absent';
   const previous = savedDownload && ['deleted', 'expired'].includes(savedDownload.status) ? null : savedDownload;
   const mediaFolderImport = savedDownload?.origin === 'media-folder' && status !== 'downloading';
   const acquiredAt = status === 'ready' ? previous?.acquiredAt || now : '';
@@ -3357,6 +3821,15 @@ function saveDownload(id, status, message = '', progress = 0, stage = '') {
       integrity_file_mtime_ms = CASE WHEN excluded.status = 'downloading' THEN 0 ELSE downloads.integrity_file_mtime_ms END,
       integrity_checksum = CASE WHEN excluded.status = 'downloading' THEN '' ELSE downloads.integrity_checksum END
   `).run(id, status, message, progress, stage, now, acquiredAt, expiresAt, pausedMs, startedAt);
+  if (priorStatus !== status) {
+    recordSystemAction({
+      action: 'download.status_changed', entityType: 'video', entityId: id,
+      outcome: status, reasonCode: status === 'error' || status === 'paused' ? sanitizeLedgerText(message, 180) : '',
+      sourceComponent: 'download-state-machine', ruleId: 'download-status-transition-v1',
+      evidence: sanitizeLedgerText(message, 1000),
+      details: { from: priorStatus, to: status, progress: Number(progress) || 0, stage: sanitizeLedgerText(stage, 180), origin: savedDownload?.origin || '' }
+    });
+  }
   if (status === 'ready') {
     database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
     queueDownloadedMetadata(id);
@@ -3918,15 +4391,20 @@ function startYoutubeDownloadCooldown() {
   for (const { id } of queued) updatePaused.run(message, updatedAt, id);
 }
 
-function explainDownloadFailure(rawMessage, { external = false, provider = '' } = {}) {
+function explainDownloadFailure(rawMessage, { external = false, provider = '', videoId = '' } = {}) {
   const source = provider === 'yahoo' ? 'Yahoo Finance' : external ? 'X' : 'YouTube';
   const raw = String(rawMessage || '').replace(/https?:\/\/\S+/g, '').trim();
   const normalized = raw.replace(/^ERROR:\s*/i, '');
   if (provider === 'yahoo' && /HTTP Error 404|404 Not Found/i.test(raw)) {
     return { retryable: false, message: 'Yahoo Finance returned HTTP 404 for the saved video stream URL. Reopen the Yahoo video page and use its YourTube control to capture a fresh URL, then choose Retry. You can also dismiss this item.' };
   }
-  if (!external && /this video requires payment to watch|requires a payment|paid content|purchase this video|members[- ]only|only available to (?:paid )?members|requires (?:a )?(?:youtube )?premium|available only with (?:youtube )?premium|included with (?:youtube )?premium/i.test(raw)) {
-    return { retryable: false, acquisitionExclusionReason: 'paid-content', message: 'YouTube marks this as paid content; YourTube removed it from acquisition.' };
+  const paidEvidence = !external ? paidContentDiagnostic(rawMessage, videoId) : null;
+  if (paidEvidence) {
+    return {
+      retryable: false, acquisitionExclusionReason: 'paid-content',
+      acquisitionExclusionRule: paidEvidence.ruleId, acquisitionExclusionEvidence: paidEvidence.evidence,
+      message: 'YouTube returned a video-specific paid-content diagnostic; YourTube excluded it from acquisition.'
+    };
   }
   if (/requested format is not available|requested format not available|no video formats found|did not offer a compatible (?:webm|mp4) format/i.test(raw)) {
     return { retryable: false, message: `${source} did not offer a compatible media format. The download is paused because repeating the same format request will not help. Choose Retry later if another format becomes available.` };
@@ -3986,7 +4464,20 @@ function recordDownloadFailure(id, message) {
   if (sourceFailure) recordYouTubeSourceUnavailable(id, sourceFailure);
   const explanation = sourceFailure
     ? { retryable: false, message: `${sourceFailure.message} Automatic download and metadata retries are paused; use Retry to check again manually.` }
-    : explainDownloadFailure(message, { external, provider: sourceRecord?.provider || '' });
+    : explainDownloadFailure(message, { external, provider: sourceRecord?.provider || '', videoId: id });
+  recordSystemAction({
+    action: 'download.failure_classified', entityType: 'video', entityId: id,
+    outcome: explanation.retryable ? 'retryable' : 'paused',
+    reasonCode: explanation.acquisitionExclusionReason || (sourceFailure?.status || ''),
+    sourceComponent: 'download-failure-policy',
+    ruleId: explanation.acquisitionExclusionRule || 'download-failure-policy-v1',
+    evidence: explanation.acquisitionExclusionEvidence || sanitizeLedgerText(message),
+    details: {
+      attempt: attempts, source: sourceLabel,
+      acquisitionExclusionReason: explanation.acquisitionExclusionReason || '',
+      storedMessage: sanitizeLedgerText(explanation.message, 500)
+    }
+  });
   const permanentFailure = !explanation.retryable;
   const paused = attempts >= maxDownloadAttempts || requiresYoutubeSignInPause || permanentFailure;
   const pausedOffline = !paused && (offlinePreparationRequested || networkMode === 'offline');
@@ -4009,7 +4500,12 @@ function recordDownloadFailure(id, message) {
     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(video_id) DO UPDATE SET attempts = excluded.attempts,
     status = excluded.status, next_retry_at = excluded.next_retry_at, last_error = excluded.last_error, updated_at = excluded.updated_at`)
     .run(id, attempts, paused ? 'paused' : pausedOffline ? 'paused-offline' : 'pending', nextRetryAt, storedMessage, now.toISOString());
-  if (explanation.acquisitionExclusionReason) excludeAcquisitionVideo(id, explanation.acquisitionExclusionReason);
+  if (explanation.acquisitionExclusionReason) excludeAcquisitionVideo(id, explanation.acquisitionExclusionReason, {
+    sourceComponent: 'download-failure-policy',
+    ruleId: explanation.acquisitionExclusionRule,
+    evidence: explanation.acquisitionExclusionEvidence,
+    details: { attempt: attempts }
+  });
   if (!external && requiresSignIn && downloadProtectionMode !== 'off') startYoutubeDownloadCooldown();
 }
 
@@ -4116,6 +4612,17 @@ function handoffRetryToLocalIntegrity(id) {
 
 async function runDownloadRetries() {
   if (serverShuttingDown) return;
+  // Older builds treated LIVE cards like finite files. Retire those stale
+  // retries before selecting work, so a search-discovered broadcast cannot
+  // consume all ten download attempts in the background.
+  const liveRetryRows = database.prepare(`SELECT q.video_id AS id
+    FROM download_retry_queue q
+    JOIN videos v ON v.video_id = q.video_id
+    LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
+    WHERE q.status IN ('pending', 'waiting-live', 'running', 'paused', 'paused-offline', 'paused-limit', 'exhausted')
+      AND (upper(trim(v.duration)) = 'LIVE'
+        OR json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.live_status') = 'is_live')`).all();
+  for (const { id } of liveRetryRows) clearKnownLiveDownloadWork(id, { trigger: 'retry-reconciliation' });
   // Local integrity recovery is independent of network mode and YouTube's
   // cooldown. Reconcile any present files before evaluating download retries.
   const retryCandidates = database.prepare(`SELECT q.video_id AS id FROM download_retry_queue q
@@ -4349,6 +4856,9 @@ function stableExtractorMetadata(value, key = '', depth = 0) {
 
 function saveVideoMetadataFromInfo(id, info) {
   if (!info || typeof info !== 'object') return;
+  const previousVideo = database.prepare(`SELECT title, channel, channel_key AS channelKey, duration, topic,
+    published_at AS publishedAt, published_at_precision AS publishedAtPrecision, published_age AS publishedAge
+    FROM videos WHERE video_id = ?`).get(id) || {};
   saveVideoPublication(id, info);
   const publication = publicationFromInfo(info);
   const channel = cleanChannelName(info.channel || info.uploader);
@@ -4431,9 +4941,37 @@ function saveVideoMetadataFromInfo(id, info) {
     try { previousMetrics = previous.publicMetrics && typeof previous.publicMetrics === 'object' ? previous.publicMetrics : {}; } catch {}
     metadata.publicMetrics = { ...previousMetrics, ...observedMetrics, capturedAt, source: metadata.metadataSource };
   }
+  const storedMetadata = { ...previous, ...metadata };
   database.prepare(`INSERT INTO video_metadata (video_id, metadata_json, local_assets_json, updated_at) VALUES (?, ?, '[]', ?)
     ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, updated_at = excluded.updated_at`)
-    .run(id, JSON.stringify({ ...previous, ...metadata }), new Date().toISOString());
+    .run(id, JSON.stringify(storedMetadata), new Date().toISOString());
+  const currentVideo = database.prepare(`SELECT title, channel, channel_key AS channelKey, duration, topic,
+    published_at AS publishedAt, published_at_precision AS publishedAtPrecision, published_age AS publishedAge
+    FROM videos WHERE video_id = ?`).get(id) || {};
+  const changedFields = Object.keys(currentVideo).filter(key => String(previousVideo[key] ?? '') !== String(currentVideo[key] ?? ''));
+  const previousObservedMetrics = Object.fromEntries(metricKeys.filter(key => previous.publicMetrics?.[key] !== undefined).map(key => [key, previous.publicMetrics[key]]));
+  const capturedMetadataFields = [
+    ['description', storedMetadata.description, previous.description],
+    ['tags', storedMetadata.tags?.length || 0, previous.tags?.length || 0],
+    ['chapters', storedMetadata.chapters?.length || 0, previous.chapters?.length || 0],
+    ['publicMetrics', JSON.stringify(observedMetrics), JSON.stringify(previousObservedMetrics)]
+  ].filter(([, next, before]) => String(next ?? '') !== String(before ?? '')).map(([key]) => key);
+  if (changedFields.length || capturedMetadataFields.length || !prior) {
+    const fields = [...new Set([...changedFields, ...capturedMetadataFields])];
+    recordSystemAction({
+      action: 'metadata.video_details_captured', entityType: 'video', entityId: id,
+      outcome: prior ? 'updated' : 'captured', sourceComponent: 'metadata-capture',
+      ruleId: 'video-metadata-upsert-v1', evidence: [currentVideo.title, currentVideo.channel].filter(Boolean).join(' · '),
+      details: {
+        metadataSource: metadata.metadataSource, extractor: metadata.extractor,
+        fieldsChanged: fields, title: currentVideo.title || '', channel: currentVideo.channel || '',
+        channelKey: currentVideo.channelKey || '', duration: currentVideo.duration || '',
+        descriptionCharacters: metadata.description?.length || 0,
+        tagsCount: metadata.tags?.length || 0, chaptersCount: metadata.chapters?.length || 0,
+        publicMetrics: observedMetrics
+      }
+    });
+  }
 }
 
 function watchMetadataFromStored(metadataJson) {
@@ -4536,10 +5074,20 @@ function saveVideoDuration(id, info) {
 }
 
 function setDurationLookup(id, status, message = '', nextAttemptAt = '') {
+  const previous = database.prepare('SELECT status, message FROM video_duration_lookups WHERE video_id = ?').get(id);
   database.prepare(`INSERT INTO video_duration_lookups (video_id, status, message, updated_at, next_attempt_at) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(video_id) DO UPDATE SET status = excluded.status, message = excluded.message,
       updated_at = excluded.updated_at, next_attempt_at = excluded.next_attempt_at`)
     .run(id, status, String(message).slice(0, 500), new Date().toISOString(), String(nextAttemptAt || ''));
+  if (previous?.status !== status) {
+    recordSystemAction({
+      action: 'metadata.duration_lookup_status_changed', entityType: 'video', entityId: id,
+      outcome: status, reasonCode: status === 'unavailable' ? 'source-or-metadata-unavailable' : '',
+      sourceComponent: 'duration-lookup-state-machine', ruleId: 'duration-lookup-status-transition-v1',
+      evidence: sanitizeLedgerText(message, 1000),
+      details: { from: previous?.status || 'absent', to: status, nextAttemptAt: String(nextAttemptAt || '') }
+    });
+  }
 }
 
 const terminalYouTubeAvailabilityStatuses = new Set(['removed']);
@@ -4713,8 +5261,9 @@ function recordYouTubeSourceUnavailable(id, classification) {
 }
 
 const ageConfirmationPattern = /sign in to confirm your age|confirm your age|age[- ]restricted/i;
-function classifyDurationFailure(reason, referenceAt = Date.now()) {
-  const raw = String(reason || '').replace(/\s+/g, ' ').trim();
+function classifyDurationFailure(reason, referenceAt = Date.now(), videoId = '') {
+  const rawSource = String(reason || '');
+  const raw = rawSource.replace(/\s+/g, ' ').trim();
   const human = raw.replace(/^ERROR:\s*/i, '').replace(/^\[youtube\]\s*[A-Za-z0-9_-]+:\s*/i, '').trim();
   const humanFailure = human
     .replace(/\s+No duration lookup will be retried automatically[\s\S]*$/i, '')
@@ -4734,9 +5283,11 @@ function classifyDurationFailure(reason, referenceAt = Date.now()) {
       message: `${human ? `${human.replace(/[.!?]+$/, '')}.` : 'This live event or premiere is not available yet.'} Video length will be checked again shortly after it begins.`
     };
   }
-  if (/this video requires payment to watch|requires a payment|paid content|purchase this video|members[- ]only|only available to (?:paid )?members|requires (?:a )?(?:youtube )?premium|available only with (?:youtube )?premium|included with (?:youtube )?premium/i.test(raw)) {
+  const paidEvidence = paidContentDiagnostic(rawSource, videoId);
+  if (paidEvidence) {
     return {
       status: 'unavailable', nextAttemptAt: 'never', acquisitionExclusionReason: 'paid-content',
+      acquisitionExclusionRule: paidEvidence.ruleId, acquisitionExclusionEvidence: paidEvidence.evidence,
       message: `${humanFailure || 'This video requires payment to watch'} No duration lookup will be retried automatically.`
     };
   }
@@ -4750,8 +5301,21 @@ function classifyDurationFailure(reason, referenceAt = Date.now()) {
 }
 
 function saveClassifiedDurationFailure(id, classification) {
+  recordSystemAction({
+    action: 'metadata.duration_failure_classified', entityType: 'video', entityId: id,
+    outcome: classification.status || 'unavailable',
+    reasonCode: classification.acquisitionExclusionReason || classification.status || 'unavailable',
+    sourceComponent: 'duration-lookup-policy',
+    ruleId: classification.acquisitionExclusionRule || 'duration-failure-policy-v1',
+    evidence: classification.acquisitionExclusionEvidence || sanitizeLedgerText(classification.message),
+    details: { nextAttemptAt: classification.nextAttemptAt || '' }
+  });
   if (classification.acquisitionExclusionReason) {
-    excludeAcquisitionVideo(id, classification.acquisitionExclusionReason);
+    excludeAcquisitionVideo(id, classification.acquisitionExclusionReason, {
+      sourceComponent: 'duration-lookup-policy',
+      ruleId: classification.acquisitionExclusionRule,
+      evidence: classification.acquisitionExclusionEvidence
+    });
     return;
   }
   if (classification.status === 'upcoming') {
@@ -4804,7 +5368,7 @@ function queueExtensionMetadataCapture(id, reason = '', { force = false, accessP
 }
 
 for (const lookup of database.prepare("SELECT video_id AS id, message, updated_at AS updatedAt FROM video_duration_lookups WHERE status IN ('pending', 'unavailable')").all()) {
-  const classified = classifyDurationFailure(lookup.message, lookup.updatedAt);
+  const classified = classifyDurationFailure(lookup.message, lookup.updatedAt, lookup.id);
   if (classified) {
     saveClassifiedDurationFailure(lookup.id, classified);
     database.prepare('UPDATE video_duration_lookups SET updated_at = ? WHERE video_id = ?').run(lookup.updatedAt, lookup.id);
@@ -4888,7 +5452,7 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
       else if (rateLimited) setDurationLookup(id, 'pending', 'YouTube is rate limiting requests. The length lookup will retry after the Local-mode pause.', new Date(youtubeRateLimitUntil).toISOString());
       else {
         const sourceUnavailable = infoSourceFailure || classifyYouTubeSourceUnavailable(stderr);
-        const classified = classifyDurationFailure(stderr);
+        const classified = classifyDurationFailure(stderr, Date.now(), id);
         if (sourceUnavailable) recordYouTubeSourceUnavailable(id, sourceUnavailable);
         else if (classified) saveClassifiedDurationFailure(id, classified);
         else if (manualSourceRecheck && !sourceAvailable) {
@@ -4899,11 +5463,11 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
       const sourceUnavailable = infoSourceFailure || !duration && classifyYouTubeSourceUnavailable(stderr);
       const manualRecheckFailed = manualSourceRecheck && !sourceAvailable && !sourceUnavailable;
       complete({ duration, blocked, ageRestricted,
-        terminal: Boolean(sourceUnavailable) || manualRecheckFailed || !duration && classifyDurationFailure(stderr)?.status === 'unavailable',
+        terminal: Boolean(sourceUnavailable) || manualRecheckFailed || !duration && classifyDurationFailure(stderr, Date.now(), id)?.status === 'unavailable',
         sourceUnavailable: Boolean(sourceUnavailable) || manualRecheckFailed,
         sourceAvailable,
         message: sourceUnavailable?.message || (manualRecheckFailed ? 'The source could not be confirmed; automatic metadata acquisition remains paused.' : ''),
-        extensionQueued: !manualSourceRecheck && !duration && !rateLimited && !sourceUnavailable && !classifyDurationFailure(stderr) });
+        extensionQueued: !manualSourceRecheck && !duration && !rateLimited && !sourceUnavailable && !classifyDurationFailure(stderr, Date.now(), id) });
     });
   });
 }
@@ -5745,6 +6309,81 @@ async function runDownloadedMetadataQueue() {
   }
 }
 
+function knownLiveBroadcast(id) {
+  const row = database.prepare(`SELECT v.duration, vm.metadata_json AS metadataJson
+    FROM videos v LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
+    WHERE v.video_id = ?`).get(id);
+  if (!row) return null;
+  let metadata = {};
+  try { metadata = JSON.parse(row.metadataJson || '{}'); } catch {}
+  const liveStatus = String(
+    metadata.live_status || metadata.liveStatus || metadata.extractor?.live_status || ''
+  ).trim().toLowerCase();
+  const capturedLive = String(row.duration || '').trim().toUpperCase() === 'LIVE';
+  const live = capturedLive || metadata.is_live === true || liveStatus === 'is_live';
+  return live ? { liveStatus: liveStatus || 'is_live', capturedLive } : null;
+}
+
+function livePlaybackRedirect(id, live = knownLiveBroadcast(id)) {
+  return {
+    status: 'live', code: 'live_stream', live: true,
+    liveStatus: live?.liveStatus || 'is_live',
+    watchUrl: `/watch/${encodeURIComponent(id)}`,
+    message: 'This is an active Live broadcast. It plays online and is not queued as a finite local download.'
+  };
+}
+
+function clearKnownLiveDownloadWork(id, { trigger = 'live-playback' } = {}) {
+  // Never interfere with a valid local copy or a currently running legacy
+  // recording. This is solely the cleanup path for failed/queued attempts
+  // that predate direct Live playback.
+  if (getStoredMediaPath(id) || jobs.has(id) || downloadStartingIds.has(id)) return false;
+  const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
+  const retry = database.prepare('SELECT status FROM download_retry_queue WHERE video_id = ?').get(id);
+  const playlist = database.prepare('SELECT 1 FROM playlist_download_queue WHERE video_id = ?').get(id);
+  if (!download && !retry && !playlist) return false;
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
+    database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+    database.prepare("DELETE FROM downloads WHERE video_id = ? AND status <> 'ready'").run(id);
+    database.exec('COMMIT');
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+  recordSystemAction({
+    actor: trigger === 'user-download' ? 'user' : 'system',
+    action: 'live.download_rerouted', entityType: 'video', entityId: id,
+    outcome: 'cleared', reasonCode: 'active-live-broadcast',
+    sourceComponent: 'live-download-policy', ruleId: 'live-stream-not-finite-download-v1',
+    details: { trigger, previousDownloadStatus: download?.status || '', previousRetryStatus: retry?.status || '', removedPlaylistQueueEntry: Boolean(playlist) }
+  });
+  return true;
+}
+
+function markLiveBroadcastEnded(id, observedStatus = '') {
+  const normalizedStatus = String(observedStatus || 'not_live').trim().toLowerCase() || 'not_live';
+  const row = database.prepare('SELECT duration FROM videos WHERE video_id = ?').get(id);
+  if (row && String(row.duration || '').trim().toUpperCase() === 'LIVE') {
+    database.prepare("UPDATE videos SET duration = '' WHERE video_id = ?").run(id);
+  }
+  const metadataRow = database.prepare('SELECT metadata_json AS metadataJson FROM video_metadata WHERE video_id = ?').get(id);
+  if (metadataRow) {
+    let metadata = {};
+    try { metadata = JSON.parse(metadataRow.metadataJson || '{}'); } catch {}
+    metadata.live_status = normalizedStatus;
+    metadata.is_live = false;
+    database.prepare('UPDATE video_metadata SET metadata_json = ?, updated_at = ? WHERE video_id = ?')
+      .run(JSON.stringify(metadata), new Date().toISOString(), id);
+  }
+  recordSystemAction({
+    actor: 'system', action: 'live.broadcast_state_updated', entityType: 'video', entityId: id,
+    outcome: 'not-live', reasonCode: normalizedStatus,
+    sourceComponent: 'live-playback-resolver', ruleId: 'online-hls-live-session-v1'
+  });
+}
+
 async function beginDownload(id) {
   if (serverShuttingDown) return { status: 'error', message: 'YourTube is shutting down. The download will resume after restart.' };
   if (mediaFolderImports.has(id)) return getDownload(id) || { status: 'importing', message: 'Checking the media file already present in the library folder.' };
@@ -5770,6 +6409,15 @@ async function beginDownload(id) {
   if (jobs.has(id)) return getDownload(id) || { status: 'downloading', message: '' };
   const video = database.prepare('SELECT url, duration FROM videos WHERE video_id = ?').get(id);
   if (!video) return null;
+
+  // A card captured while YouTube identifies it as LIVE is a stream, not a
+  // finite local-media job. This guard also protects automatic retries from
+  // repeatedly asking yt-dlp to download an endless HLS broadcast.
+  const liveBroadcast = knownLiveBroadcast(id);
+  if (liveBroadcast) {
+    clearKnownLiveDownloadWork(id, { trigger: 'retry-worker' });
+    return livePlaybackRedirect(id, liveBroadcast);
+  }
 
   const externalSource = externalMediaSource(id);
   const external = Boolean(externalSource);
@@ -5943,7 +6591,7 @@ async function beginDownload(id) {
     if (job.acquisitionExclusionReason) {
       try { await discardDownloadFiles(id); } catch (error) { console.error(`Could not clear excluded media fragments for ${id}:`, error); }
       releaseDownloadJob(id);
-      excludeAcquisitionVideo(id, job.acquisitionExclusionReason);
+      excludeAcquisitionVideo(id, job.acquisitionExclusionReason, job.acquisitionExclusionAudit || {});
       return;
     }
     for (const stream of ['stdout', 'stderr']) {
@@ -6628,6 +7276,39 @@ const server = createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
   response.setHeader('X-Content-Type-Options', 'nosniff');
 
+  // Keep an audit record for every API write, including rejected requests. The
+  // semantic pipeline events below explain decisions; this entry makes the
+  // request itself inspectable without persisting request bodies or query data.
+  if (url.pathname.startsWith('/api/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+    const startedAt = Date.now();
+    const route = url.pathname.slice(0, 300);
+    const extensionRequest = /^(?:chrome-extension|moz-extension|safari-web-extension):\/\//i.test(String(request.headers.origin || ''));
+    response.once('finish', () => {
+      try {
+        const statusCode = Number(response.statusCode) || 0;
+        recordSystemAction({
+          actor: extensionRequest ? 'browser-extension' : 'client',
+          action: 'api.mutation_completed',
+          entityType: 'api-route',
+          entityId: `${request.method} ${route}`,
+          outcome: statusCode >= 400 ? 'rejected' : 'succeeded',
+          reasonCode: statusCode >= 400 ? `http-${statusCode}` : '',
+          sourceComponent: 'http-api',
+          ruleId: 'api-mutation-outcome-v1',
+          details: {
+            method: request.method,
+            route,
+            statusCode,
+            requestOrigin: extensionRequest ? 'browser-extension' : (request.headers.origin ? 'browser-page' : 'originless-client'),
+            elapsedMs: Math.max(0, Date.now() - startedAt)
+          }
+        });
+      } catch (error) {
+        console.error('[system-ledger] Could not record API mutation:', sanitizeLedgerText(error?.message, 300));
+      }
+    });
+  }
+
   if (serverShuttingDown) {
     sendJson(response, 503, { error: 'YourTube is shutting down. Restart the server to continue.' });
     return;
@@ -6676,6 +7357,11 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/vendor/vue.global.prod.js') {
     response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=31536000, immutable' });
     response.end(vueRuntime);
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/vendor/hls.min.js') {
+    response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=31536000, immutable' });
+    response.end(await readFile(path.join(root, 'public', 'vendor', 'hls.min.js')));
     return;
   }
   if (request.method === 'GET' && url.pathname === '/app-router.js') {
@@ -6969,6 +7655,135 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  const liveResourceMatch = /^\/api\/live-playback\/([a-f0-9-]{36})\/(manifest\.m3u8|resource\/([0-9]{1,8}))$/i.exec(url.pathname);
+  if (liveResourceMatch && ['GET', 'HEAD'].includes(request.method)) {
+    const session = livePlaybackSessions.get(liveResourceMatch[1]);
+    if (!session) { sendJson(response, 404, { error: 'This live playback session has ended.' }); return; }
+    if (mediaDiscoveryPaused()) {
+      releaseLivePlaybackSession(liveResourceMatch[1], 'offline-mode');
+      sendJson(response, 409, { error: 'Active live playback requires YourTube Online mode.', code: 'online_required' });
+      return;
+    }
+    await proxyLivePlaybackResource(request, response, session, liveResourceMatch[3] || '');
+    return;
+  }
+
+  const livePlaybackSessionMatch = /^\/api\/live-playback\/([a-f0-9-]{36})$/i.exec(url.pathname);
+  if (livePlaybackSessionMatch && request.method === 'DELETE') {
+    const closed = releaseLivePlaybackSession(livePlaybackSessionMatch[1], 'client-ended');
+    sendJson(response, closed ? 200 : 404, { closed });
+    return;
+  }
+
+  const livePlaybackStartMatch = /^\/api\/live-playback\/([A-Za-z0-9_-]{11})$/i.exec(url.pathname);
+  if (livePlaybackStartMatch && request.method === 'POST') {
+    const id = livePlaybackStartMatch[1];
+    if (mediaDiscoveryPaused()) {
+      recordSystemAction({ actor: 'user', action: 'live.playback_rejected', entityType: 'video', entityId: id,
+        outcome: 'rejected', reasonCode: 'online-required', sourceComponent: 'live-playback-resolver',
+        ruleId: 'online-hls-live-session-v1', details: { networkMode: reportedNetworkMode() } });
+      sendJson(response, 409, { code: 'online_required', error: 'Viewing an active broadcast requires YourTube Online mode.' });
+      return;
+    }
+    if (!database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) {
+      sendJson(response, 404, { code: 'video-not-found', error: 'This video is not in the YourTube library.' });
+      return;
+    }
+    if (externalMediaSource(id)) {
+      sendJson(response, 400, { code: 'unsupported-source', error: 'Live stream playback is currently available for YouTube broadcasts.' });
+      return;
+    }
+    if (livePlaybackSessions.size >= 8) {
+      sendJson(response, 429, { code: 'live-session-limit', error: 'YourTube already has eight active Live playback sessions. Close one and try again.' });
+      return;
+    }
+    try {
+      const info = await readYouTubeLiveInfo(id);
+      if (mediaDiscoveryPaused()) {
+        sendJson(response, 409, { code: 'online_required', error: 'YourTube switched Offline before the broadcast could start.' });
+        return;
+      }
+      const liveStatus = String(info.live_status || '').toLowerCase();
+      if (info.is_live !== true && liveStatus !== 'is_live') {
+        // The card may have been captured while the broadcast was live. Once
+        // yt-dlp confirms that it ended, clear that transient marker so its
+        // ordinary VOD acquisition path is available again.
+        saveVideoMetadataFromInfo(id, info);
+        markLiveBroadcastEnded(id, liveStatus || 'not_live');
+        recordSystemAction({ actor: 'user', action: 'live.playback_rejected', entityType: 'video', entityId: id,
+          outcome: 'not-live', reasonCode: liveStatus || 'broadcast-ended', sourceComponent: 'live-playback-resolver',
+          ruleId: 'online-hls-live-session-v1', details: { observedStatus: liveStatus || 'unknown' } });
+        sendJson(response, 409, { code: 'not_live', liveStatus, error: 'This broadcast is no longer live. YourTube will open its regular video instead.' });
+        return;
+      }
+      // Remove stale finite-download retries only after the upstream lookup
+      // itself confirms this broadcast is still live. A Live stream is served
+      // through the short-lived HLS session below, never the download queue.
+      clearKnownLiveDownloadWork(id, { trigger: 'live-playback' });
+      const protocol = String(info.protocol || '').toLowerCase();
+      const selectedFormats = Array.isArray(info.requested_formats) ? info.requested_formats : [];
+      const liveHlsFormat = format => String(format?.protocol || '').toLowerCase().startsWith('m3u8')
+        && isAllowedYouTubeMediaUrl(format?.url);
+      const videoFormat = selectedFormats.find(format => liveHlsFormat(format)
+        && String(format.vcodec || '').toLowerCase() !== 'none');
+      const audioFormat = selectedFormats.find(format => liveHlsFormat(format)
+        && String(format.vcodec || '').toLowerCase() === 'none');
+      const muxedManifestUrl = protocol.startsWith('m3u8') && isAllowedYouTubeMediaUrl(info.url) ? info.url : '';
+      const hasPairedHls = Boolean(videoFormat && audioFormat);
+      if (!muxedManifestUrl && !hasPairedHls) {
+        recordSystemAction({ actor: 'user', action: 'live.playback_rejected', entityType: 'video', entityId: id,
+          outcome: 'unsupported-format', reasonCode: 'hls-unavailable', sourceComponent: 'live-playback-resolver',
+          ruleId: 'online-hls-live-session-v1', details: { protocol: protocol || 'unknown' } });
+        sendJson(response, 503, { code: 'live_hls_unavailable', error: 'This broadcast is live, but YouTube did not offer a browser-playable HLS stream.' });
+        return;
+      }
+      const allowedHeaders = new Set(['user-agent', 'accept', 'accept-language', 'referer', 'origin']);
+      const upstreamHeaders = {};
+      for (const [name, value] of Object.entries(info.http_headers || {})) {
+        if (allowedHeaders.has(name.toLowerCase()) && typeof value === 'string' && value.length < 1000) upstreamHeaders[name] = value;
+      }
+      upstreamHeaders.referer ||= 'https://www.youtube.com/';
+      upstreamHeaders.origin ||= 'https://www.youtube.com';
+      const token = randomUUID();
+      const session = {
+        token, videoId: id, manifestUrl: muxedManifestUrl || videoFormat.url,
+        audioManifestUrl: hasPairedHls ? audioFormat.url : '',
+        videoFormat: hasPairedHls ? {
+          width: Number(videoFormat.width) || 0, height: Number(videoFormat.height) || 0,
+          tbr: Number(videoFormat.tbr) || 0, vcodec: String(videoFormat.vcodec || '')
+        } : null,
+        audioFormat: hasPairedHls ? {
+          tbr: Number(audioFormat.tbr) || 0, acodec: String(audioFormat.acodec || '')
+        } : null,
+        hlsLayout: hasPairedHls ? 'separate-av' : 'muxed', headers: upstreamHeaders,
+        resources: new Map(), resourceIds: new Map(), nextResourceId: 0,
+        createdAt: Date.now(), lastAccessAt: Date.now(), lastProxyErrorAt: 0
+      };
+      livePlaybackSessions.set(token, session);
+      recordSystemAction({ actor: 'user', action: 'live.playback_session_started', entityType: 'video', entityId: id,
+        outcome: 'started', sourceComponent: 'live-playback-resolver', ruleId: 'online-hls-live-session-v1',
+        details: { liveStatus, protocol, hlsLayout: session.hlsLayout, browserPlayback: true, credentialsUsed: false } });
+      sendJson(response, 200, {
+        live: true, liveStatus, title: String(info.title || '').slice(0, 500), sessionToken: token,
+        manifestUrl: `/api/live-playback/${token}/manifest.m3u8`
+      });
+    } catch (error) {
+      const reason = String(error.code || 'live-lookup-failed').slice(0, 100);
+      recordSystemAction({ actor: 'user', action: 'live.playback_failed', entityType: 'video', entityId: id,
+        outcome: 'failed', reasonCode: reason, sourceComponent: 'live-playback-resolver',
+        ruleId: 'online-hls-live-session-v1', details: { error: sanitizeLedgerText(error.message, 300) } });
+      sendJson(response, error.code === 'live_lookup_timeout' ? 504 : 502, {
+        code: reason,
+        error: error.code === 'live_recording_unavailable'
+          ? 'YouTube has not made a public stream recording available for this Live-feed item. It may have ended, be scheduled, or be restricted to YouTube’s own player.'
+          : error.code === 'live_hls_unavailable'
+            ? 'This broadcast is live, but YouTube did not expose a browser-playable HLS stream to YourTube.'
+            : 'YourTube could not verify the live broadcast. Check Online mode and try again.'
+      });
+    }
+    return;
+  }
+
   if (request.method === 'GET' && url.pathname === '/api/videos') {
     const rows = database.prepare(`
       SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic, v.position, v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge, d.acquired_at AS acquiredAt,
@@ -7201,6 +8016,58 @@ const server = createServer(async (request, response) => {
       return localizeCachedImages(video);
     });
     sendJson(response, 200, videos);
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/live-feed') {
+    const requestedOffset = Number.parseInt(url.searchParams.get('offset'), 10);
+    const requestedLimit = Number.parseInt(url.searchParams.get('limit'), 10);
+    const offset = Number.isInteger(requestedOffset) ? Math.max(0, Math.min(requestedOffset, 10000)) : 0;
+    const limit = Number.isInteger(requestedLimit) ? Math.max(1, Math.min(requestedLimit, 48)) : 24;
+    const downloadedOnly = mediaDiscoveryPaused() ? 1 : 0;
+    const liveMembership = `(
+      EXISTS (SELECT 1 FROM homepage_category_videos cv WHERE cv.video_id = v.video_id AND cv.category_key = 'live')
+      OR EXISTS (SELECT 1 FROM channel_items ci WHERE ci.video_id = v.video_id AND ci.tab_key = 'streams')
+      OR EXISTS (SELECT 1 FROM video_provenance vp WHERE vp.video_id = v.video_id AND
+        ((vp.source_type = 'homepage-section' AND vp.source_key = 'category:live') OR
+         (vp.source_type = 'channel' AND vp.source_key LIKE '%:streams')))
+    )`;
+    const total = database.prepare(`SELECT COUNT(*) AS count FROM videos v
+      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
+      LEFT JOIN blocked_channels blocked ON blocked.channel_key = lower(trim(v.channel))
+      WHERE ${liveMembership} AND (? = 0 OR EXISTS (
+        SELECT 1 FROM downloads d WHERE d.video_id = v.video_id AND d.status = 'ready'
+      )) AND COALESCE(pref.not_interested, 0) = 0 AND blocked.channel_key IS NULL`).get(downloadedOnly).count;
+    const videos = database.prepare(`SELECT v.video_id AS id, v.url, v.title, v.channel,
+        v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar,
+        v.duration, v.meta, v.kind, v.section, v.topic, v.published_at AS publishedAt,
+        v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
+        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded,
+        COALESCE(w.view_count, 0) AS viewCount, 1 AS isLiveFeed,
+        CASE
+          WHEN EXISTS (SELECT 1 FROM homepage_category_videos cv WHERE cv.video_id = v.video_id AND cv.category_key = 'live')
+            AND EXISTS (SELECT 1 FROM channel_items ci WHERE ci.video_id = v.video_id AND ci.tab_key = 'streams')
+            THEN 'From Homepage Live feed · Channel Live tab'
+          WHEN EXISTS (SELECT 1 FROM homepage_category_videos cv WHERE cv.video_id = v.video_id AND cv.category_key = 'live')
+            OR EXISTS (SELECT 1 FROM video_provenance vp WHERE vp.video_id = v.video_id AND vp.source_type = 'homepage-section' AND vp.source_key = 'category:live')
+            THEN 'From Homepage Live feed'
+          ELSE 'From Channel Live tab'
+        END AS sourceLabel,
+        MAX(v.last_seen,
+          COALESCE((SELECT MAX(cv.last_seen) FROM homepage_category_videos cv WHERE cv.video_id = v.video_id AND cv.category_key = 'live'), ''),
+          COALESCE((SELECT MAX(ci.added_at) FROM channel_items ci WHERE ci.video_id = v.video_id AND ci.tab_key = 'streams'), '')) AS sourceSeenAt
+      FROM videos v LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
+      LEFT JOIN video_views w ON w.video_id = v.video_id
+      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
+      LEFT JOIN blocked_channels blocked ON blocked.channel_key = lower(trim(v.channel))
+      WHERE ${liveMembership} AND (? = 0 OR d.video_id IS NOT NULL)
+        AND COALESCE(pref.not_interested, 0) = 0 AND blocked.channel_key IS NULL
+      ORDER BY sourceSeenAt DESC, v.position ASC, v.video_id LIMIT ? OFFSET ?`).all(downloadedOnly, limit, offset);
+    const availableVideos = videos.map(video => {
+      if (!getStoredMediaPath(video.id, video.kind)) video.downloaded = 0;
+      return video;
+    }).filter(video => !downloadedOnly || Number(video.downloaded) === 1);
+    sendJson(response, 200, { key: 'live', title: 'Live feed', videos: localizeCachedImages(availableVideos), offset, limit, total, hasMore: offset + videos.length < total });
     return;
   }
 
@@ -7703,6 +8570,14 @@ const server = createServer(async (request, response) => {
         sendJson(response, 404, { error: 'Video not found in the local library.' }); return;
       }
       if (video.kind === 'short') { sendJson(response, 409, { error: 'Shorts stay in the Shorts feed and cannot be added to Up next.' }); return; }
+      if (knownLiveBroadcast(videoId) && !getStoredMediaPath(videoId)) {
+        sendJson(response, 409, {
+          code: 'live_stream',
+          error: 'Active Live broadcasts play online and are not added to the finite Up next queue.',
+          watchUrl: `/watch/${encodeURIComponent(videoId)}`
+        });
+        return;
+      }
       const existing = database.prepare('SELECT item_id AS itemId, position, added_at AS addedAt FROM playback_queue WHERE video_id = ? ORDER BY position, item_id LIMIT 1').get(videoId);
       if (existing) { sendJson(response, 200, { ...existing, alreadyQueued: true }); return; }
       const position = database.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS position FROM playback_queue').get().position;
@@ -8029,27 +8904,316 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  const normalizeSmartPlaylistRules = input => {
+    const allowedSources = new Set(['all', 'youtube', 'yahoo']);
+    const allowedSorts = new Set(['newest', 'most-viewed', 'recently-added']);
+    const source = String(input?.source || 'all');
+    const sort = String(input?.sort || 'newest');
+    return {
+      source: allowedSources.has(source) ? source : 'all',
+      phrase: cleanRepeatedLabel(String(input?.phrase || '')).slice(0, 100),
+      localOnly: input?.localOnly === true,
+      unwatchedOnly: input?.unwatchedOnly === true,
+      likedOnly: input?.likedOnly === true,
+      sort: allowedSorts.has(sort) ? sort : 'newest',
+      limit: Math.max(10, Math.min(100, Math.round(Number(input?.limit) || 50)))
+    };
+  };
+  const readSmartPlaylistRules = raw => {
+    try { return normalizeSmartPlaylistRules(JSON.parse(raw || '{}')); }
+    catch { return normalizeSmartPlaylistRules({}); }
+  };
+  const smartPlaylistItems = inputRules => {
+    const rules = normalizeSmartPlaylistRules(inputRules);
+    const filters = ["v.kind <> 'short'", "COALESCE(x.provider, 'youtube') <> 'x'"];
+    const params = [];
+    if (rules.source !== 'all') { filters.push("COALESCE(x.provider, 'youtube') = ?"); params.push(rules.source); }
+    const phraseTerms = rules.phrase.split(',').map(term => term.trim()).filter(Boolean).slice(0, 8);
+    if (phraseTerms.length) {
+      const fieldMatch = "(lower(v.title) LIKE ? ESCAPE '\\' OR lower(v.topic) LIKE ? ESCAPE '\\' OR lower(v.section) LIKE ? ESCAPE '\\' OR lower(v.channel) LIKE ? ESCAPE '\\')";
+      filters.push(`(${phraseTerms.map(() => fieldMatch).join(' OR ')})`);
+      for (const term of phraseTerms) {
+        const escaped = term.toLowerCase().replace(/[\\%_]/g, value => `\\${value}`);
+        const pattern = `%${escaped}%`;
+        params.push(pattern, pattern, pattern, pattern);
+      }
+    }
+    if (rules.localOnly) filters.push("EXISTS (SELECT 1 FROM downloads d WHERE d.video_id = v.video_id AND d.status = 'ready')");
+    if (rules.unwatchedOnly) filters.push('COALESCE(w.view_count, 0) = 0 AND COALESCE(progress.completed, 0) = 0 AND COALESCE(progress.current_time, 0) < 1');
+    if (rules.likedOnly) filters.push('COALESCE(pref.liked, 0) = 1');
+    const orderBy = rules.sort === 'most-viewed'
+      ? 'COALESCE(w.view_count, 0) DESC, v.first_seen DESC, v.video_id'
+      : rules.sort === 'recently-added'
+        ? 'v.first_seen DESC, v.video_id'
+        : "CASE WHEN v.published_at <> '' THEN v.published_at ELSE v.first_seen END DESC, v.first_seen DESC, v.video_id";
+    const candidateLimit = rules.localOnly ? 1000 : rules.limit;
+    return database.prepare(`
+      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
+        v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.published_at AS publishedAt,
+        v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
+        0 AS position,
+        CASE WHEN d.status = 'ready' THEN 1 ELSE 0 END AS downloaded,
+        COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked
+      FROM videos v
+      LEFT JOIN external_media_sources x ON x.video_id = v.video_id
+      LEFT JOIN downloads d ON d.video_id = v.video_id
+      LEFT JOIN video_views w ON w.video_id = v.video_id
+      LEFT JOIN video_progress progress ON progress.video_id = v.video_id
+      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
+      WHERE ${filters.join(' AND ')}
+      ORDER BY ${orderBy} LIMIT ?
+    `).all(...params, candidateLimit)
+      .filter(item => !rules.localOnly || Boolean(getStoredMediaPath(item.id, item.kind)))
+      .slice(0, rules.limit)
+      .map((item, index) => ({ ...item, itemId: `smart:${item.id}`, position: index }));
+  };
+  const resolveSmartPlaylistSnapshot = (playlistId, rules, requestedId = '') => {
+    const now = Date.now();
+    for (const [id, snapshot] of smartPlaylistSnapshots) if (snapshot.expiresAt <= now) smartPlaylistSnapshots.delete(id);
+    const existing = requestedId ? smartPlaylistSnapshots.get(requestedId) : null;
+    if (existing?.playlistId === playlistId && existing.expiresAt > now) return existing;
+    const snapshot = { id: randomUUID().replaceAll('-', ''), playlistId, expiresAt: now + 6 * 60 * 60_000, items: smartPlaylistItems(rules) };
+    smartPlaylistSnapshots.set(snapshot.id, snapshot);
+    while (smartPlaylistSnapshots.size > 100) smartPlaylistSnapshots.delete(smartPlaylistSnapshots.keys().next().value);
+    return snapshot;
+  };
+
+  const magicTimeZone = value => {
+    const candidate = String(value || 'UTC').trim().slice(0, 80);
+    try { new Intl.DateTimeFormat('en', { timeZone: candidate }); return candidate; }
+    catch { return 'UTC'; }
+  };
+  const magicDateKey = (date, timeZone) => {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+    const part = type => parts.find(value => value.type === type)?.value || '';
+    return `${part('year')}-${part('month')}-${part('day')}`;
+  };
+  const magicZonedMidnight = (dateKey, timeZone) => {
+    const [year, month, day] = dateKey.split('-').map(Number);
+    const desired = Date.UTC(year, month - 1, day);
+    let guess = desired;
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const parts = formatter.formatToParts(new Date(guess));
+      const part = type => Number(parts.find(value => value.type === type)?.value || 0);
+      const represented = Date.UTC(part('year'), part('month') - 1, part('day'), part('hour'), part('minute'), part('second'));
+      const correction = desired - represented;
+      guess += correction;
+      if (!correction) break;
+    }
+    return new Date(guess);
+  };
+  const buildMagicPlaylists = (timeZone, localOnly) => {
+    const now = Date.now();
+    for (const [id, snapshot] of magicPlaylistSnapshots) if (snapshot.expiresAt <= now) magicPlaylistSnapshots.delete(id);
+    const today = magicDateKey(new Date(now), timeZone);
+    const cacheKey = `${timeZone}|${today}|${localOnly ? 'local' : 'online'}`;
+    const cached = magicPlaylistResponseCache.get(cacheKey);
+    if (cached?.expiresAt > now) return cached.playlists;
+
+    const nextDate = new Date(`${today}T00:00:00.000Z`);
+    nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+    const dayStart = magicZonedMidnight(today, timeZone).toISOString();
+    const dayEnd = magicZonedMidnight(nextDate.toISOString().slice(0, 10), timeZone).toISOString();
+    const recentStart = new Date(now - 7 * 86_400_000).toISOString();
+    const rows = database.prepare(`
+      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
+        v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic,
+        v.first_seen AS firstSeen, v.last_seen AS lastSeen, v.published_at AS publishedAt,
+        v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
+        d.status AS downloadStatus, d.acquired_at AS acquiredAt,
+        COALESCE(x.provider, 'youtube') AS provider, COALESCE(w.view_count, 0) AS viewCount,
+        COALESCE(progress.current_time, 0) AS currentTime, COALESCE(progress.completed, 0) AS completed,
+        COALESCE(progress.updated_at, w.updated_at, '') AS playedAt,
+        COALESCE(pref.not_interested, 0) AS notInterested,
+        CASE WHEN blocked.channel_key IS NULL THEN 0 ELSE 1 END AS channelBlocked
+      FROM videos v
+      LEFT JOIN downloads d ON d.video_id = v.video_id
+      LEFT JOIN external_media_sources x ON x.video_id = v.video_id
+      LEFT JOIN video_views w ON w.video_id = v.video_id
+      LEFT JOIN video_progress progress ON progress.video_id = v.video_id
+      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
+      LEFT JOIN blocked_channels blocked ON blocked.channel_key = lower(trim(v.channel))
+      WHERE v.kind <> 'short' AND COALESCE(x.provider, 'youtube') <> 'x'
+      ORDER BY v.last_seen DESC, v.first_seen DESC
+      LIMIT 12000
+    `).all().filter(row => Number(row.notInterested) !== 1 && Number(row.channelBlocked) !== 1).map(row => {
+      row.downloaded = row.downloadStatus === 'ready' && Boolean(getStoredMediaPath(row.id, row.kind));
+      row.unwatched = Number(row.viewCount) === 0 && Number(row.completed) !== 1 && Number(row.currentTime) < 1;
+      return row;
+    });
+    const byId = new Map(rows.map(row => [row.id, row]));
+    const orderedItems = (candidates, seedIds = [], enforceLocal = localOnly, limit = 60) => {
+      const unique = new Map();
+      for (const row of candidates) {
+        if (!row || row.kind === 'short' || (enforceLocal && !row.downloaded)) continue;
+        unique.set(row.id, row);
+      }
+      const seedOrder = new Map(seedIds.map((id, index) => [id, index]));
+      return [...unique.values()].sort((a, b) => {
+        const aSeed = seedOrder.has(a.id) ? seedOrder.get(a.id) : Infinity;
+        const bSeed = seedOrder.has(b.id) ? seedOrder.get(b.id) : Infinity;
+        if (aSeed !== bSeed) return aSeed - bSeed;
+        if (a.downloaded !== b.downloaded) return a.downloaded ? -1 : 1;
+        if (a.unwatched !== b.unwatched) return a.unwatched ? -1 : 1;
+        const aActivity = Date.parse(a.playedAt || a.acquiredAt || a.lastSeen || a.firstSeen || '') || 0;
+        const bActivity = Date.parse(b.playedAt || b.acquiredAt || b.lastSeen || b.firstSeen || '') || 0;
+        return bActivity - aActivity || b.id.localeCompare(a.id);
+      }).slice(0, limit).map((row, position) => ({
+        id: row.id, url: row.url, title: row.title, channel: row.channel, channelKey: row.channelKey,
+        channelUrl: row.channelUrl, thumbnail: row.thumbnail, avatar: row.avatar, duration: row.duration,
+        meta: row.meta, kind: row.kind, publishedAt: row.publishedAt,
+        publishedAtPrecision: row.publishedAtPrecision, publishedAge: row.publishedAge,
+        itemId: `magic:${position}:${row.id}`, position, downloaded: row.downloaded ? 1 : 0,
+        viewCount: Number(row.viewCount) || 0, acquiredAt: row.acquiredAt || ''
+      }));
+    };
+    const result = [];
+    const makeMagic = ({ title, eyebrow, description, rows: matchingRows, seedIds = [], limit = 60 }) => {
+      const items = orderedItems(matchingRows, seedIds, localOnly, limit);
+      if (items.length < 3) return;
+      const id = `magic-${randomUUID().replaceAll('-', '')}`;
+      const snapshot = {
+        id, snapshotId: id, title, eyebrow, description, source: 'local', kind: 'magic',
+        thumbnail: items[0]?.thumbnail || '', declaredItemCount: items.length, isComplete: true,
+        generatedAt: new Date().toISOString(), items, expiresAt: now + 6 * 60 * 60_000
+      };
+      magicPlaylistSnapshots.set(id, snapshot);
+      result.push({ id, snapshotId: id, title, eyebrow, description, thumbnail: snapshot.thumbnail,
+        count: items.length, firstVideoId: items[0].id, kind: 'magic' });
+    };
+
+    // A daily source cohort gives a one-click replay of today's saved media from each provider.
+    const dailyDownloads = database.prepare(`
+      SELECT v.video_id AS id, COALESCE(x.provider, 'youtube') AS provider
+      FROM downloads d JOIN videos v ON v.video_id = d.video_id
+      LEFT JOIN external_media_sources x ON x.video_id = v.video_id
+      WHERE d.status = 'ready' AND d.acquired_at >= ? AND d.acquired_at < ?
+        AND v.kind <> 'short' AND COALESCE(x.provider, 'youtube') <> 'x'
+      ORDER BY d.acquired_at DESC, v.video_id
+    `).all(dayStart, dayEnd).map(item => byId.get(item.id)).filter(row => row?.downloaded);
+    const sourceNames = { yahoo: 'Yahoo Finance', youtube: 'YouTube' };
+    for (const provider of ['yahoo', 'youtube']) {
+      const cohort = dailyDownloads.filter(row => row.provider === provider);
+      if (cohort.length >= 3) makeMagic({ title: `${sourceNames[provider]} · Today`, eyebrow: 'Today’s downloads', description: 'Everything saved from this source today.', rows: cohort, seedIds: cohort.map(row => row.id), limit: 100 });
+    }
+
+    // Repeated named terms in recent, locally saved and still-unwatched videos seed entity mixes.
+    const recentUnwatchedDownloads = rows.filter(row => row.downloaded && row.unwatched && Date.parse(row.acquiredAt || '') >= now - 7 * 86_400_000);
+    const ignoredEntityWords = new Set(['THE', 'THIS', 'THAT', 'THESE', 'THOSE', 'WHAT', 'WHEN', 'WHERE', 'WHY', 'HOW', 'WHO', 'WATCH', 'VIDEO', 'NEW', 'LIVE', 'JUST', 'HERE', 'AFTER', 'BEFORE', 'WITH', 'FROM', 'YOUR', 'HIS', 'HER', 'THEIR', 'ABOUT', 'INTO', 'OVER', 'UNDER', 'MORE', 'MOST', 'EVERY', 'NEVER', 'FIRST', 'LAST', 'TODAY', 'YESTERDAY', 'EXCLUSIVE', 'BREAKING', 'UPDATE', 'OFFICIAL', 'FULL', 'EPISODE', 'PART', 'SHORTS', 'CEO', 'NEWS', 'MUST', 'WILL', 'SAYS', 'SAID', 'CAN', 'GET', 'GOT', 'WHY', 'ARE', 'ALL']);
+    const entitySeedGroups = new Map();
+    for (const row of recentUnwatchedDownloads) {
+      const candidates = new Set((String(row.title || '').match(/\b[A-Z][A-Za-z0-9&.'’-]{2,}|\b[A-Z]{2,}\b/g) || [])
+        .map(value => value.replace(/[’'.-]+$/g, '').trim())
+        .filter(value => value.length >= 2 && !ignoredEntityWords.has(value.toUpperCase())));
+      for (const raw of candidates) {
+        const key = raw.toLocaleLowerCase();
+        const group = entitySeedGroups.get(key) || { raw, rows: [] };
+        group.rows.push(row);
+        entitySeedGroups.set(key, group);
+      }
+    }
+    const entityCandidates = [...entitySeedGroups.entries()]
+      .filter(([, group]) => group.rows.length >= 2)
+      .sort((a, b) => b[1].rows.length - a[1].rows.length || a[0].localeCompare(b[0]))
+      .slice(0, 12);
+    const entityStopWords = new Set(['finance', 'market', 'markets', 'stock', 'stocks', 'shares', 'video', 'interview', 'today', 'live', 'news', 'update', 'explained', 'analysis', 'report', 'why', 'what', 'how', 'the', 'with', 'from', 'about']);
+    const escapedTerm = term => term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (const [key, group] of entityCandidates) {
+      if (entityStopWords.has(key) || result.filter(item => item.eyebrow === 'A topic from your recent downloads').length >= 3) continue;
+      const expression = new RegExp(`(^|[^a-z0-9])${escapedTerm(key)}([^a-z0-9]|$)`, 'i');
+      const matchingRows = rows.filter(row => expression.test(`${row.title || ''} ${row.topic || ''} ${row.section || ''} ${row.channel || ''}`));
+      const label = group.raw.toUpperCase() === group.raw && group.raw.length > 3
+        ? `${group.raw[0]}${group.raw.slice(1).toLocaleLowerCase()}` : group.raw;
+      makeMagic({ title: label, eyebrow: 'A topic from your recent downloads', description: 'Your unplayed downloads, related viewing history, and matching stubs.', rows: matchingRows, seedIds: group.rows.map(row => row.id), limit: 60 });
+    }
+
+    // Recent stub themes are inferred only from repeated stored topic labels or repeated title phrases.
+    const recentStubs = rows.filter(row => !row.downloaded && row.unwatched && Date.parse(row.lastSeen || row.firstSeen || '') >= Date.parse(recentStart));
+    const themeGroups = new Map();
+    const themeStopWords = new Set(['about', 'after', 'again', 'against', 'also', 'and', 'are', 'because', 'been', 'before', 'being', 'between', 'but', 'can', 'could', 'does', 'doing', 'during', 'for', 'first', 'from', 'has', 'have', 'having', 'here', 'how', 'into', 'its', 'just', 'more', 'most', 'not', 'now', 'off', 'other', 'our', 'out', 'over', 'said', 'says', 'should', 'some', 'than', 'that', 'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'under', 'very', 'was', 'were', 'what', 'when', 'where', 'which', 'while', 'who', 'why', 'will', 'with', 'would', 'you', 'your', 'watch', 'video', 'videos', 'live', 'latest', 'today', 'official', 'episode', 'full', 'part', 'shorts', 'news', 'update']);
+    const addThemeTerm = (key, label, row, field = 'phrase') => {
+      if (!key || key.split(' ').some(word => themeStopWords.has(word)) || (key.length < 3 && !['ai', 'uk', 'eu'].includes(key))) return;
+      const group = themeGroups.get(key) || { key, label, rows: [], field };
+      if (!group.rows.some(item => item.id === row.id)) group.rows.push(row);
+      themeGroups.set(key, group);
+    };
+    for (const row of recentStubs) {
+      const storedTopic = cleanRepeatedLabel(String(row.topic || '')).trim();
+      if (storedTopic && !['other', 'unknown', 'general'].includes(storedTopic.toLowerCase())) addThemeTerm(storedTopic.toLowerCase(), storedTopic, row, 'topic');
+      const tokens = String(row.title || '').toLocaleLowerCase().match(/[a-z0-9]+/g) || [];
+      const terms = new Set();
+      for (const width of [2, 3]) {
+        for (let index = 0; index <= tokens.length - width; index++) {
+          const phrase = tokens.slice(index, index + width);
+          if (phrase.some(token => themeStopWords.has(token) || (token.length < 3 && !['ai', 'uk', 'eu'].includes(token)))) continue;
+          terms.add(phrase.join(' '));
+        }
+      }
+      for (const term of terms) {
+        const label = term.split(' ').map(word => ({ ai: 'AI', uk: 'UK', eu: 'EU', us: 'US', openai: 'OpenAI', nvidia: 'Nvidia' }[word] || `${word[0]?.toUpperCase() || ''}${word.slice(1)}`)).join(' ');
+        addThemeTerm(term, label, row);
+      }
+    }
+    const theme = [...themeGroups.values()]
+      .filter(group => group.rows.length >= 4 && (group.field === 'topic' || group.key.includes(' ')) && new Set(group.rows.map(row => row.channelKey || row.channel || row.id)).size >= 2)
+      .sort((a, b) => b.rows.length - a.rows.length || (b.key.includes(' ') ? 1 : 0) - (a.key.includes(' ') ? 1 : 0) || a.key.localeCompare(b.key))[0];
+    if (theme) {
+      const matchingRows = theme.field === 'topic'
+        ? rows.filter(row => String(row.topic || '').trim().toLocaleLowerCase() === theme.key)
+        : rows.filter(row => new RegExp(`(^|[^a-z0-9])${escapedTerm(theme.key)}([^a-z0-9]|$)`, 'i').test(`${row.title || ''} ${row.topic || ''} ${row.section || ''}`));
+      makeMagic({ title: `Emerging theme · ${theme.label}`, eyebrow: 'Repeated across recent stubs', description: 'A recurring topic from newly collected stubs, joined with matching history and saved videos.', rows: matchingRows, seedIds: theme.rows.map(row => row.id), limit: 60 });
+    }
+
+    const responseItems = result.map(item => {
+      const snapshot = magicPlaylistSnapshots.get(item.id);
+      if (snapshot) item.firstVideoId = snapshot.items[0]?.id || '';
+      return item;
+    });
+    magicPlaylistResponseCache.set(cacheKey, { playlists: responseItems, expiresAt: now + 20_000 });
+    while (magicPlaylistResponseCache.size > 12) magicPlaylistResponseCache.delete(magicPlaylistResponseCache.keys().next().value);
+    while (magicPlaylistSnapshots.size > 120) magicPlaylistSnapshots.delete(magicPlaylistSnapshots.keys().next().value);
+    return responseItems;
+  };
+
+  if (request.method === 'GET' && url.pathname === '/api/magic-playlists') {
+    const timeZone = magicTimeZone(url.searchParams.get('timezone'));
+    const localOnly = url.searchParams.get('local') === '1';
+    sendJson(response, 200, localizeCachedImages(buildMagicPlaylists(timeZone, localOnly)));
+    return;
+  }
+
   if (request.method === 'GET' && url.pathname === '/api/playlists') {
     const rows = database.prepare(`
       SELECT p.playlist_id AS id, p.title, p.source, p.kind, p.source_url AS sourceUrl, p.channel,
-        p.thumbnail, p.declared_item_count AS declaredItemCount, p.is_complete AS isComplete,
+        p.thumbnail, p.rules_json AS rulesJson, p.declared_item_count AS declaredItemCount, p.is_complete AS isComplete,
         p.created_at AS createdAt, p.updated_at AS updatedAt,
         (SELECT COUNT(*) FROM playlist_items i JOIN videos v ON v.video_id = i.video_id
           WHERE i.playlist_id = p.playlist_id AND v.kind <> 'short') AS capturedCount
       FROM playlists p WHERE p.kind <> 'download-group'
       ORDER BY CASE p.source WHEN 'local' THEN 0 ELSE 1 END, p.updated_at DESC, p.title COLLATE NOCASE
     `).all();
-    sendJson(response, 200, rows);
+    sendJson(response, 200, rows.map(row => {
+      const { rulesJson, ...publicRow } = row;
+      if (row.kind !== 'smart') return publicRow;
+      const rules = readSmartPlaylistRules(row.rulesJson);
+      const items = smartPlaylistItems(rules);
+      return { ...publicRow, rules, capturedCount: items.length, generatedCount: items.length, declaredItemCount: items.length };
+    }));
     return;
   }
 
   const playlistActionMatch = /^\/api\/playlists\/([A-Za-z0-9_-]{1,160})\/(duplicate|redownload)$/.exec(url.pathname);
   if (request.method === 'POST' && playlistActionMatch) {
     const [, playlistId, action] = playlistActionMatch;
-    const playlist = database.prepare(`SELECT playlist_id AS id, title, source, kind, thumbnail,
+    const playlist = database.prepare(`SELECT playlist_id AS id, title, source, kind, thumbnail, rules_json AS rulesJson,
       declared_item_count AS declaredItemCount, is_complete AS isComplete FROM playlists WHERE playlist_id = ?`).get(playlistId);
     if (!playlist) { sendJson(response, 404, { error: 'Playlist not found.' }); return; }
-    const items = database.prepare(`SELECT i.video_id AS id, v.thumbnail
+    const items = playlist.kind === 'smart'
+      ? smartPlaylistItems(readSmartPlaylistRules(playlist.rulesJson)).map(item => ({ id: item.id, thumbnail: item.thumbnail }))
+      : database.prepare(`SELECT i.video_id AS id, v.thumbnail
       FROM playlist_items i LEFT JOIN videos v ON v.video_id = i.video_id
       WHERE i.playlist_id = ? AND COALESCE(v.kind, 'normal') <> 'short'
       ORDER BY i.position, i.added_at, i.item_id`).all(playlistId);
@@ -8065,12 +9229,18 @@ const server = createServer(async (request, response) => {
         title = `${playlist.title} (${suffix})`;
         const titleExists = database.prepare("SELECT 1 FROM playlists WHERE source = 'local' AND title = ? COLLATE NOCASE LIMIT 1");
         while (titleExists.get(title)) title = `${playlist.title} (${++suffix})`;
-        database.prepare(`INSERT INTO playlists (playlist_id, title, source, kind, thumbnail,
-          declared_item_count, is_complete, created_at, updated_at)
-          VALUES (?, ?, 'local', 'manual', ?, ?, 1, ?, ?)`).run(id, title, cover, items.length, now, now);
-        const insertItem = database.prepare(`INSERT INTO playlist_items (playlist_id, video_id, position, source_key, added_at)
-          VALUES (?, ?, ?, ?, ?)`);
-        items.forEach((item, position) => insertItem.run(id, item.id, position, `duplicate:${randomUUID()}`, now));
+        if (playlist.kind === 'smart') {
+          database.prepare(`INSERT INTO playlists (playlist_id, title, source, kind, thumbnail, rules_json,
+            declared_item_count, is_complete, created_at, updated_at)
+            VALUES (?, ?, 'local', 'smart', ?, ?, ?, 1, ?, ?)`).run(id, title, cover, playlist.rulesJson || '{}', items.length, now, now);
+        } else {
+          database.prepare(`INSERT INTO playlists (playlist_id, title, source, kind, thumbnail,
+            declared_item_count, is_complete, created_at, updated_at)
+            VALUES (?, ?, 'local', 'manual', ?, ?, 1, ?, ?)`).run(id, title, cover, items.length, now, now);
+          const insertItem = database.prepare(`INSERT INTO playlist_items (playlist_id, video_id, position, source_key, added_at)
+            VALUES (?, ?, ?, ?, ?)`);
+          items.forEach((item, position) => insertItem.run(id, item.id, position, `duplicate:${randomUUID()}`, now));
+        }
         database.exec('COMMIT');
       } catch (error) {
         database.exec('ROLLBACK');
@@ -8078,7 +9248,7 @@ const server = createServer(async (request, response) => {
         sendJson(response, 500, { error: 'This playlist could not be duplicated.' });
         return;
       }
-      sendJson(response, 201, { id, title, source: 'local', kind: 'manual', thumbnail: cover,
+      sendJson(response, 201, { id, title, source: 'local', kind: playlist.kind === 'smart' ? 'smart' : 'manual', thumbnail: cover,
         capturedCount: items.length, declaredItemCount: items.length, isComplete: true, createdAt: now, updatedAt: now });
       return;
     }
@@ -8136,6 +9306,21 @@ const server = createServer(async (request, response) => {
       const body = await readBody(request);
       const title = cleanRepeatedLabel(body.title).slice(0, 120);
       if (!title) { sendJson(response, 400, { error: 'Enter a playlist name.' }); return; }
+      if (body.kind === 'smart') {
+        const rules = normalizeSmartPlaylistRules(body.rules);
+        const items = smartPlaylistItems(rules);
+        const id = randomUUID().replaceAll('-', '');
+        const now = new Date().toISOString();
+        database.prepare(`INSERT INTO playlists (playlist_id, title, source, kind, thumbnail, rules_json,
+          declared_item_count, is_complete, created_at, updated_at)
+          VALUES (?, ?, 'local', 'smart', ?, ?, ?, 1, ?, ?)`).run(
+          id, title, items[0]?.thumbnail || '', JSON.stringify(rules), items.length, now, now
+        );
+        sendJson(response, 201, { id, title, source: 'local', kind: 'smart', thumbnail: items[0]?.thumbnail || '',
+          rules, capturedCount: items.length, generatedCount: items.length, declaredItemCount: items.length,
+          isComplete: true, createdAt: now, updatedAt: now });
+        return;
+      }
       if (body.fromQueue === true) {
         database.exec('BEGIN IMMEDIATE');
         try {
@@ -8186,12 +9371,30 @@ const server = createServer(async (request, response) => {
     const action = playlistMatch[2] || '';
     const itemRoute = action === 'items';
     const itemVideoId = playlistMatch[3] || '';
-    const playlist = database.prepare(`SELECT playlist_id AS id, title, source, kind, source_url AS sourceUrl,
+    const playlist = database.prepare(`SELECT playlist_id AS id, title, source, kind, source_url AS sourceUrl, rules_json AS rulesJson,
       channel, thumbnail, declared_item_count AS declaredItemCount, is_complete AS isComplete,
       created_at AS createdAt, updated_at AS updatedAt FROM playlists WHERE playlist_id = ?`).get(playlistId);
 
     if (request.method === 'GET' && !action) {
+      if (!playlist) {
+        const snapshotKey = String(url.searchParams.get('snapshot') || playlistId);
+        const magic = magicPlaylistSnapshots.get(snapshotKey);
+        if (magic?.id === playlistId && magic.expiresAt > Date.now()) {
+          const { expiresAt, ...publicPlaylist } = magic;
+          sendJson(response, 200, localizeCachedImages(publicPlaylist));
+          return;
+        }
+      }
       if (!playlist) { sendJson(response, 404, { error: 'Playlist not found.' }); return; }
+      if (playlist.kind === 'smart') {
+        const rules = readSmartPlaylistRules(playlist.rulesJson);
+        const snapshot = resolveSmartPlaylistSnapshot(playlistId, rules, String(url.searchParams.get('snapshot') || ''));
+        const items = snapshot.items;
+        const { rulesJson, ...publicPlaylist } = playlist;
+        sendJson(response, 200, { ...publicPlaylist, rules, declaredItemCount: items.length,
+          isComplete: true, generatedCount: items.length, generatedAt: new Date().toISOString(), snapshotId: snapshot.id, items });
+        return;
+      }
       const items = database.prepare(`
         SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind,
           v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
@@ -8239,7 +9442,7 @@ const server = createServer(async (request, response) => {
 
     if (request.method === 'POST' && itemRoute && !itemVideoId) {
       if (!playlist) { sendJson(response, 404, { error: 'Playlist not found.' }); return; }
-      if (playlist.source !== 'local' || playlist.kind === 'daily-mix') { sendJson(response, 409, { error: 'This playlist is read-only in YourTube.' }); return; }
+      if (playlist.source !== 'local' || ['daily-mix', 'smart'].includes(playlist.kind)) { sendJson(response, 409, { error: 'This playlist is generated automatically and cannot be edited item by item.' }); return; }
       try {
         const body = await readBody(request);
         const videoId = String(body.videoId || '');
@@ -8263,7 +9466,7 @@ const server = createServer(async (request, response) => {
 
     if (request.method === 'DELETE' && itemRoute && itemVideoId) {
       if (!playlist) { sendJson(response, 404, { error: 'Playlist not found.' }); return; }
-      if (playlist.source !== 'local' || playlist.kind === 'daily-mix') { sendJson(response, 409, { error: 'This playlist is read-only in YourTube.' }); return; }
+      if (playlist.source !== 'local' || ['daily-mix', 'smart'].includes(playlist.kind)) { sendJson(response, 409, { error: 'This playlist is generated automatically and cannot be edited item by item.' }); return; }
       const now = new Date().toISOString();
       database.exec('BEGIN IMMEDIATE');
       try {
@@ -8280,7 +9483,7 @@ const server = createServer(async (request, response) => {
 
     if (request.method === 'POST' && action === 'reorder') {
       if (!playlist) { sendJson(response, 404, { error: 'Playlist not found.' }); return; }
-      if (playlist.source !== 'local' || playlist.kind === 'daily-mix') { sendJson(response, 409, { error: 'This playlist is read-only in YourTube.' }); return; }
+      if (playlist.source !== 'local' || ['daily-mix', 'smart'].includes(playlist.kind)) { sendJson(response, 409, { error: 'This playlist is generated automatically and cannot be edited item by item.' }); return; }
       try {
         const body = await readBody(request);
         const ids = Array.isArray(body.itemIds) ? body.itemIds.slice(0, 10000).map(item => Number(item)) : [];
@@ -9313,6 +10516,60 @@ const server = createServer(async (request, response) => {
   }
 
   const videoMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})$/.exec(url.pathname);
+  if (request.method === 'GET' && url.pathname === '/api/system-ledger') {
+    const videoId = String(url.searchParams.get('videoId') || '').trim();
+    const action = String(url.searchParams.get('action') || '').trim().slice(0, 120);
+    const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
+    const before = Math.max(0, Number.parseInt(url.searchParams.get('before') || '0', 10) || 0);
+    if (videoId && !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      sendJson(response, 400, { error: 'videoId must be an 11-character media ID.' });
+      return;
+    }
+    const filters = [];
+    const parameters = [];
+    if (videoId) { filters.push("entity_type = 'video' AND entity_id = ?"); parameters.push(videoId); }
+    if (action) { filters.push('action = ?'); parameters.push(action); }
+    if (before) { filters.push('event_id < ?'); parameters.push(before); }
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const rows = database.prepare(`SELECT event_id AS eventId, occurred_at AS occurredAt, actor, action,
+      entity_type AS entityType, entity_id AS entityId, outcome, reason_code AS reasonCode,
+      source_component AS sourceComponent, rule_id AS ruleId, evidence, details_json AS detailsJson
+      FROM system_action_ledger ${where} ORDER BY event_id DESC LIMIT ?`).all(...parameters, limit);
+    const events = rows.map(row => {
+      let details = {};
+      try { details = JSON.parse(row.detailsJson || '{}'); } catch {}
+      delete row.detailsJson;
+      return { ...row, details };
+    });
+    sendJson(response, 200, { events, nextBefore: events.at(-1)?.eventId || null, appendOnly: true });
+    return;
+  }
+  const restoreExclusionMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})\/restore-exclusion$/.exec(url.pathname);
+  if (request.method === 'POST' && restoreExclusionMatch) {
+    try {
+      const id = restoreExclusionMatch[1];
+      const result = restoreAcquisitionExclusion(id, {
+        actor: 'user', reasonCode: 'false-positive-review'
+      });
+      if (!result.restored) {
+        recordSystemAction({
+          actor: 'user', action: 'acquisition.exclusion_restore_rejected', entityType: 'video', entityId: id,
+          outcome: result.alreadyAvailable ? 'already-available' : 'no-exclusion-found',
+          reasonCode: 'false-positive-review', sourceComponent: 'manual-review',
+          details: { requestedAction: 'restore-exclusion' }
+        });
+        sendJson(response, result.alreadyAvailable ? 200 : 404, result.alreadyAvailable
+          ? { restored: false, alreadyAvailable: true }
+          : { error: 'No acquisition exclusion exists for this video.' });
+        return;
+      }
+      scheduleBackgroundDurationLookup();
+      sendJson(response, 200, { ...result, message: 'The exclusion was reversed and logged. The video can be acquired again.' });
+    } catch (error) {
+      sendJson(response, 500, { error: 'The acquisition exclusion could not be restored.', detail: sanitizeLedgerText(error.message, 300) });
+    }
+    return;
+  }
   if (request.method === 'POST' && url.pathname === '/api/videos/resolve') {
     try {
       const body = await readBody(request);
@@ -9345,10 +10602,26 @@ const server = createServer(async (request, response) => {
         return;
       }
       if (isAcquisitionExcluded(id)) {
-        sendJson(response, 409, { error: 'This video is excluded from YourTube acquisition.' });
+        const exclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(id);
+        recordSystemAction({
+          action: 'video.resolve_blocked', entityType: 'video', entityId: id,
+          outcome: 'blocked', reasonCode: exclusion?.reason || 'acquisition-excluded',
+          sourceComponent: 'video-id-resolver', ruleId: 'acquisition-exclusion-state-v1',
+          details: { excludedAt: exclusion?.excludedAt || '' }
+        });
+        sendJson(response, 409, {
+          code: 'acquisition_excluded', error: 'This video is excluded from YourTube acquisition.',
+          exclusionReason: exclusion?.reason || '', excludedAt: exclusion?.excludedAt || ''
+        });
         return;
       }
       if (mediaDiscoveryPaused()) {
+        recordSystemAction({
+          action: 'video.resolve_rejected', entityType: 'video', entityId: id,
+          outcome: 'rejected', reasonCode: 'discovery-paused', sourceComponent: 'video-id-resolver',
+          ruleId: 'online-discovery-required-v1',
+          details: { networkMode: reportedNetworkMode() }
+        });
         sendJson(response, 409, { error: 'Go Online to add a new video ID to YourTube.' , mode: reportedNetworkMode() });
         return;
       }
@@ -9361,6 +10634,12 @@ const server = createServer(async (request, response) => {
       database.prepare(`INSERT INTO video_provisions (video_id, category, first_seen, last_seen) VALUES (?, 'direct', ?, ?)
         ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
       recordVideoProvenance(id, null, now, { sourceType: 'direct-id', sourceKey: id, sourceLabel: 'Direct video ID' });
+      recordSystemAction({
+        action: 'video.direct_id_resolved', entityType: 'video', entityId: id,
+        outcome: 'stub-created', sourceComponent: 'video-id-resolver',
+        ruleId: 'direct-youtube-id-v1',
+        details: { metadataPending: true, provider: 'youtube' }
+      });
       const video = database.prepare(`SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey,
           v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.topic,
           d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
@@ -9386,6 +10665,17 @@ const server = createServer(async (request, response) => {
     const video = database.prepare(`
       SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
         v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.kind, v.topic,
+        CASE WHEN EXISTS (SELECT 1 FROM homepage_category_videos cv WHERE cv.video_id = v.video_id AND cv.category_key = 'live')
+          OR EXISTS (SELECT 1 FROM channel_items ci WHERE ci.video_id = v.video_id AND ci.tab_key = 'streams')
+          OR EXISTS (SELECT 1 FROM video_provenance vp WHERE vp.video_id = v.video_id AND
+            ((vp.source_type = 'homepage-section' AND vp.source_key = 'category:live') OR
+             (vp.source_type = 'channel' AND vp.source_key LIKE '%:streams')))
+          THEN 1 ELSE 0 END AS isLiveFeed,
+        COALESCE(
+          NULLIF(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.live_status'), ''),
+          NULLIF(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.extractor.live_status'), ''),
+          ''
+        ) AS liveStatus,
         vm.metadata_json AS metadataJson,
         COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
         COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
@@ -9403,6 +10693,11 @@ const server = createServer(async (request, response) => {
       LEFT JOIN video_preferences pref ON pref.video_id = v.video_id WHERE v.video_id = ?
     `).get(videoMatch[1]);
     if (video) {
+      // The Watch view uses this to choose an existing local copy before it
+      // considers a current Live stream. A ready database record by itself is
+      // not enough when a file was moved or removed outside the app.
+      video.localMediaAvailable = Boolean(getStoredMediaPath(video.id));
+      video.mediaExtension = getStoredMediaExtension(video.id);
       video.details = watchMetadataFromStored(video.metadataJson);
       video.provenance = watchVideoProvenance(video.id);
       delete video.metadataJson;
@@ -9419,6 +10714,15 @@ const server = createServer(async (request, response) => {
         events,
         recheck
       };
+    }
+    if (!video && isAcquisitionExcluded(videoMatch[1])) {
+      const exclusion = database.prepare('SELECT reason, excluded_at AS excludedAt FROM acquisition_exclusions WHERE video_id = ?').get(videoMatch[1]);
+      recordSystemAction({
+        action: 'video.read_excluded', entityType: 'video', entityId: videoMatch[1],
+        outcome: 'not-returned', reasonCode: exclusion?.reason || 'acquisition-excluded',
+        sourceComponent: 'video-api', ruleId: 'acquisition-exclusion-state-v1',
+        details: { excludedAt: exclusion?.excludedAt || '' }
+      });
     }
     sendJson(response, video ? 200 : 404, localizedVideo || { error: 'Video is not in the local feed.' });
     return;
@@ -9690,6 +10994,14 @@ const server = createServer(async (request, response) => {
   if (request.method === 'POST' && /^\/api\/downloads\/[A-Za-z0-9_-]{11}$/.test(url.pathname)) {
     const id = url.pathname.split('/').at(-1);
     if (jobs.has(id)) { sendJson(response, 202, getDownload(id) || { status: 'downloading', message: '' }); return; }
+    if (!getStoredMediaPath(id)) {
+      const liveBroadcast = knownLiveBroadcast(id);
+      if (liveBroadcast) {
+        clearKnownLiveDownloadWork(id, { trigger: 'user-download' });
+        sendJson(response, 409, livePlaybackRedirect(id, liveBroadcast));
+        return;
+      }
+    }
     if (getStoredMediaPath(id)) {
       const previousDownload = database.prepare('SELECT status, origin FROM downloads WHERE video_id = ?').get(id);
       const previousStatus = previousDownload?.status;
@@ -10571,6 +11883,8 @@ function stopBackgroundWork() {
     connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer]) {
     clearInterval(timer);
   }
+  clearInterval(livePlaybackCleanupTimer);
+  for (const token of livePlaybackSessions.keys()) releaseLivePlaybackSession(token, 'server-shutdown');
   clearTimeout(mediaFolderScanTimer);
   clearTimeout(mediaFolderWatcherRetryTimer);
   mediaFolderWatcherRetryTimer = null;

@@ -115,6 +115,30 @@
       .playlist-tile-title { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 16px; font-weight: 700; line-height: 1.4; }
       .playlist-tile-type { display: block; margin-top: 3px; color: #aaa; font-size: 14px; }
       .playlist-tile-meta { display: block; margin-top: 4px; color: #777; font-size: 12px; line-height: 1.4; }
+      .magic-playlist-tile { position: relative; display: block; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 13px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+      .magic-playlist-art { position: relative; isolation: isolate; display: block; aspect-ratio: 16 / 9; margin: 0 0 12px; overflow: hidden; border: 1px solid #8c83b377; border-radius: 12px; background: linear-gradient(130deg, #263049 0%, #312439 52%, #26303c 100%); box-shadow: 0 8px 22px #17101e55, inset 0 0 22px #c1a8ff12; transition: transform .24s ease, box-shadow .24s ease, border-color .24s ease; }
+      .magic-playlist-art::before { position: absolute; z-index: 1; inset: -30%; background: radial-gradient(ellipse at 18% 30%, #75b8ff44 0, transparent 43%), radial-gradient(ellipse at 82% 75%, #ff91d33a 0, transparent 46%); content: ''; opacity: .76; animation: magic-aura-breathe 5s ease-in-out infinite alternate; }
+      .magic-playlist-art img { position: relative; z-index: 0; display: block; width: 100%; height: 100%; object-fit: cover; opacity: .78; filter: saturate(.82); }
+      .magic-playlist-tile:hover .magic-playlist-art, .magic-playlist-tile:focus-visible .magic-playlist-art { transform: translateY(-2px); border-color: #c5a7edaa; box-shadow: 0 12px 30px #15101f88, 0 0 22px #9b8cff30; }
+      .magic-playlist-tile:focus-visible { outline: 2px solid #c9b4ff; outline-offset: 4px; }
+      .magic-playlist-aura { position: absolute; z-index: 2; inset: 0; background: linear-gradient(115deg, #08112255, transparent 50%, #290e2d38); pointer-events: none; }
+      .magic-sparkle { position: absolute; z-index: 3; color: #fff3cf; font-size: clamp(12px, 1.35vw, 19px); line-height: 1; text-shadow: 0 0 5px #fff, 0 0 12px #b9c9ff, 0 0 22px #f5a9e8; pointer-events: none; animation: magic-pixie-drift 3.8s ease-in-out infinite; }
+      .magic-sparkle:nth-of-type(2) { top: 23%; left: 21%; animation-delay: .15s; }
+      .magic-sparkle:nth-of-type(3) { top: 67%; left: 38%; font-size: 12px; animation-delay: 1.1s; }
+      .magic-sparkle:nth-of-type(4) { top: 31%; left: 72%; font-size: 14px; animation-delay: 2s; }
+      .magic-sparkle:nth-of-type(5) { top: 72%; left: 83%; font-size: 11px; animation-delay: 2.7s; }
+      .magic-playlist-badge, .magic-playlist-count { position: absolute; z-index: 4; display: inline-flex; align-items: center; gap: 5px; padding: 6px 9px; border: 1px solid #ffffff35; border-radius: 999px; background: #11121bd9; color: #f4efff; font-size: 11px; font-weight: 700; letter-spacing: .025em; backdrop-filter: blur(10px); }
+      .magic-playlist-badge { top: 10px; left: 10px; }
+      .magic-playlist-count { right: 9px; bottom: 9px; color: #fff; font-variant-numeric: tabular-nums; }
+      .magic-playlist-copy { display: block; min-width: 0; padding: 0 4px; }
+      .magic-playlist-eyebrow { display: block; overflow: hidden; color: #b9c4ed; font-size: 11px; font-weight: 700; letter-spacing: .09em; line-height: 1.4; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+      .magic-playlist-title { display: -webkit-box; margin-top: 4px; overflow: hidden; color: #f5f2fa; font-size: 16px; font-weight: 750; line-height: 1.35; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .magic-playlist-meta { display: -webkit-box; margin-top: 4px; overflow: hidden; color: #a7a4b2; font-size: 12px; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .magic-playlist-tile:hover .magic-playlist-art::before, .magic-playlist-tile:focus-visible .magic-playlist-art::before { opacity: 1; }
+      .magic-playlist-tile:hover .magic-sparkle, .magic-playlist-tile:focus-visible .magic-sparkle { animation-duration: 2.7s; filter: brightness(1.25); }
+      @keyframes magic-aura-breathe { from { transform: scale(.96) rotate(-2deg); opacity: .56; } to { transform: scale(1.08) rotate(3deg); opacity: .95; } }
+      @keyframes magic-pixie-drift { 0%, 100% { transform: translate3d(0, 5px, 0) scale(.72) rotate(0deg); opacity: 0; } 20% { opacity: .9; } 55% { transform: translate3d(9px, -12px, 0) scale(1.1) rotate(35deg); opacity: .95; } 82% { opacity: .15; } }
+      @media (prefers-reduced-motion: reduce) { .magic-playlist-art::before, .magic-sparkle { animation: none; } .magic-sparkle { opacity: .55; } .magic-playlist-art { transition: none; } }
       .daily-mix-feature { margin: 12px 0 40px; padding: 24px; overflow: hidden; border: 1px solid #51434c; border-radius: 18px; background: radial-gradient(ellipse at 8% 0%, #57304488 0, transparent 45%), linear-gradient(125deg, #21191f 0%, #191b20 54%, #172625 100%); }
       .daily-mix-topline { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
       .daily-mix-kicker { margin: 0 0 8px; color: #e6a0bd; font-size: 11px; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }
@@ -151,6 +175,22 @@
       .playlist-item-actions { display: flex; gap: 5px; }
       .playlist-create-panel { display: flex; gap: 8px; max-width: 540px; margin: 16px 0; }
       .playlist-create-panel input, .playlist-dialog input, .playlist-dialog select { min-width: 0; flex: 1; padding: 10px 12px; border: 1px solid #383838; border-radius: 8px; background: #121212; color: #f1f1f1; font: inherit; }
+      .playlist-create-panel-expanded { display: grid; gap: 14px; max-width: 900px; padding: 16px; border: 1px solid #34373b; border-radius: 14px; background: linear-gradient(145deg, #1b1e22, #151719); }
+      .playlist-create-modes { display: inline-flex; width: fit-content; padding: 3px; border: 1px solid #35393e; border-radius: 999px; background: #111315; }
+      .playlist-create-modes button { padding: 7px 13px; border: 0; border-radius: 999px; background: transparent; color: #aeb4bb; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; }
+      .playlist-create-modes button.active { background: #e7eaed; color: #17191c; }
+      .playlist-create-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+      .playlist-create-form > input { grid-column: 1 / -1; }
+      .smart-playlist-rules { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+      .smart-playlist-rules label { display: grid; gap: 6px; color: #aeb4bb; font-size: 12px; font-weight: 650; }
+      .smart-playlist-rules select, .smart-playlist-rules input { width: 100%; min-width: 0; padding: 10px 11px; border: 1px solid #383d42; border-radius: 8px; background: #111315; color: #eff1f3; font: inherit; font-size: 14px; }
+      .smart-playlist-phrase { grid-column: span 2; }
+      .smart-playlist-toggles { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 9px; }
+      .smart-playlist-toggles label { display: inline-flex; align-items: center; gap: 8px; padding: 8px 11px; border: 1px solid #34383d; border-radius: 999px; background: #202327; color: #d0d4d8; font-size: 13px; cursor: pointer; }
+      .smart-playlist-toggles input { accent-color: #70b7ff; }
+      .smart-playlist-note { grid-column: 1 / -1; margin: -3px 0 0; color: #89919a; font-size: 12px; }
+      @media (max-width: 700px) { .smart-playlist-rules { grid-template-columns: repeat(2, minmax(0, 1fr)); } .smart-playlist-phrase { grid-column: span 2; } }
+      @media (max-width: 480px) { .playlist-create-form { grid-template-columns: 1fr; } .playlist-create-form > button { justify-self: start; } }
       .playlist-dialog-backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: #000b; }
       .playlist-dialog { width: min(100%, 440px); padding: 22px; border: 1px solid #383838; border-radius: 14px; background: #181818; box-shadow: 0 14px 50px #000a; }
       .playlist-dialog h2 { margin-bottom: 16px; }
@@ -368,6 +408,14 @@
       .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
       .source-platform-badge { position: absolute; top: 8px; right: 8px; display: inline-flex; min-width: 28px; height: 24px; align-items: center; justify-content: center; padding: 0 7px; border: 1px solid #ffffff4a; border-radius: 7px; background: #101114e8; color: #fff; font-size: 12px; font-weight: 750; line-height: 1; box-shadow: 0 1px 5px #0008; }
       .mix-card-badge { position: absolute; top: 8px; left: 8px; padding: 4px 8px; border: 1px solid #ffffff30; border-radius: 6px; background: #141414df; color: #fff; font-size: 11px; font-weight: 750; letter-spacing: .02em; box-shadow: 0 1px 5px #0008; }
+      .live-feed-badge { position: absolute; top: 8px; left: 8px; z-index: 3; display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid #ffffff42; border-radius: 7px; background: #211416ed; color: #fff; font-size: 10px; font-weight: 800; letter-spacing: .075em; line-height: 1; text-shadow: 0 1px 3px #000; box-shadow: 0 2px 8px #0009; }
+      .live-feed-badge .ui-icon { width: 13px; height: 13px; color: #ff5662; }
+      .thumb-wrap:has(.live-feed-badge) .mix-card-badge { top: 36px; }
+      .live-now-card-badge { position: absolute; top: 8px; right: 8px; z-index: 4; display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid #ff647078; border-radius: 7px; background: #360e13ed; color: #fff; font-size: 10px; font-weight: 850; letter-spacing: .07em; line-height: 1; box-shadow: 0 2px 8px #0009; pointer-events: none; }
+      .live-now-card-badge::before { width: 6px; height: 6px; border-radius: 50%; background: #ff3c51; box-shadow: 0 0 8px #ff3c51; content: ''; }
+      .live-feed-intro { margin: -4px 0 22px; color: #aaa; font-size: 14px; line-height: 1.55; }
+      .nav-link.live-feed-nav.selected { background: #2a2022; color: #fff; }
+      .nav-link.live-feed-nav.selected .nav-icon { color: #ff6873; }
       .duration { position: absolute; right: 6px; bottom: 6px; padding: 2px 4px; border-radius: 4px; background: #000c; font-size: 12px; }
       .duration.duration-upcoming { background: #a8242a; color: #fff; font-weight: 700; letter-spacing: .035em; }
       .expiry-countdown { position: absolute; left: 6px; bottom: 6px; padding: 4px 7px; border-radius: 5px; background: #b3261ee8; color: #fff; font-size: 11px; font-weight: 750; line-height: 1.3; font-variant-numeric: tabular-nums; box-shadow: 0 1px 5px #0009; }
@@ -471,11 +519,12 @@
                   </a>
                   <div class="search-result-mini-actions" role="group" :aria-label="`Actions for ${video.title || 'video'}`">
                     <button v-if="video.downloaded" class="video-card-mini-action" type="button" :aria-label="`Play ${video.title || 'video'}`" title="Play locally" @click.stop.prevent="miniPlayerAction('play', video)"><svg class="ui-icon ui-icon-fill" aria-hidden="true"><use href="#yt-icon-play"></use></svg></button>
+                    <button v-else-if="isLiveStreamStub(video)" class="video-card-mini-action" type="button" :disabled="networkMode !== 'online'" :aria-label="`Watch ${video.title || 'Live broadcast'} live`" :title="networkMode !== 'online' ? 'Go online to watch Live' : 'Watch Live online'" @click.stop.prevent="miniPlayerAction('live', video)"><svg class="ui-icon ui-icon-fill" aria-hidden="true"><use href="#yt-icon-play"></use></svg></button>
                     <button v-else class="video-card-mini-action" type="button" :disabled="networkMode !== 'online'" :aria-label="`Download ${video.title || 'video'}`" :title="networkMode !== 'online' ? 'Go online to download' : 'Download locally'" @click.stop.prevent="miniPlayerAction('download', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg></button>
-                    <button v-if="video.kind !== 'short'" class="video-card-mini-action video-card-mini-action-queue" type="button" :disabled="!video.downloaded && networkMode !== 'online'" :aria-label="video.downloaded ? `Add ${video.title || 'video'} to Up next` : `Add ${video.title || 'video'} to Up next and download`" :title="video.downloaded ? 'Add to Up next' : networkMode !== 'online' ? 'Go online to add to Up next' : 'Add to Up next and start download'" @click.stop.prevent="miniPlayerAction('queue', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg></button>
+                    <button v-if="video.kind !== 'short' && !isLiveStreamStub(video)" class="video-card-mini-action video-card-mini-action-queue" type="button" :disabled="!video.downloaded && networkMode !== 'online'" :aria-label="video.downloaded ? `Add ${video.title || 'video'} to Up next` : `Add ${video.title || 'video'} to Up next and download`" :title="video.downloaded ? 'Add to Up next' : networkMode !== 'online' ? 'Go online to add to Up next' : 'Add to Up next and start download'" @click.stop.prevent="miniPlayerAction('queue', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg></button>
                   </div>
                 </div>
-                <a class="search-result-copy search-result-text-link" :href="`${video.kind === 'short' ? '/shorts/' : '/watch/'}${video.id}`" @click.prevent="networkMode !== 'online' && !video.downloaded ? switchOnlineAndPlay(video, { shorts: video.kind === 'short' }) : recordSearchSelection(video.id, $event)"><span class="search-result-title">{{ video.title || video.id }}</span><span class="search-result-channel">{{ video.channel || 'Channel unavailable' }}</span><span class="search-result-meta">{{ video.downloaded ? 'Available locally' : networkMode !== 'online' ? 'Go online to download and play' : 'Video stub' }}</span></a>
+                <a class="search-result-copy search-result-text-link" :href="`${video.kind === 'short' ? '/shorts/' : '/watch/'}${video.id}`" @click.prevent="networkMode !== 'online' && !video.downloaded ? switchOnlineAndPlay(video, { shorts: video.kind === 'short' }) : recordSearchSelection(video.id, $event)"><span class="search-result-title">{{ video.title || video.id }}</span><span class="search-result-channel">{{ video.channel || 'Channel unavailable' }}</span><span class="search-result-meta">{{ video.downloaded ? 'Available locally' : isLiveStreamStub(video) ? networkMode === 'online' ? 'Live broadcast · plays online' : 'Go online to watch Live' : networkMode !== 'online' ? 'Go online to download and play' : 'Video stub' }}</span></a>
               </div>
               <div v-if="searchLoading && !searchVideos.length" class="search-dropdown-empty"><span class="small-spinner" aria-hidden="true"></span><span>Gathering the first results…</span></div>
               <div v-else-if="searchLoading" class="search-dropdown-empty">Loading more results…</div>
@@ -524,7 +573,7 @@
           <button v-if="clipsVisible" class="nav-link"><span class="nav-icon"><svg class="ui-icon"><use href="#yt-icon-clips"></use></svg></span>Clips</button>
           <hr class="divider" />
           <div class="nav-heading">Explore ›</div>
-          <button v-for="item in exploreLinks" :key="item" class="nav-link"><span class="nav-icon"><svg class="ui-icon"><use :href="`#yt-icon-${iconFor(item)}`"></use></svg></span>{{ item }}</button>
+          <button v-for="item in exploreLinks" :key="item" class="nav-link" :class="{ 'live-feed-nav': item === 'Live', selected: item === 'Live' && currentView === 'home' && activeChip === 'live' }" @click="openExploreItem(item)"><span class="nav-icon"><svg class="ui-icon"><use :href="`#yt-icon-${iconFor(item)}`"></use></svg></span>{{ item }}</button>
           <footer class="sidebar-stats" aria-label="YourTube statistics">
             <div class="sidebar-stats-title">YourTube stats</div>
             <div class="sidebar-stat"><span>Local files</span><strong>{{ formatCount(stats.localFiles) }}</strong></div>
@@ -870,7 +919,7 @@
                 <header class="playlist-detail-header">
                   <div class="playlist-detail-art" aria-hidden="true"><img :src="selectedPlaylist.thumbnail || selectedPlaylist.items?.[0]?.thumbnail || '/image-placeholder.svg'" alt="" @error="thumbnailError($event, selectedPlaylist.items?.[0] || selectedPlaylist)" /><span class="playlist-detail-art-mark"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span></div>
                   <div class="playlist-detail-copy">
-                    <p class="playlist-detail-eyebrow">{{ selectedPlaylist.kind === 'daily-mix' ? 'DAILY MIX' : selectedPlaylist.source === 'youtube' ? (selectedPlaylist.kind === 'mix' ? 'YOUTUBE MIX' : 'CAPTURED PLAYLIST') : 'YOUR PLAYLIST' }}</p>
+                    <p class="playlist-detail-eyebrow">{{ selectedPlaylist.kind === 'daily-mix' ? 'DAILY MIX' : selectedPlaylist.kind === 'smart' ? 'AUTOMATIC PLAYLIST' : selectedPlaylist.source === 'youtube' ? (selectedPlaylist.kind === 'mix' ? 'YOUTUBE MIX' : 'CAPTURED PLAYLIST') : 'YOUR PLAYLIST' }}</p>
                     <h2>{{ selectedPlaylist.title }}</h2>
                     <p class="playlist-detail-summary">{{ selectedPlaylistSummary }}</p>
                   </div>
@@ -878,13 +927,37 @@
                 </header>
               </template>
               <div v-else class="playlist-library-header">
-                <div class="playlist-library-heading"><span class="playlist-library-mark"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span><div><p class="playlist-detail-eyebrow">YOUR COLLECTION</p><h2>Playlists</h2><p class="playlist-detail-summary">Local playlists and collections captured from YouTube.</p></div></div>
+                <div class="playlist-library-heading"><span class="playlist-library-mark"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span><div><p class="playlist-detail-eyebrow">YOUR COLLECTION</p><h2>Playlists</h2><p class="playlist-detail-summary">Your saved collections, plus playlists that update from your library.</p></div></div>
                 <button class="quiet-button playlist-create-button" type="button" @click="showPlaylistCreate = !showPlaylistCreate"><svg class="ui-icon" aria-hidden="true"><use :href="showPlaylistCreate ? '#yt-icon-close' : '#yt-icon-add'"></use></svg>{{ showPlaylistCreate ? 'Cancel' : 'New playlist' }}</button>
               </div>
-              <div v-if="showPlaylistCreate && !selectedPlaylist" class="playlist-create-panel"><input v-model="newPlaylistTitle" maxlength="120" placeholder="Name your playlist" aria-label="Playlist name" @keyup.enter="createPlaylist" /><button class="quiet-button" :disabled="!newPlaylistTitle.trim()" @click="createPlaylist">Create playlist</button></div>
+              <div v-if="showPlaylistCreate && !selectedPlaylist" class="playlist-create-panel playlist-create-panel-expanded">
+                <div class="playlist-create-modes" role="group" aria-label="Playlist type">
+                  <button type="button" :class="{ active: playlistCreateKind === 'manual' }" @click="playlistCreateKind = 'manual'">Manual</button>
+                  <button type="button" :class="{ active: playlistCreateKind === 'smart' }" @click="playlistCreateKind = 'smart'">Automatic</button>
+                </div>
+                <div class="playlist-create-form">
+                  <input v-model="newPlaylistTitle" maxlength="120" :placeholder="playlistCreateKind === 'smart' ? 'Name your automatic playlist' : 'Name your playlist'" aria-label="Playlist name" @keyup.enter="createPlaylist" />
+                  <template v-if="playlistCreateKind === 'smart'">
+                    <div class="smart-playlist-rules">
+                      <label>Source<select v-model="smartPlaylistRules.source"><option value="all">YouTube + Yahoo Finance</option><option value="youtube">YouTube</option><option value="yahoo">Yahoo Finance</option></select></label>
+                      <label class="smart-playlist-phrase">Match any term in<input v-model="smartPlaylistRules.phrase" maxlength="100" placeholder="office, michael scott" /></label>
+                      <label>Order<select v-model="smartPlaylistRules.sort"><option value="newest">Newest first</option><option value="most-viewed">Most viewed</option><option value="recently-added">Recently added</option></select></label>
+                      <label>Maximum videos<select v-model.number="smartPlaylistRules.limit"><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+                    </div>
+                    <div class="smart-playlist-toggles">
+                      <label><input v-model="smartPlaylistRules.localOnly" type="checkbox" /> Local copies only</label>
+                      <label><input v-model="smartPlaylistRules.unwatchedOnly" type="checkbox" /> Unwatched</label>
+                      <label><input v-model="smartPlaylistRules.likedOnly" type="checkbox" /> Liked</label>
+                    </div>
+                    <p class="smart-playlist-note">Separate alternatives with commas. A match in title, topic, channel, or section qualifies. Matches refresh when opened; Shorts remain separate.</p>
+                  </template>
+                  <button class="quiet-button" :disabled="!newPlaylistTitle.trim()" @click="createPlaylist">{{ playlistCreateKind === 'smart' ? 'Create automatic playlist' : 'Create playlist' }}</button>
+                </div>
+              </div>
               <div v-if="playlistLoading" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>Loading playlists</strong></div>
               <template v-else-if="selectedPlaylist">
                 <div class="playlist-detail-toolbar">
+                  <button v-if="selectedPlaylist.kind === 'smart'" class="quiet-button playlist-tool-button" type="button" :disabled="playlistLoading" @click="loadPlaylists(selectedPlaylist.id)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-refresh"></use></svg>Refresh matches</button>
                   <button v-if="selectedPlaylist.items.length && networkMode === 'online'" class="quiet-button playlist-primary-action playlist-tool-button" type="button" @click="playPlaylist(0)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-play"></use></svg>Play all</button>
                   <button v-if="selectedPlaylist.items.length" class="quiet-button playlist-tool-button" type="button" :disabled="!locallyAvailablePlaylistCount || playlistPlayLoading" :title="locallyAvailablePlaylistCount ? `Replace Up next with ${locallyAvailablePlaylistCount} local videos from this playlist` : 'No videos in this playlist are downloaded yet'" @click="playLocallyAvailablePlaylist"><span v-if="playlistPlayLoading" class="small-spinner" aria-hidden="true"></span><svg v-else class="ui-icon" aria-hidden="true"><use href="#yt-icon-playlist"></use></svg>{{ playlistPlayLoading ? 'Preparing queue…' : 'Play all locally available' }} <span class="playlist-tool-count">{{ locallyAvailablePlaylistCount }}</span></button>
                   <button v-if="selectedPlaylist.items.length" class="quiet-button playlist-tool-button playlist-redownload-button" type="button" :disabled="networkMode !== 'online' || playlistRedownloadLoading" :title="networkMode !== 'online' ? 'Go online to queue missing local copies' : 'Queue videos without a local copy; existing files stay untouched'" @click="redownloadPlaylist"><span v-if="playlistRedownloadLoading" class="small-spinner" aria-hidden="true"></span><svg v-else class="ui-icon" aria-hidden="true"><use href="#yt-icon-refresh"></use></svg>{{ playlistRedownloadLoading ? 'Queuing…' : 'Redownload this playlist' }}</button>
@@ -894,12 +967,12 @@
                   <button v-if="selectedPlaylist.source === 'local' && !['watch-later', 'daily-mix'].includes(selectedPlaylist.kind)" class="quiet-button playlist-tool-button playlist-danger-action" type="button" @click="deletePlaylist"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-trash"></use></svg>Delete</button>
                   <a v-if="selectedPlaylist.source === 'youtube' && selectedPlaylist.sourceUrl" class="quiet-button playlist-tool-button" :href="selectedPlaylist.sourceUrl" target="_blank" rel="noreferrer"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-external"></use></svg>Open on YouTube</a>
                 </div>
-                <div v-if="!selectedPlaylistItems.length" class="notice"><strong>{{ selectedPlaylist.kind === 'daily-mix' && networkMode !== 'online' ? 'No local tracks in this mix' : 'No videos captured yet' }}</strong>{{ selectedPlaylist.kind === 'daily-mix' && networkMode !== 'online' ? 'Go Online to acquire the remaining selections.' : 'This playlist has no captured videos yet.' }}</div>
+                <div v-if="!selectedPlaylistItems.length" class="notice"><strong>{{ selectedPlaylist.kind === 'daily-mix' && networkMode !== 'online' ? 'No local tracks in this mix' : selectedPlaylist.kind === 'smart' ? 'No matching videos yet' : 'No videos captured yet' }}</strong>{{ selectedPlaylist.kind === 'daily-mix' && networkMode !== 'online' ? 'Go Online to acquire the remaining selections.' : selectedPlaylist.kind === 'smart' ? 'Change this playlist’s filters or wait for matching videos to enter your library.' : 'This playlist has no captured videos yet.' }}</div>
                 <div class="playlist-items">
                   <div v-for="(video, index) in selectedPlaylistItems" :key="video.itemId" class="playlist-item">
                     <span class="playlist-item-number">{{ index + 1 }}</span>
                     <div class="playlist-item-row"><a class="playlist-item-link" :href="playlistWatchUrl(video.id, index)"><img :src="video.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" @error="thumbnailError($event, video)" /><span class="playlist-item-copy"><span class="playlist-item-title">{{ video.title }}</span><span class="meta">{{ video.channel || 'Channel unavailable' }}<span v-if="video.duration"> · {{ video.duration }}</span><span v-if="video.downloaded"> · Local copy</span></span></span></a><div class="playlist-item-mini-actions" role="group" :aria-label="`Actions for ${video.title || 'video'}`"><button v-if="video.downloaded" type="button" :aria-label="`Play ${video.title || 'video'}`" title="Play locally" @click.stop.prevent="openPlaylistVideo(video, index)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-play"></use></svg></button><button v-else type="button" :disabled="networkMode !== 'online'" :aria-label="`Download ${video.title || 'video'}`" :title="networkMode !== 'online' ? 'Go online to download' : 'Download locally'" @click.stop.prevent="miniPlayerAction('download', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg></button><button v-if="video.kind !== 'short'" type="button" :disabled="!video.downloaded && networkMode !== 'online'" :aria-label="video.downloaded ? `Add ${video.title || 'video'} to queue` : `Add ${video.title || 'video'} to queue and download`" :title="video.downloaded ? 'Add to queue' : networkMode !== 'online' ? 'Go online to queue and download' : 'Add to queue and start download'" @click.stop.prevent="miniPlayerAction('queue', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg></button></div></div>
-                    <div v-if="selectedPlaylist.source === 'local' && selectedPlaylist.kind !== 'daily-mix'" class="playlist-item-actions"><button class="quiet-button" type="button" :disabled="index === 0" :aria-label="`Move ${video.title} up`" @click="movePlaylistItem(index, -1)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-chevron-up"></use></svg></button><button class="quiet-button" type="button" :disabled="index === selectedPlaylistItems.length - 1" :aria-label="`Move ${video.title} down`" @click="movePlaylistItem(index, 1)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-chevron-down"></use></svg></button><button class="quiet-button playlist-danger-action" type="button" :aria-label="`Remove ${video.title} from playlist`" @click="removePlaylistItem(video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-trash"></use></svg></button></div>
+                    <div v-if="selectedPlaylist.source === 'local' && !['daily-mix', 'smart'].includes(selectedPlaylist.kind)" class="playlist-item-actions"><button class="quiet-button" type="button" :disabled="index === 0" :aria-label="`Move ${video.title} up`" @click="movePlaylistItem(index, -1)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-chevron-up"></use></svg></button><button class="quiet-button" type="button" :disabled="index === selectedPlaylistItems.length - 1" :aria-label="`Move ${video.title} down`" @click="movePlaylistItem(index, 1)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-chevron-down"></use></svg></button><button class="quiet-button playlist-danger-action" type="button" :aria-label="`Remove ${video.title} from playlist`" @click="removePlaylistItem(video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-trash"></use></svg></button></div>
                   </div>
                 </div>
               </template>
@@ -909,9 +982,9 @@
                   <div class="playlist-cards">
                     <article v-for="playlist in localPlaylists" :key="playlist.id" class="playlist-card">
                       <button class="playlist-card-open" type="button" @click="openPlaylist(playlist.id)">
-                        <span class="playlist-card-cover"><img :src="playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span class="playlist-cover-count">{{ playlist.capturedCount }} {{ playlist.capturedCount === 1 ? 'video' : 'videos' }}</span></span>
+                        <span class="playlist-card-cover"><img :src="playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span v-if="playlist.kind === 'smart'" class="playlist-cover-kind">Automatic</span><span class="playlist-cover-count">{{ playlist.capturedCount }} {{ playlist.capturedCount === 1 ? 'video' : 'videos' }}</span></span>
                         <span class="playlist-card-title">{{ playlist.title }}</span>
-                        <span class="playlist-card-meta">Updated {{ new Date(playlist.updatedAt || playlist.createdAt).toLocaleDateString() }}</span>
+                        <span class="playlist-card-meta"><template v-if="playlist.kind === 'smart'">Automatic · {{ playlist.generatedCount }} current matches</template><template v-else>Updated {{ new Date(playlist.updatedAt || playlist.createdAt).toLocaleDateString() }}</template></span>
                       </button>
                       <button class="playlist-card-delete" type="button" :disabled="deletingPlaylistId === playlist.id" :aria-label="`Delete ${playlist.title}`" :title="deletingPlaylistId === playlist.id ? 'Deleting playlist…' : 'Delete playlist'" @click="deletePlaylistFromList(playlist)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-trash"></use></svg></button>
                     </article>
@@ -954,10 +1027,11 @@
           </section>
           <template v-else-if="activeChip !== 'all'">
             <section class="feed-section home-feed-section">
-              <div class="section-head"><h2>{{ activeHomepageCategory?.title || activeChip }}</h2></div>
-              <div v-if="homepageCategoryLoading && !homepageCategoryVideos.length" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>Collecting {{ activeHomepageCategory?.title || 'this category' }}</strong>YourTube is saving the videos YouTube shows for this topic.</div>
-              <div v-else-if="homepageCategoryVideos.length" class="video-grid"><video-card v-for="video in homepageCategoryVideos.slice(0, homeVisibleCount(`category-${activeChip}`, homepageCategoryVideos.length, 'video'))" :key="video.id" :video="video" :source="activeHomepageCategory?.title || activeChip" :offline-stub="networkMode !== 'online' && !video.downloaded" :show-stub-actions="networkMode === 'online'" /></div>
-              <div v-else class="notice"><strong>No captured videos in this category yet</strong>{{ networkMode === 'online' ? 'Keep YourTube online and open your signed-in YouTube homepage. The extension will collect the topic results in a background tab.' : 'These topic results are not stored locally yet. Switch YourTube Online to collect them.' }}</div>
+              <div class="section-head"><h2>{{ activeChip === 'live' ? 'Live feed' : activeHomepageCategory?.title || activeChip }}</h2></div>
+              <p v-if="activeChip === 'live'" class="live-feed-intro">Captured from YouTube’s Live shelves and channel Live tabs. Open any card here in YourTube.</p>
+              <div v-if="homepageCategoryLoading && !homepageCategoryVideos.length" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>{{ activeChip === 'live' ? 'Loading saved Live feeds' : `Collecting ${activeHomepageCategory?.title || 'this category'}` }}</strong>{{ activeChip === 'live' ? 'Combining Live cards captured from your YouTube homepage and channel Live tabs.' : 'YourTube is saving the videos YouTube shows for this topic.' }}</div>
+              <div v-else-if="homepageCategoryVideos.length" class="video-grid"><video-card v-for="video in homepageCategoryVideos.slice(0, homeVisibleCount(`category-${activeChip}`, homepageCategoryVideos.length, 'video'))" :key="video.id" :video="video" :source="activeChip === 'live' ? 'Live' : activeHomepageCategory?.title || activeChip" :offline-stub="networkMode !== 'online' && !video.downloaded" :show-stub-actions="networkMode === 'online'" /></div>
+              <div v-else class="notice"><strong>{{ activeChip === 'live' ? 'No Live feed items captured yet' : 'No captured videos in this category yet' }}</strong>{{ activeChip === 'live' ? (networkMode === 'online' ? 'Open YouTube’s Live category or a channel’s Live tab with the extension enabled. Captured items will appear here.' : 'No Live feed items are downloaded locally yet.') : networkMode === 'online' ? 'Keep YourTube online and open your signed-in YouTube homepage. The extension will collect the topic results in a background tab.' : 'These topic results are not stored locally yet. Switch YourTube Online to collect them.' }}</div>
               <div v-if="homeHasMore(`category-${activeChip}`, homepageCategoryVideos.length, 'video') || homepageCategoryHasMore" class="home-section-divider">
                 <span class="home-divider-rule"></span><button class="home-section-more" :disabled="homepageCategoryLoading" @click="showMoreHomepageCategory">⌄ {{ homepageCategoryLoading ? 'Loading…' : 'Show more' }}</button><span class="home-divider-rule"></span>
               </div>
@@ -971,7 +1045,7 @@
           <template v-else>
             <section class="feed-section home-feed-section">
               <div class="section-head"><h2>For you</h2><div class="for-you-filter-chips" role="group" aria-label="Filter For you by when videos were grabbed"><button type="button" class="for-you-filter-chip" :class="{ active: forYouAgeFilter === 'recent' }" :aria-pressed="String(forYouAgeFilter === 'recent')" @click="toggleForYouAgeFilter('recent')">Most recent</button><button type="button" class="for-you-filter-chip" :class="{ active: forYouAgeFilter === 'older' }" :aria-pressed="String(forYouAgeFilter === 'older')" @click="toggleForYouAgeFilter('older')">Older</button></div></div>
-              <div v-if="forYouVideos.length" class="video-grid"><video-card v-for="video in forYouVideos.slice(0, homeVisibleCount('for-you', forYouVideos.length, 'video'))" :key="video.id" :video="video" source="homepage" :show-stub-actions="networkMode === 'online'" /></div>
+              <div v-if="forYouVideos.length" class="video-grid"><template v-for="item in homepageVideoItems(forYouVideos, 'for-you')" :key="item.type === 'magic' ? item.playlist.eyebrow + ':' + item.playlist.title : item.video.id"><video-card v-if="item.type === 'video'" :video="item.video" source="homepage" :show-stub-actions="networkMode === 'online'"></video-card><button v-else class="magic-playlist-tile" type="button" :aria-label="`Play ${item.playlist.title}, ${item.playlist.count} videos`" @click="playMagicPlaylist(item.playlist)"><span class="magic-playlist-art"><img :src="item.playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span class="magic-playlist-aura" aria-hidden="true"></span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-playlist-badge">✧ Magic playlist</span><span class="magic-playlist-count">{{ item.playlist.count }} videos</span></span><span class="magic-playlist-copy"><span class="magic-playlist-eyebrow">{{ item.playlist.eyebrow }}</span><span class="magic-playlist-title">{{ item.playlist.title }}</span><span class="magic-playlist-meta">{{ item.playlist.description }}</span></span></button></template></div>
               <div v-else-if="forYouAgeFilter" class="for-you-empty">No stubs in this time range.</div>
               <div v-if="homeHasMore('for-you', forYouVideos.length, 'video')" class="home-section-divider">
                 <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore('for-you', forYouVideos.length, 'video')">⌄ Show more</button><span class="home-divider-rule"></span>
@@ -995,7 +1069,7 @@
               <section v-if="section.videos.length" class="feed-section home-feed-section">
                 <div class="section-head"><h2>{{ section.title }}</h2></div>
                 <div v-if="section.kind === 'shorts'" class="shorts-grid"><video-card v-for="video in section.videos.slice(0, homeVisibleCount(`captured-${section.key}`, section.videos.length, 'shorts'))" :key="video.id" :video="video" :source="section.title" :show-stub-actions="networkMode === 'online'" /></div>
-                <div v-else class="video-grid"><video-card v-for="video in section.videos.slice(0, homeVisibleCount(`captured-${section.key}`, section.videos.length, 'video'))" :key="video.id" :video="video" :source="section.title" :show-stub-actions="networkMode === 'online'" /></div>
+                <div v-else class="video-grid"><template v-for="item in homepageVideoItems(section.videos, `captured-${section.key}`)" :key="item.type === 'magic' ? item.playlist.eyebrow + ':' + item.playlist.title : item.video.id"><video-card v-if="item.type === 'video'" :video="item.video" :source="section.title" :show-stub-actions="networkMode === 'online'"></video-card><button v-else class="magic-playlist-tile" type="button" :aria-label="`Play ${item.playlist.title}, ${item.playlist.count} videos`" @click="playMagicPlaylist(item.playlist)"><span class="magic-playlist-art"><img :src="item.playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span class="magic-playlist-aura" aria-hidden="true"></span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-playlist-badge">✧ Magic playlist</span><span class="magic-playlist-count">{{ item.playlist.count }} videos</span></span><span class="magic-playlist-copy"><span class="magic-playlist-eyebrow">{{ item.playlist.eyebrow }}</span><span class="magic-playlist-title">{{ item.playlist.title }}</span><span class="magic-playlist-meta">{{ item.playlist.description }}</span></span></button></template></div>
                 <div v-if="homeHasMore(`captured-${section.key}`, section.videos.length, section.kind === 'shorts' ? 'shorts' : 'video')" class="home-section-divider">
                   <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore(`captured-${section.key}`)">⌄ Show more</button><span class="home-divider-rule"></span>
                 </div>
@@ -1008,7 +1082,7 @@
       <div v-if="playlistVideoToAdd" class="playlist-dialog-backdrop" role="presentation" @click.self="closeAddToPlaylist">
         <section class="playlist-dialog" role="dialog" aria-modal="true" aria-labelledby="playlist-dialog-title">
           <h2 id="playlist-dialog-title">Save to playlist</h2><p class="meta">{{ playlistVideoToAdd.title }}</p>
-          <label class="meta" for="playlist-select">Choose a playlist</label><select id="playlist-select" v-model="playlistDialogSelectedId"><option value="">Select playlist…</option><option v-for="playlist in localPlaylists" :key="playlist.id" :value="playlist.id">{{ playlist.title }}</option></select>
+          <label class="meta" for="playlist-select">Choose a playlist</label><select id="playlist-select" v-model="playlistDialogSelectedId"><option value="">Select playlist…</option><option v-for="playlist in editablePlaylists" :key="playlist.id" :value="playlist.id">{{ playlist.title }}</option></select>
           <div class="playlist-dialog-actions"><button class="quiet-button" @click="closeAddToPlaylist">Cancel</button><button class="quiet-button" :disabled="!playlistDialogSelectedId || playlistSaving" @click="addToSelectedPlaylist">{{ playlistSaving ? 'Saving…' : 'Add video' }}</button></div>
           <hr class="divider" /><label class="meta" for="new-playlist-from-video">Or create a new playlist</label><div class="playlist-create-panel" style="margin-bottom:0"><input id="new-playlist-from-video" v-model="playlistDialogNewTitle" maxlength="120" placeholder="Playlist name" @keyup.enter="createPlaylistAndAdd" /><button class="quiet-button" :disabled="!playlistDialogNewTitle.trim() || playlistSaving" @click="createPlaylistAndAdd">Create</button></div>
         </section>
@@ -1018,21 +1092,24 @@
       <article class="video-card" :class="{ 'menu-open': menuOpen, 'is-offline-stub': offlineStub, 'show-stub-actions': showStubActions && !video.downloaded }">
         <div class="video-card-thumb">
           <a class="video-card-link" :href="videoHref" @click="handleVideoLink">
-            <div class="thumb-wrap"><img :src="thumbnailSrc(video)" loading="lazy" @error="thumbnailError($event, video)" /><span v-if="['x', 'yahoo'].includes(video.sourceProvider)" class="source-platform-badge" :title="video.sourceIssues?.length ? video.sourceIssues.map(issue => issue.message).join(' · ') : (video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance')" :aria-label="video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance'">{{ video.sourceProvider === 'x' ? '𝕏' : 'Y!' }}</span><span v-if="video.mixId" class="mix-card-badge" aria-label="YouTube Mix">Mix</span><span v-if="showExpiry && autoDeleteEnabled && expirySeconds > 300 && expirySeconds <= 3600" class="expiry-countdown" :aria-label="`Deleting in ${formatExpiry(expirySeconds)}`">Deleting in {{ formatExpiry(expirySeconds) }}</span><span v-if="video.duration" class="duration" :class="{ 'duration-upcoming': String(video.duration).toUpperCase() === 'UPCOMING' }">{{ video.duration }}</span></div>
+            <div class="thumb-wrap"><img :src="thumbnailSrc(video)" loading="lazy" @error="thumbnailError($event, video)" /><span v-if="['x', 'yahoo'].includes(video.sourceProvider)" class="source-platform-badge" :title="video.sourceIssues?.length ? video.sourceIssues.map(issue => issue.message).join(' · ') : (video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance')" :aria-label="video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance'">{{ video.sourceProvider === 'x' ? '𝕏' : 'Y!' }}</span><span v-if="$root.isLiveFeedStub(video, source)" class="live-feed-badge" aria-label="Captured from a Live feed" title="This stub was captured from a YouTube Live feed"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-live"></use></svg><span>LIVE FEED</span></span><span v-if="video.mixId" class="mix-card-badge" aria-label="YouTube Mix">Mix</span><span v-if="showExpiry && autoDeleteEnabled && expirySeconds > 300 && expirySeconds <= 3600" class="expiry-countdown" :aria-label="`Deleting in ${formatExpiry(expirySeconds)}`">Deleting in {{ formatExpiry(expirySeconds) }}</span><span v-if="video.duration" class="duration" :class="{ 'duration-upcoming': String(video.duration).toUpperCase() === 'UPCOMING' }">{{ video.duration }}</span></div>
           </a>
+          <span v-if="$root.networkMode === 'online' && $root.isLiveFeedStub(video, source) && String(video.duration || '').trim().toUpperCase() === 'LIVE'" class="live-now-card-badge" title="YouTube marked this item Live when it was captured. YourTube verifies that the broadcast is still available when opened.">LIVE CHECK</span>
           <button v-if="offlineStub" class="offline-stub-overlay" type="button" :disabled="$root.networkModeUpdating" @click="$root.switchOnlineAndPlay(video, { shorts: isShort })"><span>Not stored on this device</span><strong>{{ $root.networkModeUpdating ? 'Going online…' : 'Go online' }}</strong><small>Download and play locally</small></button>
           <div class="video-card-mini-actions" role="group" :aria-label="`Actions for ${video.title || 'video'}`">
             <button v-if="video.downloaded" class="video-card-mini-action" type="button" :aria-label="`Play ${video.title || 'video'}`" title="Play locally" @click.stop.prevent="$root.miniPlayerAction('play', video)"><svg class="ui-icon ui-icon-fill" aria-hidden="true"><use href="#yt-icon-play"></use></svg></button>
+            <button v-else-if="$root.isLiveStreamStub(video)" class="video-card-mini-action" type="button" :disabled="$root.networkMode !== 'online'" :aria-label="`Watch ${video.title || 'Live broadcast'} live`" :title="$root.networkMode !== 'online' ? 'Go online to watch Live' : 'Watch Live online'" @click.stop.prevent="$root.miniPlayerAction('live', video)"><svg class="ui-icon ui-icon-fill" aria-hidden="true"><use href="#yt-icon-play"></use></svg></button>
             <button v-else class="video-card-mini-action" type="button" :disabled="$root.networkMode !== 'online'" :aria-label="`Download ${video.title || 'video'}`" :title="$root.networkMode !== 'online' ? 'Go online to download' : 'Download locally'" @click.stop.prevent="$root.miniPlayerAction('download', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg></button>
-            <button v-if="!isShort" class="video-card-mini-action video-card-mini-action-queue" type="button" :disabled="!video.downloaded && $root.networkMode !== 'online'" :aria-label="video.downloaded ? `Add ${video.title || 'video'} to queue` : `Add ${video.title || 'video'} to queue and download`" :title="video.downloaded ? 'Add to queue' : $root.networkMode !== 'online' ? 'Go online to queue and download' : 'Add to queue and start download'" @click.stop.prevent="$root.miniPlayerAction('queue', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg></button>
+            <button v-if="!isShort && !$root.isLiveStreamStub(video)" class="video-card-mini-action video-card-mini-action-queue" type="button" :disabled="!video.downloaded && $root.networkMode !== 'online'" :aria-label="video.downloaded ? `Add ${video.title || 'video'} to queue` : `Add ${video.title || 'video'} to queue and download`" :title="video.downloaded ? 'Add to queue' : $root.networkMode !== 'online' ? 'Go online to queue and download' : 'Add to queue and start download'" @click.stop.prevent="$root.miniPlayerAction('queue', video)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg></button>
           </div>
         </div>
         <div class="card-info"><img v-if="video.avatar && !avatarFailed" class="avatar" :src="video.avatar" loading="lazy" :alt="video.channel ? `${video.channel} avatar` : ''" @error="avatarFailed = true" /><span v-else class="avatar-fallback" aria-hidden="true">{{ avatarInitials(video.channel) }}</span><div class="card-details"><div class="card-title-row"><a class="video-title" :href="videoHref" @click="handleVideoLink">{{ video.title || video.url }}</a><button class="video-menu-trigger" type="button" aria-haspopup="menu" :aria-expanded="String(menuOpen)" :aria-label="`More actions for ${video.title || 'video'}`" @click.stop.prevent="toggleMenu"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-more"></use></svg></button></div><a v-if="channelHref(video)" class="channel channel-link" :href="channelHref(video)" @click.stop.prevent="$root.openChannel(video.channelKey)">{{ video.channel || 'Channel unavailable' }}</a><div v-else class="channel">{{ video.channel || 'Channel unavailable' }}</div><a v-if="['x', 'yahoo'].includes(video.sourceProvider) && video.sourceUrl" class="meta source-origin-link" :href="video.sourceUrl" target="_blank" rel="noreferrer" @click.stop>{{ video.sourceProvider === 'x' ? '𝕏 post' : 'Yahoo Finance video' }} · {{ video.sourceId }}</a><div v-if="video.viewCount > 0 || (showExpiry && autoDeleteEnabled && expirySeconds > 0)" class="meta"><span v-if="video.viewCount > 0">{{ viewedLabel(video.viewCount) }}</span><span v-if="showExpiry && autoDeleteEnabled && expirySeconds > 0">{{ video.viewCount > 0 ? ' · ' : '' }}Autodeletion in {{ String(Math.floor(expirySeconds / 3600)).padStart(2, '0') }}:{{ String(Math.floor(expirySeconds % 3600 / 60)).padStart(2, '0') }}</span></div><div v-if="video.lastViewedAt" class="meta">Last watched {{ new Date(video.lastViewedAt).toLocaleString() }}</div><div v-if="showFileSize" class="meta">File size · {{ Number(video.fileSizeBytes) > 0 ? $root.formatBytes(video.fileSizeBytes) : 'not recorded' }}</div><div v-if="sourceLabel" class="meta">{{ sourceLabel }}<span v-if="pulledAgo"> · Pulled {{ pulledAgo }}</span></div><div v-if="publishedLabel" class="meta">{{ publishedLabel }}</div><div v-if="sourceUnavailableLabel" class="meta source-unavailable-label" :title="sourceAvailabilityTitle">{{ sourceUnavailableLabel }}</div><div v-if="video.metadataStatus && video.metadataStatus !== 'ready'" class="meta" :title="video.metadataMessage || ''">{{ ['source-unavailable', 'source-paused'].includes(video.metadataStatus) ? 'Public metadata retries paused' : video.metadataStatus === 'source-rechecking' ? 'Checking source access…' : video.metadataStatus === 'running' ? (video.metadataMessage || 'Preparing local metadata…') : video.metadataStatus === 'retry' ? 'Local metadata will retry' : 'Local metadata queued' }}</div><div v-if="video.meta" class="meta">{{ video.meta }}</div>
             <div v-if="menuOpen" class="video-card-menu" role="menu" @click.stop>
-              <button v-if="!isShort" class="video-menu-item" type="button" role="menuitem" @click.stop.prevent="runAction('queue')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg><span>Add to queue</span></button>
+              <button v-if="!isShort && !$root.isLiveStreamStub(video)" class="video-menu-item" type="button" role="menuitem" @click.stop.prevent="runAction('queue')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-add"></use></svg><span>Add to queue</span></button>
               <button v-if="!isShort" class="video-menu-item" type="button" role="menuitem" @click.stop.prevent="runAction('watch-later')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-clock"></use></svg><span>Save to Watch later</span></button>
               <button v-if="!isShort" class="video-menu-item" type="button" role="menuitem" @click.stop.prevent="runAction('playlist')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-playlist"></use></svg><span>Save to playlist</span></button>
-              <button class="video-menu-item" type="button" role="menuitem" :disabled="video.downloaded || $root.networkMode !== 'online'" :title="$root.networkMode !== 'online' ? 'New downloads are unavailable in Offline mode' : ''" @click.stop.prevent="runAction('download')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg><span>{{ video.downloaded ? 'Already downloaded' : $root.networkMode !== 'online' ? 'Unavailable offline' : 'Download' }}</span></button>
+              <button v-if="$root.isLiveStreamStub(video) && !video.downloaded" class="video-menu-item" type="button" role="menuitem" :disabled="$root.networkMode !== 'online'" :title="$root.networkMode !== 'online' ? 'Live playback requires Online mode' : 'Watch this broadcast live'" @click.stop.prevent="runAction('live')"><svg class="ui-icon ui-icon-fill" aria-hidden="true"><use href="#yt-icon-play"></use></svg><span>{{ $root.networkMode !== 'online' ? 'Unavailable offline' : 'Watch Live' }}</span></button>
+              <button v-else class="video-menu-item" type="button" role="menuitem" :disabled="video.downloaded || $root.networkMode !== 'online'" :title="$root.networkMode !== 'online' ? 'New downloads are unavailable in Offline mode' : ''" @click.stop.prevent="runAction('download')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg><span>{{ video.downloaded ? 'Already downloaded' : $root.networkMode !== 'online' ? 'Unavailable offline' : 'Download' }}</span></button>
               <button class="video-menu-item" type="button" role="menuitem" disabled aria-disabled="true"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-external"></use></svg><span>Share</span></button>
               <div class="video-menu-separator"></div>
               <button class="video-menu-item" type="button" role="menuitem" @click.stop.prevent="runAction('not-interested')"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-eye-off"></use></svg><span>Not interested</span></button>
@@ -1061,7 +1138,7 @@
       let shortsFeedOpenRequest = 0;
       createApp({
         components: { VideoCard: { props: { video: Object, source: String, showStubActions: { type: Boolean, default: false }, offlineStub: { type: Boolean, default: false }, canDelete: { type: Boolean, default: false }, showExpiry: { type: Boolean, default: false }, showFileSize: { type: Boolean, default: false }, autoDeleteEnabled: { type: Boolean, default: false }, shortsMode: { type: Boolean, default: false } }, emits: ['delete', 'postpone'], template: cardTemplate, data: () => ({ now: Date.now(), expiryTimer: null, postponing: false, menuOpen: false, avatarFailed: false }), computed: { isShort() { return this.shortsMode || this.video?.kind === 'short'; }, videoHref() { return this.isShort ? `/shorts/${encodeURIComponent(this.video.id)}` : `/watch/${encodeURIComponent(this.video.id)}`; }, sourceLabel() { if (/downloaded|liked/i.test(this.source || '')) return ''; if (this.video.sourceLabel) return this.video.sourceLabel; return `From ${this.source || 'homepage'}`; }, expirySeconds() { return this.video.expiresAt ? Math.ceil((Date.parse(this.video.expiresAt) - this.now) / 1000) : 0; }, pulledAgo() { const timestamp = Date.parse(this.video.sourceSeenAt || this.video.seenAt || this.video.acquiredAt || ''); if (!Number.isFinite(timestamp)) return ''; const elapsed = Math.max(0, this.now - timestamp); if (elapsed > (23 * 60 + 59) * 60_000) return `${Math.max(1, Math.round(elapsed / 86_400_000))}D ago`; const minutes = Math.max(1, Math.floor(elapsed / 60_000)); if (minutes < 60) return `${minutes}m ago`; const hours = Math.floor(minutes / 60); const remainder = minutes % 60; return remainder ? `${hours}h${remainder}m ago` : `${hours}h ago`; }, publishedLabel() { const raw = String(this.video.publishedAt || ''); const precision = this.video.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date'); const exactTime = precision === 'exact' ? Date.parse(raw) : NaN; const platform = this.video.sourceProvider === 'yahoo' ? 'Yahoo Finance' : this.video.sourceProvider === 'x' ? 'X' : 'YouTube'; if (Number.isFinite(exactTime) && exactTime <= this.now) { const elapsed = this.now - exactTime; if (elapsed < 86_400_000) { const minutes = Math.max(1, Math.floor(elapsed / 60_000)); return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`; } return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`; } const age = this.video.publishedAge || this.video.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || ''; if (age) return `First published on ${platform} ${age}`; if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`; return ''; }, sourceUnavailableLabel() { const a = this.video.sourceAvailability || {}; const observed = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const publicLabel = a.status === 'private' ? 'Public check: private' : a.status === 'removed' ? 'YouTube reports removed' : a.status === 'unavailable' ? 'Public check: uncertain' : ''; const browserLabel = a.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : a.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : ''; if (!publicLabel && !browserLabel) return ''; const time = publicLabel && Number.isFinite(observed) ? ` · first observed ${new Date(observed).toLocaleString()}` : ''; return [publicLabel, browserLabel].filter(Boolean).join(' · ') + time; }, sourceAvailabilityTitle() { const a = this.video.sourceAvailability || {}; const lastAvailable = Date.parse(a.lastAvailableAt || ''); const firstUnavailable = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const nextCheck = Date.parse(a.nextCheckAt || ''); const browserChecked = Date.parse(a.browserCheckedAt || ''); return `Public server check · ${a.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailable) ? new Date(lastAvailable).toLocaleString() : 'not confirmed'}. First observed public restriction: ${Number.isFinite(firstUnavailable) ? new Date(firstUnavailable).toLocaleString() : 'unknown'}. ${nextCheck > Date.now() ? `Next public check: ${new Date(nextCheck).toLocaleString()}. ` : ''}${a.browserStatus ? `Signed-in browser status: ${a.browserStatus}${Number.isFinite(browserChecked) ? ` at ${new Date(browserChecked).toLocaleString()}` : ''}. ` : ''}${a.reason || a.browserReason || ''}`; } }, mounted() { if (this.showExpiry || (this.sourceLabel && (this.video.sourceSeenAt || this.video.seenAt)) || this.video.publishedAt || this.video.publishedAge) this.expiryTimer = setInterval(() => { this.now = Date.now(); }, this.showExpiry ? 1000 : 30_000); document.addEventListener('click', this.closeMenuOnOutsideClick); }, beforeUnmount() { clearInterval(this.expiryTimer); document.removeEventListener('click', this.closeMenuOnOutsideClick); }, methods: { toggleMenu() { this.menuOpen = !this.menuOpen; }, handleVideoLink(event) { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); event.stopPropagation(); if (this.offlineStub) this.$root.switchOnlineAndPlay(this.video, { shorts: this.isShort }); else this.$root.openVideoCard(this.video, event); }, closeMenuOnOutsideClick(event) { if (this.menuOpen && !this.$el.contains(event.target)) this.menuOpen = false; }, runAction(action) { this.menuOpen = false; this.$root.performVideoAction(action, this.video); }, channelHref(video) { if (!video?.channelKey) return ''; const key = String(video.channelKey); const path = key.startsWith('@') ? `@${encodeURIComponent(key.slice(1))}` : key.split('/').map(encodeURIComponent).join('/'); return `/channel/${path}/videos`; }, avatarInitials(channel) { return String(channel || '?').trim().split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '?'; }, thumbnailSrc(video) { return video.thumbnail || '/image-placeholder.svg'; }, thumbnailError(event) { const image = event.currentTarget; if (image.dataset.placeholderTried) image.remove(); else { image.dataset.placeholderTried = 'true'; image.src = '/image-placeholder.svg'; } }, viewedLabel(count) { const value = Number(count) || 0; return `Viewed ${value} ${value === 1 ? 'time' : 'times'}`; }, formatExpiry(seconds) { const value = Math.max(0, Number(seconds) || 0); const hours = Math.floor(value / 3600); const minutes = Math.floor(value % 3600 / 60); const secs = value % 60; return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`; }, postpone(video) { if (this.postponing) return; this.postponing = true; this.$emit('postpone', video); setTimeout(() => { this.postponing = false; }, 3000); } } } },
-        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewError: '', historyOverview: null, videos: [], likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], historyVideos: [], playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', serverReachable: true, serverFailureCount: 0, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleCount: 4, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
+        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewError: '', historyOverview: null, videos: [], likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], magicPlaylistCards: [], magicPlaylistSignature: '', magicPlaylistRefreshAttemptedAt: 0, homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], historyVideos: [], playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, playlistCreateKind: 'manual', smartPlaylistRules: { source: 'all', phrase: '', localOnly: false, unwatchedOnly: false, likedOnly: false, sort: 'newest', limit: 50 }, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', serverReachable: true, serverFailureCount: 0, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleCount: 4, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
         computed: {
           homepageChips() {
             const fallback = [
@@ -1070,7 +1147,9 @@
               { key: 'news', title: 'News' }, { key: 'podcasts', title: 'Podcasts' },
               { key: 'recently-uploaded', title: 'Recently uploaded' }, { key: 'watched', title: 'Watched' }
             ];
-            return [{ key: 'all', title: 'All' }, ...(this.homepageCategories.length ? this.homepageCategories : fallback)];
+            const categories = this.homepageCategories.length ? [...this.homepageCategories] : [...fallback];
+            if (!categories.some(category => category.key === 'live')) categories.splice(Math.min(1, categories.length), 0, { key: 'live', title: 'Live' });
+            return [{ key: 'all', title: 'All' }, ...categories];
           },
           activeHomepageCategory() { return this.homepageCategories.find(category => category.key === this.activeChip) || null; },
           playlistCaptureHeading() {
@@ -1223,6 +1302,18 @@
             const playlist = this.selectedPlaylist;
             if (!playlist) return '';
             const total = playlist.items?.length || 0;
+            if (playlist.kind === 'smart') {
+              const rules = playlist.rules || {};
+              const criteria = [];
+              if (rules.source && rules.source !== 'all') criteria.push({ youtube: 'YouTube', yahoo: 'Yahoo Finance' }[rules.source] || rules.source);
+              if (rules.phrase) criteria.push(`“${rules.phrase}”`);
+              if (rules.localOnly) criteria.push('local copies');
+              if (rules.unwatchedOnly) criteria.push('unwatched');
+              if (rules.likedOnly) criteria.push('liked');
+              if (!criteria.length) criteria.push('all videos');
+              criteria.push({ newest: 'newest first', 'most-viewed': 'most viewed', 'recently-added': 'recently added' }[rules.sort] || 'newest first');
+              return `${total} current matches · ${criteria.join(' · ')} · up to ${rules.limit || 50} · refreshes when opened`;
+            }
             if (playlist.kind === 'daily-mix') {
               return this.networkMode === 'online'
                 ? `${total} picks · Generated daily from your listening`
@@ -1329,10 +1420,24 @@
           },
           subscriptionsVisible() { return this.subscriptionsExpanded ? this.subscriptions : this.subscriptions.slice(0, 7); },
           localPlaylists() { return this.playlists.filter(playlist => playlist.source === 'local' && !['watch-later', 'daily-mix'].includes(playlist.kind)); },
+          editablePlaylists() { return this.localPlaylists.filter(playlist => playlist.kind !== 'smart'); },
           youtubePlaylists() { return this.playlists.filter(playlist => playlist.source === 'youtube'); },
           dailyMixVideos() { const items = Array.isArray(this.dailyMix?.items) ? this.dailyMix.items : []; const downloadedIds = new Set(this.downloadedVideos.map(video => video.id)); const currentItems = items.map(video => downloadedIds.has(video.id) ? { ...video, downloaded: 1 } : video); return this.networkMode === 'online' ? currentItems : currentItems.filter(video => Number(video.downloaded) === 1); },
           dailyMixLocalCount() { return this.dailyMixVideos.filter(video => Number(video.downloaded) === 1).length; },
           downloadedFeedVideos() { return this.matching(Array.isArray(this.downloadedVideos) ? this.downloadedVideos : []); },
+          magicPlaylists() { return Array.isArray(this.magicPlaylistCards) ? this.magicPlaylistCards : []; },
+          homepageMagicAssignments() {
+            const groups = [];
+            if (this.forYouVideos.length) groups.push('for-you');
+            for (const section of this.capturedHomepageSections) if (section.kind !== 'shorts' && section.videos.length) groups.push(`captured-${section.key}`);
+            if (!groups.length) return {};
+            const assigned = {};
+            this.magicPlaylists.forEach((playlist, index) => {
+              const key = groups[index % groups.length];
+              (assigned[key] ||= []).push(playlist);
+            });
+            return assigned;
+          },
           homepageFeedSections() {
             const byId = new Map((Array.isArray(this.videos) ? this.videos : []).map(video => [video.id, video]));
             const sections = Array.isArray(this.homepageLayout?.sections) ? this.homepageLayout.sections : [];
@@ -1445,7 +1550,8 @@
         },
           async mounted() {
             const requestedView = new URLSearchParams(location.search).get('view');
-            if (['downloaded', 'history', 'liked', 'kept', 'playlists', 'status', 'search'].includes(requestedView)) this.currentView = requestedView;
+            if (requestedView === 'live') { this.currentView = 'home'; this.activeChip = 'live'; }
+            else if (['downloaded', 'history', 'liked', 'kept', 'playlists', 'status', 'search'].includes(requestedView)) this.currentView = requestedView;
             try { this.shortsSource = localStorage.getItem('yourtube-shorts-source') === 'local' ? 'local' : 'live'; } catch {}
             try {
               const savedStart = Number(sessionStorage.getItem('yourtube-live-shorts-started-at'));
@@ -1523,6 +1629,9 @@
             } else {
               await this.refresh(true);
               await this.loadDailyMix();
+              if (requestedView === 'live' && !this.homepageCategoryLoading && !this.homepageCategoryVideos.length) {
+                await this.loadHomepageCategory(true);
+              }
             }
             if (this.currentView === 'liked') await this.loadLikedVideos();
             if (this.currentView === 'kept') await this.loadKeptVideos();
@@ -1854,11 +1963,19 @@
             const title = this.newPlaylistTitle.trim();
             if (!title) return;
             try {
-              const response = await fetch('/api/playlists', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+              const payload = this.playlistCreateKind === 'smart'
+                ? { title, kind: 'smart', rules: this.smartPlaylistRules }
+                : { title };
+              const response = await fetch('/api/playlists', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
               const result = await response.json();
               if (!response.ok) throw new Error(result.error || 'Playlist could not be created.');
+              if (this.playlistCreateKind === 'smart' && result.kind !== 'smart') {
+                if (result.id) await fetch(`/api/playlists/${encodeURIComponent(result.id)}`, { method: 'DELETE' }).catch(() => {});
+                throw new Error('Automatic playlists need the updated YourTube server. Restart the server, or rebuild and restart the Docker image, then try again.');
+              }
               this.newPlaylistTitle = '';
               this.showPlaylistCreate = false;
+              this.playlistCreateKind = 'manual';
               await this.openPlaylist(result.id);
             } catch (error) { this.error = error.message; }
           },
@@ -1918,11 +2035,39 @@
               await this.loadPlaylists(this.selectedPlaylist.id);
             } catch (error) { this.error = error.message; }
           },
+          homepageVideoItems(videos, groupKey) {
+            const playlists = this.homepageMagicAssignments[groupKey] || [];
+            const rowSize = this.homepageRowSize('video');
+            const visibleCount = this.homeVideoVisibleCount(groupKey, videos.length, playlists.length);
+            const visibleVideos = videos.slice(0, visibleCount);
+            const items = [];
+            let nextPlaylist = 0;
+            visibleVideos.forEach((video, index) => {
+              items.push({ type: 'video', video });
+              const playlist = playlists[nextPlaylist];
+              if (!playlist) return;
+              const threshold = rowSize + nextPlaylist * (rowSize - 1);
+              if (index + 1 !== threshold) return;
+              items.push({ type: 'magic', playlist });
+              nextPlaylist += 1;
+            });
+            return items;
+          },
+          playMagicPlaylist(playlist) {
+            if (!playlist?.id || !playlist.firstVideoId) return;
+            const target = new URL(`/watch/${encodeURIComponent(playlist.firstVideoId)}`, location.origin);
+            target.searchParams.set('yourtubePlaylist', playlist.id);
+            target.searchParams.set('yourtubePlaylistPosition', '0');
+            if (playlist.snapshotId) target.searchParams.set('yourtubePlaylistSnapshot', playlist.snapshotId);
+            const href = `${target.pathname}${target.search}`;
+            window.yourtubeNavigate?.(href) || location.assign(href);
+          },
           playlistWatchUrl(videoId, index) {
             const target = new URL(`/watch/${encodeURIComponent(videoId)}`, location.origin);
             if (this.selectedPlaylist) {
               target.searchParams.set('yourtubePlaylist', this.selectedPlaylist.id);
               target.searchParams.set('yourtubePlaylistPosition', String(this.selectedPlaylistItems[index]?.position ?? index));
+              if (['smart', 'magic'].includes(this.selectedPlaylist.kind) && this.selectedPlaylist.snapshotId) target.searchParams.set('yourtubePlaylistSnapshot', this.selectedPlaylist.snapshotId);
             }
             return `${target.pathname}${target.search}`;
           },
@@ -1976,6 +2121,7 @@
               target.searchParams.set('yourtubePlaylistLocal', '1');
               target.searchParams.set('yourtubePlaylistQueue', '1');
               target.searchParams.set('yourtubeQueueItem', String(firstQueued.itemId));
+              if (playlist.kind === 'smart' && playlist.snapshotId) target.searchParams.set('yourtubePlaylistSnapshot', playlist.snapshotId);
               if (playlistIndex < 0) target.searchParams.delete('yourtubePlaylistPosition');
               const destination = `${target.pathname}${target.search}`;
               window.yourtubeNavigate?.(destination) || location.assign(destination);
@@ -1991,8 +2137,8 @@
               const response = await fetch(`/api/playlists?refresh=${Date.now()}`, { cache: 'no-store' });
               const rows = await response.json();
               if (response.ok) this.playlists = Array.isArray(rows) ? rows : [];
-              this.playlistDialogSelectedId = this.localPlaylists[0]?.id || '';
-            } catch { this.playlistDialogSelectedId = this.localPlaylists[0]?.id || ''; }
+              this.playlistDialogSelectedId = this.editablePlaylists[0]?.id || '';
+            } catch { this.playlistDialogSelectedId = this.editablePlaylists[0]?.id || ''; }
           },
           closeAddToPlaylist() {
             this.playlistVideoToAdd = null;
@@ -2007,6 +2153,16 @@
             }
             const local = video.downloaded === true || Number(video.downloaded) === 1;
             if (action === 'play' && local) {
+              this.openVideoCard(video);
+              return true;
+            }
+            if (!local && (action === 'live' || this.isLiveStreamStub(video))) {
+              if (this.networkMode !== 'online') {
+                this.actionError = true;
+                this.actionNotice = 'Go Online to watch this Live broadcast.';
+                return false;
+              }
+              this.actionNotice = 'Opening Live broadcast…';
               this.openVideoCard(video);
               return true;
             }
@@ -2038,6 +2194,7 @@
             this.actionNotice = '';
             this.actionError = false;
             try {
+              if (action === 'live') return this.miniPlayerAction('live', video);
               if (action === 'playlist') { await this.openAddToPlaylist(video); return true; }
               let response;
               if (action === 'queue') {
@@ -2055,6 +2212,11 @@
               else if (action === 'not-interested' || action === 'dont-recommend-channel') response = await fetch('/api/video-feedback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ videoId: video.id, action }) });
               else return;
               const result = await response.json().catch(() => ({}));
+              if (action === 'download' && result.code === 'live_stream') {
+                this.actionNotice = 'Opening Live broadcast…';
+                this.openVideoCard(video);
+                return true;
+              }
               if (!response.ok) throw new Error(result.error || 'That action could not be completed.');
               if (action === 'queue') {
                 this.actionNotice = 'Added to Up next.';
@@ -2525,10 +2687,18 @@
             try {
               const options = { cache: 'no-store' };
               const downloadQuery = new URLSearchParams({ refresh: String(Date.now()) });
+              const magicRefreshNow = Date.now();
+              const magicPlaylistRefreshDue = this.currentView === 'home'
+                && (shuffle || magicRefreshNow - this.magicPlaylistRefreshAttemptedAt >= 30_000);
+              if (magicPlaylistRefreshDue) this.magicPlaylistRefreshAttemptedAt = magicRefreshNow;
+              const magicQuery = new URLSearchParams({
+                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+                local: this.networkMode === 'online' ? '0' : '1'
+              });
               if (this.currentView === 'downloaded' && ['channel', 'topic'].includes(this.downloadedKindFilter) && this.downloadedGroupSort(this.downloadedKindFilter) === 'biggestFileSize') {
                 downloadQuery.set('includeFileStats', '1');
               }
-              const [videoResponse, subscriptionResponse, downloadResponse, statsResponse, historyResponse, playlistResponse, homepageLayoutResponse, homepageCategoriesResponse] = await Promise.all([
+              const [videoResponse, subscriptionResponse, downloadResponse, statsResponse, historyResponse, playlistResponse, homepageLayoutResponse, homepageCategoriesResponse, magicPlaylistResponse] = await Promise.all([
                 fetch(`/api/videos?refresh=${Date.now()}`, options),
                 fetch(`/api/subscriptions?refresh=${Date.now()}`, options),
                 fetch(`/api/downloads?${downloadQuery}`, options),
@@ -2536,7 +2706,8 @@
                 fetch(`/api/history?refresh=${Date.now()}`, options),
                 fetch(`/api/playlists?refresh=${Date.now()}`, options).catch(() => null),
                 fetch(`/api/homepage-layout?refresh=${Date.now()}`, options).catch(() => null),
-                fetch(`/api/homepage-categories?refresh=${Date.now()}`, options).catch(() => null)
+                fetch(`/api/homepage-categories?refresh=${Date.now()}`, options).catch(() => null),
+                magicPlaylistRefreshDue ? fetch(`/api/magic-playlists?${magicQuery}`, options).catch(() => null) : Promise.resolve(null)
               ]);
               if (!videoResponse.ok || !subscriptionResponse.ok || !downloadResponse.ok || !statsResponse.ok || !historyResponse.ok) throw new Error('Feed refresh failed');
               this.videos = await videoResponse.json();
@@ -2550,8 +2721,19 @@
                   this.homepageCategories = categories;
                   if (this.activeChip !== 'all') {
                     const activeCategory = categories.find(category => category.key === this.activeChip);
-                    if (!activeCategory) this.activeChip = 'all';
+                    if (!activeCategory && this.activeChip === 'live') void this.loadHomepageCategory(true);
+                    else if (!activeCategory) this.activeChip = 'all';
                     else if (!this.homepageCategoryLoading && this.homepageCategoryLoadedAt !== (activeCategory.lastCapturedAt || '')) void this.loadHomepageCategory(true);
+                  }
+                }
+              }
+              if (magicPlaylistResponse?.ok) {
+                const magicPlaylists = await magicPlaylistResponse.json().catch(() => null);
+                if (Array.isArray(magicPlaylists)) {
+                  const signature = JSON.stringify(magicPlaylists);
+                  if (signature !== this.magicPlaylistSignature) {
+                    this.magicPlaylistSignature = signature;
+                    this.magicPlaylistCards = magicPlaylists;
                   }
                 }
               }
@@ -2867,6 +3049,13 @@
               void this.openShortsFeed({ replace: true });
               return;
             }
+            if (view === 'live') {
+              this.currentView = 'home';
+              this.activeChip = 'live';
+              void this.loadHomepageCategory(true);
+              return;
+            }
+            if (this.activeChip === 'live') this.activeChip = 'all';
             this.currentView = ['downloaded', 'history', 'liked', 'kept', 'playlists', 'status', 'search'].includes(view) ? view : 'home';
             if (this.currentView === 'liked') void this.loadLikedVideos();
             if (this.currentView === 'kept') void this.loadKeptVideos();
@@ -2883,6 +3072,7 @@
             }
           },
           setCurrentView(view) {
+            if (view === 'live') { this.openLiveFeed(); return; }
             if (view === 'shorts') {
               clearInterval(this.playlistPollTimer);
               clearTimeout(this.playlistCaptureTimeout);
@@ -3064,7 +3254,24 @@
             this.clearLiveShortsPlaylistState();
             window.dispatchEvent(new CustomEvent('yourtube-shorts-source-change', { detail: { source: this.shortsSource } }));
           },
-          goHome() { this.setCurrentView('home'); this.refresh(true); },
+          goHome() { this.activeChip = 'all'; this.setCurrentView('home'); this.refresh(true); },
+          openLiveFeed({ replace = false } = {}) {
+            this.currentView = 'home';
+            this.activeChip = 'live';
+            this.homeExpanded = {};
+            const target = '/?view=live';
+            const alreadyOnLiveFeed = location.pathname === '/' && new URLSearchParams(location.search).get('view') === 'live';
+            if (alreadyOnLiveFeed) return void this.loadHomepageCategory(true);
+            if (location.pathname !== '/' && window.yourtubeNavigate) window.yourtubeNavigate(target, { replace });
+            else window.history[replace ? 'replaceState' : 'pushState']({}, '', target);
+            void this.loadHomepageCategory(true);
+          },
+          openExploreItem(item) {
+            if (item === 'Live') { this.openLiveFeed(); return; }
+            const key = String(item || '').toLowerCase().replace(/&/g, 'and').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+            const category = this.homepageCategories.find(candidate => candidate.key === key || String(candidate.title || '').toLowerCase() === String(item || '').toLowerCase());
+            if (category) { this.currentView = 'home'; this.selectHomepageChip(category); }
+          },
           searchLocalFromTeaser() {
             this.searchSource = 'local';
             try { localStorage.setItem('yourtube-search-source', 'local'); } catch {}
@@ -3390,14 +3597,16 @@
           onVisibilityChange() { if (document.visibilityState === 'visible') this.refresh(); },
           selectHomepageChip(chip) {
             const key = String(chip?.key || 'all');
+            if (key === 'live') { this.openLiveFeed(); return; }
             if (this.activeChip === key) return;
             this.activeChip = key;
             this.homeExpanded = {};
             this.homepageCategoryError = '';
+            if (new URLSearchParams(location.search).get('view') === 'live') window.history.replaceState({}, '', '/');
             if (key !== 'all') void this.loadHomepageCategory(true);
           },
           async loadHomepageCategory(reset = false) {
-            const category = this.activeHomepageCategory;
+            const category = this.activeHomepageCategory || (this.activeChip === 'live' ? { key: 'live', title: 'Live' } : null);
             if (!category) return;
             if (this.homepageCategoryLoading && !reset) return;
             const requestToken = ++this.homepageCategoryRequestToken;
@@ -3412,7 +3621,8 @@
             this.homepageCategoryLoading = true;
             this.homepageCategoryError = '';
             try {
-              const response = await fetch(`/api/homepage-categories/${encodeURIComponent(category.key)}/videos?offset=${offset}&limit=24&refresh=${Date.now()}`, { cache: 'no-store' });
+              const endpoint = category.key === 'live' ? '/api/live-feed' : `/api/homepage-categories/${encodeURIComponent(category.key)}/videos`;
+              const response = await fetch(`${endpoint}?offset=${offset}&limit=24&refresh=${Date.now()}`, { cache: 'no-store' });
               const result = await response.json().catch(() => ({}));
               if (!response.ok) throw new Error(result.error || 'Could not load videos in this category.');
               if (requestToken !== this.homepageCategoryRequestToken || this.activeChip !== category.key) return;
@@ -3464,11 +3674,26 @@
           toggleForYouAgeFilter(filter) { this.forYouAgeFilter = this.forYouAgeFilter === filter ? '' : filter; this.homeExpanded = { ...this.homeExpanded, 'for-you': 1 }; },
           homepageRowSize(kind = 'video') { if (kind === 'shorts') return this.homeViewportWidth <= 620 ? 3 : this.homeViewportWidth <= 1200 ? 5 : 6; return this.homeViewportWidth <= 620 ? 2 : this.homeViewportWidth <= 900 ? 3 : 4; },
           homeVisibleCount(key, available, kind = 'video') { const rows = Math.max(1, Number(this.homeExpanded[key]) || 1); return Math.min(Math.max(0, Number(available) || 0), rows * this.homepageRowSize(kind)); },
-          homeHasMore(key, available, kind = 'video') { return (Number(available) || 0) > this.homeVisibleCount(key, available, kind); },
+          homeVideoVisibleCount(key, available, magicCount = (this.homepageMagicAssignments[key] || []).length) { const rowSize = this.homepageRowSize('video'); const fillerCount = Math.max(0, Number(magicCount) || 0) * Math.max(0, rowSize - 1); return Math.min(Math.max(0, Number(available) || 0), this.homeVisibleCount(key, available, 'video') + fillerCount); },
+          homeHasMore(key, available, kind = 'video') { const visibleCount = kind === 'video' ? this.homeVideoVisibleCount(key, available) : this.homeVisibleCount(key, available, kind); return (Number(available) || 0) > visibleCount; },
           toggleHomeMore(key) { const currentRows = Math.max(1, Number(this.homeExpanded[key]) || 1); const nextRows = currentRows === 1 ? 3 : currentRows + 2; this.homeExpanded = { ...this.homeExpanded, [key]: nextRows }; },
           onHomeResize() { this.homeViewportWidth = window.innerWidth || this.homeViewportWidth; },
           isCollapsed(key) { return Boolean(this.collapsedSections[key]); },
           toggleSection(key) { this.collapsedSections = { ...this.collapsedSections, [key]: !this.isCollapsed(key) }; },
+          isLiveStreamStub(video) {
+            if (!video || typeof video !== 'object') return false;
+            const duration = String(video.duration || '').trim().toUpperCase();
+            const status = String(video.liveStatus || video.live_status || '').trim().toLowerCase();
+            return duration === 'LIVE' || video.isLive === true || status === 'is_live';
+          },
+          isLiveFeedStub(video, source = '') {
+            if (!video || typeof video !== 'object') return false;
+            const sourceTab = String(video.sourceTab || '').toLowerCase();
+            const sectionKey = String(video.homepageSectionKey || '').toLowerCase();
+            const labels = [source, video.sourceLabel, video.sourceDetailLabel].map(value => String(value || '').trim().toLowerCase());
+            return this.isLiveStreamStub(video) || Number(video.isLiveFeed) === 1 || sourceTab === 'streams' || sectionKey === 'live' || String(video.section || '').toLowerCase() === 'live' ||
+              labels.some(label => label === 'live' || /(?:homepage category\s*[·:]\s*)live(?:$|[·\s])/.test(label) || /[·\s]live$/.test(label));
+          },
           iconFor(item) { return ({ 'Your channel': 'user', History: 'history', Playlists: 'playlist', 'Daily Mix': 'music', 'Watch later': 'clock', 'Liked videos': 'heart', 'Your videos': 'video', Music: 'music', 'Movies & TV': 'film', Live: 'live' })[item] || 'video'; },
           subscriptionInitials(name) { return String(name || '•').trim().slice(0, 1).toUpperCase(); },
           async toggleHistoryOverview() {
