@@ -11290,8 +11290,8 @@ const server = createServer(async (request, response) => {
     `).run(id, new Date().toISOString());
     const result = database.prepare('SELECT view_count AS viewCount FROM video_views WHERE video_id = ?').get(id);
     if (exists.kind === 'short') {
-      shortsApiCache = null;
-      shortsApiCacheExpiresAt = 0;
+      const cachedShort = shortsApiCache?.find(video => video.id === id);
+      if (cachedShort) cachedShort.viewCount = result.viewCount;
     }
     sendJson(response, 200, result);
     return;
