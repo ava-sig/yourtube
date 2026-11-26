@@ -11,10 +11,13 @@
     "start": "node server.js",
     "dev": "node scripts/dev.js",
     "ingest": "node scripts/ingest-media.js",
+    "torrent:import": "node scripts/import-torrent.js",
+    "torrent:watch": "node scripts/watch-torrents.js",
     "backfill:durations": "node scripts/backfill-video-durations.js",
     "backfill:topics": "node scripts/backfill-video-topics.js"
   },
   "dependencies": {
-    "hls.js": "1.7.4"
+    "hls.js": "1.7.4",
+    "webtorrent": "3.0.21"
   }
 }

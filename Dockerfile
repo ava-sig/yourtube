@@ -18,8 +18,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY --chown=node:node package.json server.js ./
+COPY --chown=node:node package.json package-lock.json server.js ./
+RUN npm ci --omit=dev
 COPY --chown=node:node LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
+COPY --chown=node:node lib ./lib
 COPY --chown=node:node public ./public
 COPY --chown=node:node scripts ./scripts
 

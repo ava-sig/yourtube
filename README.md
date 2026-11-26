@@ -75,13 +75,14 @@ An interactive tour of the app. Open a caption to see a screen, then select the 
 
 ## Start YourTube
 
-Requirements: Node.js 22.5 or newer, `yt-dlp`, and `ffmpeg` for merging separate audio and video streams. YourTube prefers WebM; for videos with a known finite length, it can fall back to a compatible MP4. Vue is bundled in `public/vendor`; no npm packages need to be installed.
+Requirements: Node.js 22.5 or newer, npm, `yt-dlp`, and `ffmpeg` for merging separate audio and video streams. YourTube prefers WebM; for videos with a known finite length, it can fall back to a compatible MP4. Vue is bundled in `public/vendor`; the server uses the locked WebTorrent package for its optional torrent-acquisition worker.
 
 ```sh
+npm ci
 npm start
 ```
 
-For development, run `npm run dev`. Node watches `server.js` and restarts the server when the backend changes. The watcher uses a 2.5-second shutdown checkpoint so hot reloads don't wait through the production grace period; interrupted downloads and metadata work resume after restart. Refresh the browser after frontend edits; changes under `data/` do not trigger a restart. This uses Node's native `--watch-path` support; see the [Node.js CLI documentation](https://nodejs.org/api/cli.html#--watch-path).
+For development, run `npm run dev`. Its bounded watcher observes `server.js`, `lib/`, and `scripts/`, then gracefully restarts the server after backend edits. The watcher uses a 2.5-second shutdown checkpoint; interrupted downloads and metadata work resume after restart. Refresh the browser after frontend edits; changes under `data/` do not trigger a restart.
 
 Stop the server with **Ctrl-C**. `npm start` gives active tasks up to 30 seconds to stop cleanly, preserves partial downloads, and saves restart state before closing SQLite. Interrupted downloads and background metadata work resume on the next start; integrity checks restart from the beginning. Set `YOURTUBE_SHUTDOWN_TIMEOUT_MS` to change the grace period in milliseconds (minimum one second). Pressing Ctrl-C again forces remaining processes to stop after the recovery state is saved.
 
@@ -148,9 +149,56 @@ npm run ingest -- https://www.youtube.com/watch?v=VIDEO_ID
 
 The command creates or reuses the local record and queues acquisition through the same server pipeline. It accepts YouTube video URLs and X/Twitter status URLs; other yt-dlp sites need a source adapter before they can be ingested safely. The server stays responsible for download progress, integrity checking, and retries. Set `YOURTUBE_URL` to another local YourTube address when the server does not use `127.0.0.1:4173`.
 
+### Torrent folders and series
+
+YourTube starts a torrent acquisition worker with the server. Drop a BitTorrent v1 `.torrent` file into either `data/media/torrents/` or `data/media/torrents/incoming/`. The worker waits for the file copy to settle, acquires supported video files and matching text subtitles, then sends each completed video through the existing torrent importer and local integrity pipeline. The default client is WebTorrent. For trackers that require an allowlisted desktop client, configure qBittorrent as described below; YourTube hands the manifest to qBittorrent's local Web API, and qBittorrent itself announces to trackers and negotiates peers under its real client identity.
+
+#### Use an allowlisted qBittorrent client
+
+Install and run qBittorrent, then enable its Web UI in **Preferences → Web UI**. Bind it to loopback where possible, and set a Web UI username and password. Create the ignored local file `data/torrent-client.json`:
+
+```json
+{
+  "backend": "qbittorrent",
+  "url": "http://127.0.0.1:8080",
+  "username": "your-qbittorrent-user",
+  "password": "your-qbittorrent-password"
+}
+```
+
+Restart YourTube. The worker checks the Web UI connection and reports the qBittorrent version in the terminal. It adds torrents paused, downloads only the current episode and its matching subtitles, applies no per-torrent upload cap, and pauses between episodes. qBittorrent's global transfer limits still apply. The Downloads page shows torrent bytes, speed, peers, and estimated time remaining. YourTube marks torrents it owns in the ignored staging folder; it can resume those after a restart and removes the qBittorrent entry and staged payload after successful import. If the same torrent is already present in qBittorrent outside YourTube's staging folder, YourTube leaves that entry untouched and reports that it must be removed before retrying acquisition here. Keep the Web UI reachable only from the machine or private network that runs YourTube; do not expose it publicly.
+
+The qBittorrent API credentials are runtime secrets. Do not commit `data/torrent-client.json`; the repository ignores the whole runtime `data/` folder. Alternatively, set `YOURTUBE_TORRENT_BACKEND=qbittorrent`, `YOURTUBE_QBITTORRENT_URL`, `YOURTUBE_QBITTORRENT_USERNAME`, and `YOURTUBE_QBITTORRENT_PASSWORD`. Set `YOURTUBE_TORRENT_CONFIG` to use a config file at another path. If YourTube runs in Docker while qBittorrent runs separately, `127.0.0.1` inside the YourTube container points back to that container. Use a host-reachable API address and make the staging directory available to both processes at the same absolute path, since qBittorrent writes to the path YourTube supplies. Configure the Web UI binding and firewall so the API is not public.
+
+WebTorrent remains available with `"backend": "webtorrent"` or `YOURTUBE_TORRENT_BACKEND=webtorrent`. It limits uploads to zero, but private trackers can reject its client identity; for those trackers, use a client version on the tracker's allowlist.
+
+For a TV season or other multi-file pack, each `.mkv`, `.mp4`, or `.webm` becomes its own video with a stable YourTube ID derived from the torrent info hash plus that file's path inside the torrent. Episodes are ordered naturally and grouped into one local playlist named after the torrent. Each completed episode is imported and integrity-checked while the remaining episodes continue acquiring, so the collection becomes usable before the full pack finishes. The torrent collection's Play all locally available action replaces Up Next with its ready episodes. A completed torrent card can queue a previously deleted or missing episode again from its retained manifest; multi-episode packs reopen a 60-second selection window and only reacquire missing files. Deleting a local torrent video removes its media copy but retains its library metadata, source identity, comments, and managed subtitle files. A one-video torrent creates one video without an unnecessary collection. MP4/WebM are kept as-is; MKV is prepared as MP4, copying compatible H.264 video where possible, converting incompatible audio to AAC with up to 5.1 channels, retaining supported text subtitles, and transcoding video only when needed. Matching `.srt`, `.ass`, `.ssa`, and `.vtt` files are served as WebVTT through the player's CC control. Bitmap subtitles such as PGS and VobSub are not supported. `ffprobe` and `ffmpeg` must be installed.
+
+Torrent imports also queue a conservative TVmaze match from the release name and episode numbering. Matched show, season, and episode data and artwork are cached separately from source comments. YourTube follows the TVmaze episode-ID URL to its canonical page, captures its visible Episode Discussion, links that discussion in the comments panel, and retains provider-specific numbered snapshots. A changed scrape creates a new snapshot version; unchanged content does not. Discussion refreshes are scheduled weekly. Rich TVmaze details are stored for the Watch details card but are not rendered on this branch yet.
+
+```text
+data/media/torrents/                 torrent video files: <YourTube ID>.mp4 or .webm
+data/media/torrents/subtitles/       managed subtitle tracks
+data/media/torrents/incoming/        optional drop folder for .torrent files
+data/torrent-staging/<info hash>/    resumable, partially acquired files
+data/torrents/processed/             successfully imported .torrent manifests
+data/torrents/failed/                invalid or unsupported manifests
+```
+
+The torrent manifest is archived only after all eligible videos have been imported. A transient network or import error leaves it queued with backoff; partial files stay staged so the configured torrent client can resume after a restart. Restarting the server restarts the worker. To preserve this state in Docker or with custom storage, persist both `YOURTUBE_DATA_DIR` and `YOURTUBE_MEDIA_DIR`.
+
+For a one-off completed file, the manual importer remains available:
+
+```sh
+npm run torrent:import -- /path/to/video.torrent /path/to/completed-video.mkv
+npm run torrent:import -- /path/to/video.torrent /path/to/completed-video.mkv --subtitle /path/to/film.en.srt
+```
+
+The manual task checks torrent pieces and a SHA-256 checksum. The automatic worker relies on its configured client (WebTorrent or qBittorrent) to verify torrent pieces and records a SHA-256 for each original episode payload. Both flows probe the media, preserve source mapping in `torrent_media_sources`, and make the prepared file playable only after YourTube's normal integrity check. Imported media and subtitles stay under `media/torrents/`; the original torrent payload is not modified.
+
 ## Local data
 
-By default, YourTube stores its runtime database in `data/yourtube.runtime.sqlite`, alongside downloaded media, cached images, and optional transcription audio. On first start, it copies the existing `data/yourtube.sqlite` database into that runtime file; this keeps the tracked starter database clean. If you set `YOURTUBE_DATA_DIR`, the runtime database is named `yourtube.sqlite` inside that folder. Set `YOURTUBE_MEDIA_DIR` to keep the media folder on a separate disk. Transcript-ready audio retention is off by default; set `YOURTUBE_KEEP_TRANSCRIPTION_AUDIO=on` to enable it. YourTube watches the media folder and also rescans every 30 seconds. A stable file named `<11-character YouTube ID>.webm` or `.mp4` is integrity-checked, matched to its existing stub, and added to the local library. If no stub exists, YourTube creates one and fills in metadata in the background. Files with other names are listed as unmatched by `/api/media-folder/status`; rename them to the ID-based format to import them. Removing a recognized file makes its retained stub available for download again. Folder-imported files are not auto-deleted by the 24-hour retention setting.
+By default, YourTube stores its runtime database in `data/yourtube.runtime.sqlite`, alongside downloaded media, cached images, and optional transcription audio. On first start, it copies the existing `data/yourtube.sqlite` database into that runtime file; this keeps the tracked starter database clean. If you set `YOURTUBE_DATA_DIR`, the runtime database is named `yourtube.sqlite` inside that folder. Set `YOURTUBE_MEDIA_DIR` to keep the media folder on a separate disk. Transcript-ready audio retention is off by default; set `YOURTUBE_KEEP_TRANSCRIPTION_AUDIO=on` to enable it. YourTube watches the media folder and also rescans every 30 seconds. A stable file named `<11-character YourTube ID>.webm` or `.mp4` is integrity-checked, matched to its existing stub, and added to the local library. If no stub exists, YourTube creates one and fills in metadata in the background. Files with other names are listed as unmatched by `/api/media-folder/status`; rename them to the ID-based format to import them. Removing a recognized file makes its retained stub available for download again. Folder-imported files are not auto-deleted by the 24-hour retention setting.
 
 The repository includes a fresh starter `data/yourtube.sqlite` with the app's default settings and empty library tables. Runtime library data, media, image caches, transcription audio, and other generated files remain excluded from Git. Keep your personal database and assets private when contributing changes.
 
@@ -175,4 +223,4 @@ See [Architecture](docs/ARCHITECTURE.md) for the data flow and tables, [Features
 
 ## Current boundaries
 
-YouTube's rendered DOM changes over time, so card, duration, ad, and section detection may need updates. Channel and playlist imports are based on content YouTube renders. Captures remain subject to YouTube availability and access restrictions. YourTube has local playback history and metadata search; transcript indexing and the proposed AI-generated multi-video chapter overviews are not implemented yet.
+YouTube's rendered DOM changes over time, so card, duration, ad, and section detection may need updates. Channel and playlist imports are based on content YouTube renders. Captures remain subject to YouTube availability and access restrictions. Torrent acquisition is experimental, supports BitTorrent v1, and depends on the configured client being accepted by the tracker; qBittorrent must be installed and its local Web API configured for allowlisted trackers. YourTube has local playback history and metadata search; transcript indexing and the proposed AI-generated multi-video chapter overviews are not implemented yet.

@@ -205,7 +205,13 @@
       .control-row { display: flex; align-items: center; gap: 12px; min-height: 36px; }
       .control-spacer { flex: 1; }
       .control-button { display: inline-grid; min-width: 34px; height: 34px; place-items: center; padding: 0 5px; border: 0; border-radius: 4px; background: transparent; color: #fff; font: inherit; font-size: 19px; cursor: pointer; }
+      .control-button[hidden] { display: none; }
       .control-button:hover { background: #ffffff20; }
+      .control-button:disabled { cursor: wait; opacity: .5; }
+      .subtitle-select { width: clamp(68px, 10vw, 132px); min-width: 0; padding: 6px 22px 6px 8px; border: 1px solid #ffffff30; border-radius: 7px; background: #141414d9; color: #fff; color-scheme: dark; font: inherit; font-size: 12px; text-overflow: ellipsis; cursor: pointer; }
+      .subtitle-select[hidden] { display: none; }
+      .subtitle-select:disabled { cursor: default; opacity: .6; }
+      .subtitle-select option { background: #222; color: #fff; }
       .download-link { text-decoration: none; }
       .time-display { color: #eee; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
       .volume-control { display: flex; align-items: center; gap: 5px; }
@@ -275,6 +281,59 @@
       .active-download-live-actions .discard-live-button { border-color: #594040; background: #302525; color: #d9baba; }
       .active-download-live-actions button:disabled { opacity: .55; cursor: default; }
       .downloads-empty { padding: 40px 12px; color: #aaa; text-align: center; }
+      .torrent-acquisition-section { display: grid; gap: 13px; margin: 0 0 26px; padding: 16px; border: 1px solid #354456; border-radius: 14px; background: linear-gradient(115deg, #151d26, #141619 62%); }
+      .torrent-acquisition-section[hidden] { display: none; }
+      .torrent-acquisition-heading { margin: 0; color: #d9e8f7; font-size: 15px; font-weight: 700; }
+      .torrent-pack-list { display: grid; gap: 14px; }
+      .torrent-pack { overflow: hidden; border: 1px solid #ffffff16; border-radius: 15px; background: linear-gradient(145deg, #1b222a, #14171b 68%); box-shadow: 0 12px 28px #00000020; }
+      .torrent-pack-header { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid #ffffff12; background: linear-gradient(100deg, #ffffff07, transparent 68%); }
+      .torrent-pack-mark { display: grid; width: 42px; height: 42px; place-items: center; border: 1px solid #85b9ec30; border-radius: 13px; background: #8ebdec12; color: #b9dcfb; }
+      .torrent-pack-mark svg, .torrent-pack-action svg, .torrent-episode-action svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+      .torrent-pack-title { overflow: hidden; margin: 0; color: #f2f4f7; font-size: 14px; font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
+      .torrent-pack-summary { margin-top: 4px; color: #9da9b5; font-size: 11px; line-height: 1.4; }
+      .torrent-pack-actions, .torrent-episode-actions { display: flex; align-items: center; gap: 6px; }
+      .torrent-pack-action, .torrent-episode-action { display: inline-grid; width: 32px; height: 32px; flex: 0 0 auto; place-items: center; border: 1px solid #ffffff20; border-radius: 10px; background: #ffffff08; color: #becbd8; cursor: pointer; transition: background .16s ease, border-color .16s ease, color .16s ease, transform .16s ease; }
+      .torrent-pack-action:hover, .torrent-episode-action:hover { transform: translateY(-1px); border-color: #91bde866; background: #6096c525; color: #e0f0ff; }
+      .torrent-pack-action.primary { border-color: #7eb5e64f; background: #428ac329; color: #c7e5ff; }
+      .torrent-episode-action.exclude:hover { border-color: #df8c8c66; background: #a34a4a22; color: #ffd4d4; }
+      .torrent-pack-action:disabled, .torrent-episode-action:disabled { transform: none; opacity: .4; cursor: default; }
+      .torrent-episode-list { display: grid; padding: 3px 12px 8px; }
+      .torrent-episode { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 14px; min-width: 0; padding: 11px 5px; border-bottom: 1px solid #ffffff0d; }
+      .torrent-episode:last-child { border-bottom: 0; }
+      .torrent-episode-copy { display: grid; grid-template-columns: 37px minmax(0, 1fr); align-items: center; gap: 10px; min-width: 0; }
+      .torrent-episode-number { display: grid; width: 34px; height: 30px; place-items: center; border: 1px solid #ffffff15; border-radius: 9px; background: #ffffff06; color: #aab7c4; font-size: 10px; font-variant-numeric: tabular-nums; }
+      .torrent-episode.is-downloading .torrent-episode-number, .torrent-episode.is-verifying .torrent-episode-number { border-color: #70b4f04c; background: #418cc422; color: #c8e6ff; }
+      .torrent-episode.is-saved .torrent-episode-number { border-color: #65bd8c42; background: #3984571e; color: #a9e0bb; }
+      .torrent-episode.is-excluded { opacity: .56; }
+      .torrent-episode-title { overflow: hidden; color: #e4e8ed; font-size: 12px; font-weight: 570; text-overflow: ellipsis; white-space: nowrap; }
+      .torrent-episode-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; margin-top: 4px; color: #8e9aa7; font-size: 10px; }
+      .torrent-episode-state { color: #b5c4d2; }
+      .torrent-episode.is-saved .torrent-episode-state { color: #9bd4ad; }
+      .torrent-episode.is-excluded .torrent-episode-state { color: #b39f9f; }
+      .torrent-episode-progress { grid-column: 2; height: 3px; overflow: hidden; border-radius: 4px; background: #ffffff12; }
+      .torrent-episode-progress[hidden] { display: none; }
+      .torrent-episode-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #579de2, #9bd4ff); transition: width .45s ease; }
+      .torrent-episode-progress.indeterminate .torrent-episode-progress-fill { width: 35%; animation: indeterminate 1.4s ease-in-out infinite; }
+      .torrent-pack-message { margin: 0 15px 12px; color: #e7c59f; font-size: 11px; line-height: 1.45; }
+      .torrent-pack-message.is-error { color: #ffaaaa; }
+      @media (max-width: 640px) {
+        .torrent-pack-header { grid-template-columns: 36px minmax(0, 1fr); padding: 12px; }
+        .torrent-pack-mark { width: 36px; height: 36px; }
+        .torrent-pack-actions { grid-column: 1 / -1; justify-content: flex-end; }
+        .torrent-episode { grid-template-columns: minmax(0, 1fr); }
+        .torrent-episode-actions { grid-column: 1; justify-content: flex-end; }
+        .torrent-episode-progress { grid-column: 1; }
+      }
+      .torrent-acquisition-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 13px; align-items: center; }
+      .torrent-acquisition-mark { display: grid; width: 52px; height: 52px; place-items: center; border: 1px solid #5b83aa55; border-radius: 12px; background: #1b2a39; color: #a8d2fb; }
+      .torrent-acquisition-mark svg { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+      .torrent-acquisition-title { margin: 0 0 4px; overflow: hidden; color: #f0f3f6; font-size: 14px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+      .torrent-acquisition-detail, .torrent-acquisition-metrics { color: #aab7c5; font-size: 12px; line-height: 1.45; }
+      .torrent-acquisition-progress { height: 7px; margin-top: 9px; overflow: hidden; border-radius: 9px; background: #303c49; }
+      .torrent-acquisition-progress-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #579de2, #9bd4ff); box-shadow: 0 0 12px #479be455; transition: width .6s ease; }
+      .torrent-acquisition-progress.indeterminate .torrent-acquisition-progress-fill { width: 35%; animation: indeterminate 1.4s ease-in-out infinite; }
+      .torrent-acquisition-status { display: flex; justify-content: space-between; gap: 12px; margin-top: 5px; color: #c2d8ed; font-size: 11px; }
+      .torrent-acquisition-message { margin-top: 5px; color: #f0c6a2; font-size: 12px; line-height: 1.4; }
       .recent-downloads-section { margin-top: 38px; padding-top: 22px; border-top: 1px solid #303034; }
       .recent-downloads-section[hidden] { display: none; }
       .recent-downloads-heading-row { display: flex; align-items: end; justify-content: space-between; gap: 14px; margin-bottom: 15px; }
@@ -475,6 +534,9 @@
       .comments-heading { display: flex; align-items: center; gap: 10px; margin: 0; color: #f4f4f6; font-size: 22px; font-weight: 680; letter-spacing: -.035em; line-height: 1.2; }
       .comments-count { display: inline-flex; min-height: 27px; align-items: center; padding: 0 10px; border: 1px solid #ffffff12; border-radius: 999px; background: #ffffff06; color: #b7bac2; font-size: 11px; font-weight: 600; letter-spacing: 0; }
       .comments-summary { margin: -2px 0 0; color: #999da6; font-size: 12px; line-height: 1.5; }
+      .comments-source-link { justify-self: start; margin-top: -5px; color: #a9c8ec; font-size: 11px; font-weight: 620; text-decoration: none; }
+      .comments-source-link:hover { color: #d5e8ff; text-decoration: underline; }
+      .comments-source-link[hidden] { display: none; }
       .comments-local-stamp { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid #7db78c30; border-radius: 999px; background: #5d936312; color: #a8c5af; font-size: 10px; font-weight: 600; white-space: nowrap; }
       .comments-local-dot { width: 6px; height: 6px; border-radius: 50%; background: #84bc92; }
       .comments-divider { height: 1px; flex: 0 0 1px; margin: 15px 0 12px; background: linear-gradient(90deg, #ffffff19, #ffffff08 78%, transparent); }
@@ -522,7 +584,7 @@
       @media (max-width: 980px) { .watch-header { gap: 14px; } .background-status { flex-basis: 160px; } }
       @media (max-width: 560px) { .watch-app.expanded { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "navigation" "comments" "upnext"; } }
       @media (max-width: 560px) { .watch-header { gap: 10px; padding: 0 10px; } .watch-header .brand { font-size: 17px; } .watch-header .watch-search { left: calc(50% + 29px); width: 88px; } .watch-search:hover, .watch-search:focus-within { width: min(100%, calc(100vw - 110px)); } .background-status { flex: 0 0 auto; min-width: 0; } .background-status-copy { display: none; } .background-status-open { display: none; } .header-mode-controls { gap: 0; } .watch-search-toggle { gap: 4px; padding-inline: 5px; font-size: 9px; } .watch-search-switch { width: 24px; } .watch-search-toggle[aria-checked="true"] .watch-search-switch::after { transform: translateX(8px); } .search-dropdown { width: min(620px, calc(100vw - 86px)); } .search-dropdown-status { padding-inline: 12px; } .search-dropdown-results { padding: 12px; } .search-result { grid-template-columns: 120px minmax(0,1fr); gap: 10px; } .search-result-title { font-size: 13px; } .search-result-channel, .search-result-meta { font-size: 11px; } }
-      @media (max-width: 560px) { .player-controls { padding: 25px 8px 6px; } .control-row { gap: 4px; } .volume { width: 48px; } .time-display { font-size: 11px; } .control-button { min-width: 30px; } }
+      @media (max-width: 560px) { .player-controls { padding: 25px 8px 6px; } .control-row { gap: 4px; flex-wrap: wrap; } .volume { width: 48px; } .time-display { font-size: 11px; } .control-button { min-width: 30px; } .subtitle-select { width: 78px; } }
       @media (max-width: 560px) { .downloads-panel { padding: 0; } .active-download { grid-template-columns: 112px minmax(0, 1fr); gap: 10px; } .active-download-title { font-size: 13px; white-space: normal; } }
       @media (prefers-reduced-motion: reduce) { .header-value-line.is-animating { animation: none; opacity: 1; transform: none; } }
       body.yourtube-shorts-page .watch-app { height: calc(100vh - 56px); height: calc(100dvh - 56px); grid-template-rows: minmax(0, 1fr); align-items: stretch; }
@@ -781,6 +843,10 @@
         <section id="downloads-panel" class="downloads-panel" hidden aria-labelledby="downloads-heading">
           <h1 id="downloads-heading" class="downloads-heading">Downloads in progress</h1>
           <p id="downloads-subtitle" class="downloads-subtitle">Live progress for videos being added to your local library.</p>
+          <section id="torrent-acquisition-section" class="torrent-acquisition-section" hidden aria-labelledby="torrent-acquisition-heading">
+            <h2 id="torrent-acquisition-heading" class="torrent-acquisition-heading">Torrent packs</h2>
+            <div id="torrent-acquisition-list" class="torrent-pack-list" aria-live="polite"></div>
+          </section>
           <div id="active-downloads" class="active-downloads" aria-live="polite"></div>
           <div class="queued-downloads-heading-row" id="queued-downloads-heading-row" hidden>
             <h2 id="queued-downloads-heading" class="queued-downloads-heading"></h2>
@@ -842,11 +908,12 @@
         <div class="comments-inner">
           <header class="comments-header">
             <div class="comments-header-top">
-              <span class="comments-kicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-9.5A7.5 7.5 0 0 1 10.5 4H12a8 8 0 0 1 8 7.5Z"/><path d="M8 10h8M8 14h5"/></svg>Local conversation</span>
+              <span class="comments-kicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-9.5A7.5 7.5 0 0 1 10.5 4H12a8 8 0 0 1 8 7.5Z"/><path d="M8 10h8M8 14h5"/></svg><span id="comments-kicker-label">Local conversation</span></span>
               <span class="comments-local-stamp"><span class="comments-local-dot" aria-hidden="true"></span>Saved locally</span>
             </div>
             <h2 class="comments-heading" id="comments-heading">Comments <span id="comments-count" class="comments-count"></span></h2>
-            <p class="comments-summary">A conversation snapshot kept with this video.</p>
+            <p class="comments-summary" id="comments-summary">A conversation snapshot kept with this video.</p>
+            <a id="comments-source-link" class="comments-source-link" href="" target="_blank" rel="noopener noreferrer" hidden>Source discussion</a>
           </header>
           <div class="comments-divider" aria-hidden="true"></div>
           <div id="comments-state" class="comments-state" role="status" aria-live="polite"><div class="comments-loading"><span class="small-spinner" aria-hidden="true"></span><span class="comments-loading-copy"><strong>Gathering the conversation</strong><span class="comments-skeleton-line"></span><span class="comments-skeleton-line short"></span></span></div></div>
@@ -1091,6 +1158,8 @@
       const brandDownloadCount = playerRouteRoot.querySelector('#brand-download-count');
       const brandLink = playerRouteRoot.querySelector('#brand-link');
       const downloadsPanel = watchApp.querySelector('#downloads-panel');
+      const torrentAcquisitionSection = watchApp.querySelector('#torrent-acquisition-section');
+      const torrentAcquisitionList = watchApp.querySelector('#torrent-acquisition-list');
       const activeDownloadsList = watchApp.querySelector('#active-downloads');
       const queuedDownloadsList = watchApp.querySelector('#queued-downloads');
       const queuedDownloadsHeadingRow = watchApp.querySelector('#queued-downloads-heading-row');
@@ -2964,7 +3033,8 @@
               thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration),
               sourceAvailability: info.sourceAvailability || null, liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '',
               publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '',
-              viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null
+              viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null,
+              subtitles: Array.isArray(info.subtitles) ? info.subtitles : []
             };
             setPublishedInfo(activeVideoInfo);
             updateSourceIdentity(activeVideoInfo);
@@ -3014,7 +3084,7 @@
             error.code = info.code || '';
             throw error;
           }
-          activeVideoInfo = { ...info, id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '', thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration), liked: Number(info.liked) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '', publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '', viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null };
+          activeVideoInfo = { ...info, id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '', thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration), liked: Number(info.liked) === 1, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '', publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '', viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null, subtitles: Array.isArray(info.subtitles) ? info.subtitles : [] };
           setPublishedInfo(activeVideoInfo);
           updateSourceIdentity(activeVideoInfo);
           renderVideoDetails(activeVideoInfo);
@@ -3141,12 +3211,23 @@
         const orderedQueuedRows = orderRows(queuedRows);
         const orderedPausedRows = orderRows(pausedRows);
         const integrityImports = orderedRows.filter(item => item.isIntegrityImport).length;
+        const torrentImports = orderedRows.filter(item => item.isTorrentImport).length;
+        const stoppedTorrentImports = orderedRows.filter(item => item.isTorrentImportStopped).length;
+        const preparingTorrentImports = torrentImports - stoppedTorrentImports;
+        const torrentSummary = [
+          preparingTorrentImports ? `${preparingTorrentImports} torrent ${preparingTorrentImports === 1 ? 'import preparing' : 'imports preparing'}` : '',
+          stoppedTorrentImports ? `${stoppedTorrentImports} stopped · rerun npm run torrent:import to continue` : ''
+        ].filter(Boolean).join(' · ');
         const integrityQueued = orderedRows.filter(item => item.integrityQueued).length;
-        const networkDownloads = orderedRows.length - integrityImports;
+        const networkDownloads = orderedRows.length - integrityImports - torrentImports;
         watchApp.querySelector('#downloads-subtitle').textContent = integrityImports && !networkDownloads
           ? `${integrityImports} local ${integrityImports === 1 ? 'file is' : 'files are'} in the integrity queue${integrityQueued ? ` · ${integrityQueued} waiting` : ''}.`
           : integrityImports
             ? `${networkDownloads} media ${networkDownloads === 1 ? 'download' : 'downloads'} active · ${integrityImports} local ${integrityImports === 1 ? 'file is' : 'files are'} in the integrity queue${integrityQueued ? ` · ${integrityQueued} waiting` : ''}.`
+            : torrentImports && !networkDownloads
+              ? `${torrentSummary}.`
+              : torrentImports
+                ? `${torrentSummary} · ${networkDownloads} media ${networkDownloads === 1 ? 'download' : 'downloads'} active.`
             : networkDownloads
               ? `${networkDownloads} ${networkDownloads === 1 ? 'video is' : 'videos are'} being added to your local library, ordered by progress.`
               : 'No videos are downloading right now.';
@@ -3194,7 +3275,7 @@
             overlay.className = 'active-download-paused-overlay';
             overlay.textContent = 'PAUSED';
             thumb.append(overlay);
-          } else if (!queued && !item.integrityQueued) {
+          } else if (!queued && !item.integrityQueued && !item.isTorrentImport) {
             const actions = document.createElement('div');
             actions.className = 'active-download-thumb-actions';
             const pauseButton = document.createElement('button');
@@ -3243,10 +3324,12 @@
           detail.textContent = item.channel || 'Channel unavailable';
           const fileSize = document.createElement('div');
           fileSize.className = 'active-download-size';
-          fileSize.textContent = `Current file size · ${formatBytes(item.fileBytes)}`;
+          fileSize.textContent = item.isTorrentImport
+            ? `Torrent payload · ${formatBytes(item.sourceFileBytes)}`
+            : `Current file size · ${formatBytes(item.fileBytes)}`;
           const progress = Math.max(0, Math.min(100, Number(item.progress) || 0));
           const track = document.createElement('div');
-          track.className = `active-download-progress${!paused && !queued && progress === 0 ? ' indeterminate' : ''}`;
+          track.className = `active-download-progress${!paused && !queued && !item.isTorrentImportStopped && progress === 0 ? ' indeterminate' : ''}`;
           track.hidden = Boolean(item.isIntegrityImport);
           if (item.isIntegrityImport) track.style.display = 'none';
           track.setAttribute('role', 'progressbar');
@@ -3270,7 +3353,7 @@
             ? attempts ? `Retry scheduled · attempt ${attempts + 1} of 10` : item.stage || 'Queued for download'
             : item.stage || 'Preparing download…';
           const percentage = document.createElement('span');
-          percentage.textContent = item.integrityQueued ? 'Queued' : item.isIntegrityImport ? 'Checking' : paused ? 'Paused' : queued
+          percentage.textContent = item.isTorrentImportStopped ? 'Stopped' : item.integrityQueued ? 'Queued' : item.isIntegrityImport ? 'Checking' : paused ? 'Paused' : queued
             ? attempts ? `Next ${retryCountdown(item.retryAt)}` : 'Queued'
             : item.isLive ? 'LIVE' : progress > 0 ? `${Math.round(progress)}%` : 'Working…';
           status.append(stageText, percentage);
@@ -3369,9 +3452,9 @@
           row.append(thumb, info);
           list.append(row);
         });
-        renderRows(orderedRows, activeDownloadsList);
-        renderRows(orderedQueuedRows, queuedDownloadsList, false, true);
-        renderRows(orderedPausedRows, pausedDownloadsList, true);
+        renderRows(orderedRows.filter(item => !item.isTorrentPackEpisode), activeDownloadsList);
+        renderRows(orderedQueuedRows.filter(item => !item.isTorrentPackEpisode), queuedDownloadsList, false, true);
+        renderRows(orderedPausedRows.filter(item => !item.isTorrentPackEpisode), pausedDownloadsList, true);
       }
 
       deletePausedDownloadsButton.addEventListener('click', async () => {
@@ -3477,6 +3560,258 @@
           renderActiveDownloads(await response.json());
         } catch (error) {
           activeDownloadsList.textContent = error.message || 'Active downloads could not be loaded.';
+        }
+        await refreshTorrentAcquisition();
+      }
+
+      function torrentActionButton({ label, icon, action, infoHash, episodeNumber, className = '' }) {
+        const button = document.createElement('button');
+        button.className = `torrent-episode-action ${className}`.trim();
+        button.type = 'button';
+        button.title = label;
+        button.setAttribute('aria-label', label);
+        button.innerHTML = icon;
+        button.addEventListener('click', () => submitTorrentPlan(infoHash, action, episodeNumber, button));
+        return button;
+      }
+
+      async function submitTorrentPlan(infoHash, action, episodeNumber, button) {
+        const pack = button.closest('.torrent-pack');
+        button.disabled = true;
+        try {
+          const response = await fetch('/api/torrents/plan', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ infoHash, action, episodeNumber })
+          });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Could not update this torrent pack.');
+          await refreshActiveDownloads();
+        } catch (error) {
+          const message = pack?.querySelector('.torrent-pack-message') || document.createElement('p');
+          message.className = 'torrent-pack-message is-error';
+          message.textContent = error.message || 'Could not update this torrent pack.';
+          if (!message.parentNode && pack) pack.append(message);
+          button.disabled = false;
+        }
+      }
+
+      async function redownloadTorrentPack(infoHash, button) {
+        const pack = button.closest('.torrent-pack');
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        button.innerHTML = '<span class="small-spinner" aria-hidden="true"></span>';
+        try {
+          const response = await fetch(`/api/torrents/${encodeURIComponent(infoHash)}/redownload`, { method: 'POST' });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Could not queue this torrent again.');
+          if (!result.queued) {
+            const message = pack?.querySelector('.torrent-pack-message') || document.createElement('p');
+            message.className = 'torrent-pack-message';
+            message.textContent = result.message || 'All episodes are already available locally.';
+            if (!message.parentNode && pack) pack.append(message);
+            button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/><path d="M12 8v8m0 0 3-3m-3 3-3-3"/></svg>';
+            button.removeAttribute('aria-busy');
+            return;
+          }
+          await refreshActiveDownloads();
+        } catch (error) {
+          const message = pack?.querySelector('.torrent-pack-message') || document.createElement('p');
+          message.className = 'torrent-pack-message is-error';
+          message.textContent = error.message || 'Could not queue this torrent again.';
+          if (!message.parentNode && pack) pack.append(message);
+          button.disabled = false;
+          button.removeAttribute('aria-busy');
+          button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/><path d="M12 8v8m0 0 3-3m-3 3-3-3"/></svg>';
+        }
+      }
+
+      function renderTorrentCollections(collections) {
+        const packs = Array.isArray(collections) ? collections : [];
+        torrentAcquisitionSection.hidden = !packs.length;
+        torrentAcquisitionList.replaceChildren();
+        for (const pack of packs) {
+          const card = document.createElement('article');
+          card.className = 'torrent-pack';
+          const header = document.createElement('header');
+          header.className = 'torrent-pack-header';
+          const mark = document.createElement('div');
+          mark.className = 'torrent-pack-mark';
+          mark.setAttribute('aria-hidden', 'true');
+          mark.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 6h13M8 10h8M8 14h7M8 18h5"/></svg>';
+          const titleBlock = document.createElement('div');
+          const title = document.createElement('h3');
+          title.className = 'torrent-pack-title';
+          title.textContent = pack.title || pack.torrentName || 'Torrent collection';
+          const summary = document.createElement('div');
+          summary.className = 'torrent-pack-summary';
+          const episodes = Array.isArray(pack.episodes) ? pack.episodes : [];
+          const total = Math.max(Number(pack.episodeCount) || 0, episodes.length);
+          const selectedCount = episodes.filter(episode => episode.included && episode.state !== 'saved').length;
+          const savedCount = Number(pack.downloadedCount) || episodes.filter(episode => episode.state === 'saved').length;
+          const summaryParts = [`${savedCount} of ${total} saved`, `${selectedCount} selected`];
+          if (pack.state === 'cooldown' && pack.cooldownUntil && Date.parse(pack.cooldownUntil) > Date.now()) {
+            summaryParts.push(`Selection closes in ${retryCountdown(pack.cooldownUntil)}`);
+          } else if (pack.paused || pack.state === 'paused') summaryParts.push('Paused');
+          else if (pack.state === 'complete') summaryParts.push('Complete');
+          summary.textContent = summaryParts.join(' · ');
+          titleBlock.append(title, summary);
+          const groupActions = document.createElement('div');
+          groupActions.className = 'torrent-pack-actions';
+          const canControl = Boolean(pack.controlAvailable);
+          const downloadAll = document.createElement('button');
+          downloadAll.className = 'torrent-pack-action primary';
+          downloadAll.type = 'button';
+          downloadAll.title = 'Download all episodes';
+          downloadAll.setAttribute('aria-label', downloadAll.title);
+          downloadAll.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17v3h14v-3"/></svg>';
+          downloadAll.disabled = !canControl;
+          downloadAll.addEventListener('click', () => submitTorrentPlan(pack.infoHash, 'download-all', undefined, downloadAll));
+          groupActions.append(downloadAll);
+          const pauseResume = document.createElement('button');
+          pauseResume.className = 'torrent-pack-action';
+          pauseResume.type = 'button';
+          const isPaused = Boolean(pack.paused || pack.state === 'paused');
+          const groupAction = isPaused ? 'resume-all' : 'pause-all';
+          pauseResume.title = isPaused ? 'Resume all episodes' : 'Pause all episodes';
+          pauseResume.setAttribute('aria-label', pauseResume.title);
+          pauseResume.innerHTML = isPaused
+            ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z"/></svg>'
+            : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>';
+          pauseResume.disabled = !canControl;
+          pauseResume.addEventListener('click', () => submitTorrentPlan(pack.infoHash, groupAction, undefined, pauseResume));
+          groupActions.append(pauseResume);
+          if (pack.redownloadAvailable) {
+            const redownload = document.createElement('button');
+            redownload.className = 'torrent-pack-action';
+            redownload.type = 'button';
+            redownload.title = Number(pack.missingCount) > 0
+              ? `Redownload ${pack.missingCount} missing ${pack.missingCount === 1 ? 'episode' : 'episodes'}`
+              : 'All episodes are already available locally';
+            redownload.setAttribute('aria-label', redownload.title);
+            redownload.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/><path d="M12 8v8m0 0 3-3m-3 3-3-3"/></svg>';
+            redownload.disabled = Boolean(pack.active) || Number(pack.missingCount) < 1;
+            redownload.addEventListener('click', () => redownloadTorrentPack(pack.infoHash, redownload));
+            groupActions.append(redownload);
+          }
+          header.append(mark, titleBlock, groupActions);
+          card.append(header);
+
+          const episodeList = document.createElement('div');
+          episodeList.className = 'torrent-episode-list';
+          for (const episode of episodes) {
+            const number = Number(episode.number) || 0;
+            const state = String(episode.state || 'queued').toLowerCase();
+            const row = document.createElement('div');
+            row.className = `torrent-episode is-${state}`;
+            const copy = document.createElement('div');
+            copy.className = 'torrent-episode-copy';
+            const episodeNumber = document.createElement('span');
+            episodeNumber.className = 'torrent-episode-number';
+            episodeNumber.textContent = String(number).padStart(2, '0');
+            episodeNumber.setAttribute('aria-label', `Episode ${number}`);
+            const text = document.createElement('div');
+            text.style.minWidth = '0';
+            const episodeTitle = document.createElement('div');
+            episodeTitle.className = 'torrent-episode-title';
+            episodeTitle.textContent = episode.title || episode.path || `Episode ${number}`;
+            episodeTitle.title = episode.path || episode.title || '';
+            const meta = document.createElement('div');
+            meta.className = 'torrent-episode-meta';
+            const stateLabel = document.createElement('span');
+            stateLabel.className = 'torrent-episode-state';
+            const labels = {
+              queued: episode.included ? 'Selected · queued' : 'Excluded',
+              cooldown: episode.included ? 'Selected · queued' : 'Excluded',
+              connecting: 'Connecting to peers', preparing: 'Starting torrent', restarting: 'Reconnecting', stale: 'Progress delayed',
+              downloading: 'Downloading', verifying: 'Preparing locally', saved: 'Saved locally',
+              excluded: 'Excluded', paused: 'Paused', stalled: 'Waiting for peers'
+            };
+            stateLabel.textContent = labels[state] || (episode.included ? 'Selected · queued' : 'Excluded');
+            meta.append(stateLabel);
+            if (Number(episode.fileSizeBytes) > 0) {
+              const size = document.createElement('span');
+              size.textContent = formatBytes(episode.fileSizeBytes);
+              meta.append(size);
+            }
+            if (state === 'downloading' && Number(pack.downloadSpeed) > 0) {
+              const speed = document.createElement('span');
+              speed.textContent = `${formatBytes(pack.downloadSpeed)}/s`;
+              meta.append(speed);
+            }
+            text.append(episodeTitle, meta);
+            copy.append(episodeNumber, text);
+            row.append(copy);
+
+            const actions = document.createElement('div');
+            actions.className = 'torrent-episode-actions';
+            const episodeDone = state === 'saved';
+            const onlyThis = torrentActionButton({
+              label: 'Download only this episode', infoHash: pack.infoHash, episodeNumber: number,
+              action: 'download-only', className: 'primary',
+              icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17v3h14v-3"/><path d="M9 20h6"/></svg>'
+            });
+            const thisFirst = torrentActionButton({
+              label: 'Download this episode first', infoHash: pack.infoHash, episodeNumber: number,
+              action: 'download-first',
+              icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V7m0 0-4 4m4-4 4 4M5 4h14"/></svg>'
+            });
+            const exclude = torrentActionButton({
+              label: 'Exclude this episode', infoHash: pack.infoHash, episodeNumber: number,
+              action: 'exclude-episode', className: 'exclude',
+              icon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>'
+            });
+            for (const button of [onlyThis, thisFirst, exclude]) button.disabled = !canControl || episodeDone;
+            actions.append(onlyThis, thisFirst, exclude);
+            row.append(actions);
+
+            const indeterminate = ['connecting', 'preparing', 'restarting', 'stale', 'verifying'].includes(state);
+            const showProgress = ['connecting', 'preparing', 'restarting', 'stale', 'downloading', 'verifying', 'saved'].includes(state);
+            const progress = document.createElement('div');
+            progress.className = `torrent-episode-progress${indeterminate ? ' indeterminate' : ''}`;
+            progress.hidden = !showProgress;
+            if (state === 'saved') {
+              progress.setAttribute('role', 'progressbar');
+              progress.setAttribute('aria-label', `Episode ${number} saved`);
+              progress.setAttribute('aria-valuemin', '0');
+              progress.setAttribute('aria-valuemax', '100');
+              progress.setAttribute('aria-valuenow', '100');
+            } else if (state === 'downloading') {
+              progress.setAttribute('role', 'progressbar');
+              progress.setAttribute('aria-label', `Episode ${number} download progress`);
+              progress.setAttribute('aria-valuemin', '0');
+              progress.setAttribute('aria-valuemax', '100');
+              progress.setAttribute('aria-valuenow', String(Math.round(Number(episode.progress) || 0)));
+            } else if (indeterminate) progress.setAttribute('aria-valuetext', labels[state] || 'Working on this episode');
+            const progressFill = document.createElement('div');
+            progressFill.className = 'torrent-episode-progress-fill';
+            progressFill.style.width = `${state === 'saved' ? 100 : Math.max(0, Math.min(100, Number(episode.progress) || 0))}%`;
+            progress.append(progressFill);
+            row.append(progress);
+            episodeList.append(row);
+          }
+          card.append(episodeList);
+          if (pack.active && (pack.stage || pack.totalBytes > 0 || pack.message)) {
+            const message = document.createElement('p');
+            message.className = 'torrent-pack-message';
+            const details = [pack.stage || 'Acquiring torrent'];
+            if (Number(pack.totalBytes) > 0) details.push(`${formatBytes(pack.bytesDone)} of ${formatBytes(pack.totalBytes)}`);
+            if (Number(pack.peerCount) > 0) details.push(`${pack.peerCount} ${pack.peerCount === 1 ? 'peer' : 'peers'}`);
+            if (Number(pack.downloadSpeed) > 0) details.push(`${formatBytes(pack.downloadSpeed)}/s`);
+            message.textContent = [details.join(' · '), pack.message].filter(Boolean).join(' — ');
+            card.append(message);
+          }
+          torrentAcquisitionList.append(card);
+        }
+      }
+
+      async function refreshTorrentAcquisition() {
+        try {
+          const response = await fetch(`/api/torrents/collections?refresh=${Date.now()}`, { cache: 'no-store' });
+          if (!response.ok) throw new Error('Torrent pack progress is temporarily unavailable.');
+          renderTorrentCollections(await response.json());
+        } catch {
+          torrentAcquisitionSection.hidden = true;
         }
       }
 
@@ -3922,6 +4257,27 @@
       }
 
       const commentsScrollport = watchApp.querySelector('#comments-scrollport');
+      function updateCommentsProvenance(data) {
+        const provider = String(data?.provider || '');
+        const isTvmaze = provider === 'tvmaze';
+        const label = watchApp.querySelector('#comments-kicker-label');
+        const summary = watchApp.querySelector('#comments-summary');
+        const sourceLink = watchApp.querySelector('#comments-source-link');
+        label.textContent = isTvmaze ? 'Episode discussion' : 'Local conversation';
+        summary.textContent = isTvmaze
+          ? (Number(data?.version) > 0 ? `TVmaze discussion · saved snapshot ${Number(data.version)}.` : 'TVmaze discussion is being collected and versioned locally.')
+          : 'A conversation snapshot kept with this video.';
+        let sourceUrl = isTvmaze ? String(data?.sourceUrl || data?.tvmaze?.metadata?.sourceUrl || '') : '';
+        try {
+          const parsed = new URL(sourceUrl);
+          if (parsed.protocol !== 'https:' || parsed.hostname !== 'www.tvmaze.com' || !/^\/episodes\/\d+(?:\/|$)/.test(parsed.pathname)) sourceUrl = '';
+        } catch { sourceUrl = ''; }
+        sourceLink.hidden = !sourceUrl;
+        if (sourceUrl) {
+          sourceLink.href = sourceUrl.split('#')[0];
+          sourceLink.textContent = `TVmaze episode discussion${Number(data?.version) > 0 ? ` · snapshot ${Number(data.version)}` : ''} ↗`;
+        } else sourceLink.removeAttribute('href');
+      }
 
       async function loadComments() {
         const requestToken = ++commentsRequestToken;
@@ -3952,6 +4308,7 @@
           let data = await response.json();
           if (!isCurrent()) return;
           if (!response.ok) throw new Error(data.error || 'Comments could not be loaded.');
+          updateCommentsProvenance(data);
           updateChannel(data);
           pollChannel(data, activeVideoId, requestToken);
           if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true);
@@ -3962,6 +4319,7 @@
             data = await response.json();
             if (!isCurrent()) return;
             if (!response.ok) throw new Error(data.error || 'Comments could not be loaded.');
+            updateCommentsProvenance(data);
             updateChannel(data);
             if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true);
           }
@@ -4982,6 +5340,9 @@
               <select class="speed-select" aria-label="Playback speed" title="Playback speed">
                 <option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option>
               </select>
+              <select class="subtitle-select" aria-label="Choose subtitles" title="Choose subtitles" hidden>
+                <option value="-1">Subtitles off</option>
+              </select>
               <button class="control-button repeat-toggle" type="button" aria-label="Repeat video off" aria-pressed="false" title="Repeat video off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h11.2l-2.1-2.1L17.5 3.5 22 8l-4.5 4.5-1.4-1.4L18.2 9H7a3 3 0 0 0-3 3v1H2v-1a5 5 0 0 1 5-5Zm10 10H5.8l2.1 2.1-1.4 1.4L2 16l4.5-4.5 1.4 1.4L5.8 15H17a3 3 0 0 0 3-3v-1h2v1a5 5 0 0 1-5 5Z"/></svg></button>
               <a class="control-button download-link" aria-label="Download local video" title="Download video">⇩</a>
               <button class="control-button expand-toggle" type="button" aria-label="Expand video layout" aria-pressed="false" title="Expand video layout">▭</button>
@@ -5041,6 +5402,46 @@
           mute.setAttribute('aria-label', video.muted || video.volume === 0 ? 'Unmute' : 'Mute');
         };
         syncVolumeControls();
+        const subtitleSelect = shell.querySelector('.subtitle-select');
+        const subtitleDescriptors = Array.isArray(activeVideoInfo?.subtitles) ? activeVideoInfo.subtitles : [];
+        const getCaptionTracks = () => {
+          return Array.from(video.textTracks || []).filter(track => ['captions', 'subtitles'].includes(track.kind));
+        };
+        const updateSubtitleSelector = () => {
+          const tracks = getCaptionTracks();
+          const currentOptions = Array.from(subtitleSelect.options).slice(1).map(option => option.textContent);
+          const labels = tracks.map((track, index) => track.label || track.language || `Subtitle ${index + 1}`);
+          const tracksChanged = labels.length !== currentOptions.length || labels.some((label, index) => label !== currentOptions[index]);
+          if (tracksChanged) {
+            subtitleSelect.replaceChildren(new Option('Subtitles off', '-1'));
+            labels.forEach((label, index) => subtitleSelect.add(new Option(label, String(index))));
+          }
+          subtitleSelect.hidden = tracks.length === 0 && subtitleDescriptors.length === 0;
+          subtitleSelect.disabled = tracks.length === 0;
+          const activeIndex = tracks.findIndex(track => track.mode === 'showing');
+          subtitleSelect.value = activeIndex >= 0 ? String(activeIndex) : '-1';
+        };
+        subtitleSelect.addEventListener('change', event => {
+          event.stopPropagation();
+          const tracks = getCaptionTracks();
+          const selectedIndex = Number(subtitleSelect.value);
+          tracks.forEach((track, index) => { track.mode = index === selectedIndex ? 'showing' : 'disabled'; });
+          updateSubtitleSelector();
+        });
+        video.addEventListener('loadedmetadata', updateSubtitleSelector);
+        video.textTracks?.addEventListener?.('addtrack', updateSubtitleSelector);
+        subtitleDescriptors.forEach((descriptor, index) => {
+          const trackElement = document.createElement('track');
+          trackElement.kind = descriptor.kind === 'captions' ? 'captions' : 'subtitles';
+          trackElement.label = descriptor.label || descriptor.language || `Subtitle ${index + 1}`;
+          const language = String(descriptor.language || '').trim().replace(/[^a-z0-9-]/gi, '').slice(0, 35);
+          if (language) trackElement.srclang = language;
+          trackElement.src = descriptor.src;
+          trackElement.addEventListener('load', updateSubtitleSelector);
+          video.append(trackElement);
+          if (trackElement.track) trackElement.track.mode = 'disabled';
+        });
+        updateSubtitleSelector();
         let hideTimer;
         let wasPlayingBeforeSeek = false;
         let viewRecorded = false;

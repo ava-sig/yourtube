@@ -407,6 +407,7 @@
       .thumb-wrap { position: relative; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 12px; background: #272727; }
       .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
       .source-platform-badge { position: absolute; top: 8px; right: 8px; display: inline-flex; min-width: 28px; height: 24px; align-items: center; justify-content: center; padding: 0 7px; border: 1px solid #ffffff4a; border-radius: 7px; background: #101114e8; color: #fff; font-size: 12px; font-weight: 750; line-height: 1; box-shadow: 0 1px 5px #0008; }
+      .torrent-source-badge { font-size: 8px; letter-spacing: .06em; }
       .mix-card-badge { position: absolute; top: 8px; left: 8px; padding: 4px 8px; border: 1px solid #ffffff30; border-radius: 6px; background: #141414df; color: #fff; font-size: 11px; font-weight: 750; letter-spacing: .02em; box-shadow: 0 1px 5px #0008; }
       .live-feed-badge { position: absolute; top: 8px; left: 8px; z-index: 3; display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid #ffffff42; border-radius: 7px; background: #211416ed; color: #fff; font-size: 10px; font-weight: 800; letter-spacing: .075em; line-height: 1; text-shadow: 0 1px 3px #000; box-shadow: 0 2px 8px #0009; }
       .live-feed-badge .ui-icon { width: 13px; height: 13px; color: #ff5662; }
@@ -741,6 +742,7 @@
                 <button class="download-kind-filter" :class="{ active: downloadedSourceFilter === 'youtube' }" type="button" :aria-pressed="String(downloadedSourceFilter === 'youtube')" @click="setDownloadedSourceFilter('youtube')">YouTube <span class="download-kind-filter-count">{{ downloadedSourceCounts.youtube }}</span></button>
                 <button class="download-kind-filter" :class="{ active: downloadedSourceFilter === 'x' }" type="button" :aria-pressed="String(downloadedSourceFilter === 'x')" @click="setDownloadedSourceFilter('x')">𝕏 <span class="download-kind-filter-count">{{ downloadedSourceCounts.x }}</span></button>
                 <button class="download-kind-filter" :class="{ active: downloadedSourceFilter === 'yahoo' }" type="button" :aria-pressed="String(downloadedSourceFilter === 'yahoo')" @click="setDownloadedSourceFilter('yahoo')">Yahoo Finance <span class="download-kind-filter-count">{{ downloadedSourceCounts.yahoo }}</span></button>
+                <button class="download-kind-filter" :class="{ active: downloadedSourceFilter === 'torrent' }" type="button" :aria-pressed="String(downloadedSourceFilter === 'torrent')" @click="setDownloadedSourceFilter('torrent')">Torrent <span class="download-kind-filter-count">{{ downloadedSourceCounts.torrent }}</span></button>
               </div>
               <div v-if="['channel', 'topic'].includes(downloadedKindFilter)" class="downloaded-group-controls" role="group" :aria-label="`Sort and filter downloaded ${downloadedKindFilter === 'channel' ? 'channels' : 'topics'}`">
                 <span class="downloaded-group-controls-label">Order {{ downloadedKindFilter === 'channel' ? 'channels' : 'topics' }} by</span>
@@ -919,7 +921,7 @@
                 <header class="playlist-detail-header">
                   <div class="playlist-detail-art" aria-hidden="true"><img :src="selectedPlaylist.thumbnail || selectedPlaylist.items?.[0]?.thumbnail || '/image-placeholder.svg'" alt="" @error="thumbnailError($event, selectedPlaylist.items?.[0] || selectedPlaylist)" /><span class="playlist-detail-art-mark"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span></div>
                   <div class="playlist-detail-copy">
-                    <p class="playlist-detail-eyebrow">{{ selectedPlaylist.kind === 'daily-mix' ? 'DAILY MIX' : selectedPlaylist.kind === 'smart' ? 'AUTOMATIC PLAYLIST' : selectedPlaylist.source === 'youtube' ? (selectedPlaylist.kind === 'mix' ? 'YOUTUBE MIX' : 'CAPTURED PLAYLIST') : 'YOUR PLAYLIST' }}</p>
+                    <p class="playlist-detail-eyebrow">{{ selectedPlaylist.kind === 'daily-mix' ? 'DAILY MIX' : selectedPlaylist.kind === 'torrent-collection' ? 'TORRENT SERIES' : selectedPlaylist.kind === 'smart' ? 'AUTOMATIC PLAYLIST' : selectedPlaylist.source === 'youtube' ? (selectedPlaylist.kind === 'mix' ? 'YOUTUBE MIX' : 'CAPTURED PLAYLIST') : 'YOUR PLAYLIST' }}</p>
                     <h2>{{ selectedPlaylist.title }}</h2>
                     <p class="playlist-detail-summary">{{ selectedPlaylistSummary }}</p>
                   </div>
@@ -958,9 +960,9 @@
               <template v-else-if="selectedPlaylist">
                 <div class="playlist-detail-toolbar">
                   <button v-if="selectedPlaylist.kind === 'smart'" class="quiet-button playlist-tool-button" type="button" :disabled="playlistLoading" @click="loadPlaylists(selectedPlaylist.id)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-refresh"></use></svg>Refresh matches</button>
-                  <button v-if="selectedPlaylist.items.length && networkMode === 'online'" class="quiet-button playlist-primary-action playlist-tool-button" type="button" @click="playPlaylist(0)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-play"></use></svg>Play all</button>
+                  <button v-if="selectedPlaylist.items.length && selectedPlaylist.kind !== 'torrent-collection' && networkMode === 'online'" class="quiet-button playlist-primary-action playlist-tool-button" type="button" @click="playPlaylist(0)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-play"></use></svg>Play all</button>
                   <button v-if="selectedPlaylist.items.length" class="quiet-button playlist-tool-button" type="button" :disabled="!locallyAvailablePlaylistCount || playlistPlayLoading" :title="locallyAvailablePlaylistCount ? `Replace Up next with ${locallyAvailablePlaylistCount} local videos from this playlist` : 'No videos in this playlist are downloaded yet'" @click="playLocallyAvailablePlaylist"><span v-if="playlistPlayLoading" class="small-spinner" aria-hidden="true"></span><svg v-else class="ui-icon" aria-hidden="true"><use href="#yt-icon-playlist"></use></svg>{{ playlistPlayLoading ? 'Preparing queue…' : 'Play all locally available' }} <span class="playlist-tool-count">{{ locallyAvailablePlaylistCount }}</span></button>
-                  <button v-if="selectedPlaylist.items.length" class="quiet-button playlist-tool-button playlist-redownload-button" type="button" :disabled="networkMode !== 'online' || playlistRedownloadLoading" :title="networkMode !== 'online' ? 'Go online to queue missing local copies' : 'Queue videos without a local copy; existing files stay untouched'" @click="redownloadPlaylist"><span v-if="playlistRedownloadLoading" class="small-spinner" aria-hidden="true"></span><svg v-else class="ui-icon" aria-hidden="true"><use href="#yt-icon-refresh"></use></svg>{{ playlistRedownloadLoading ? 'Queuing…' : 'Redownload this playlist' }}</button>
+                  <button v-if="selectedPlaylist.items.length && selectedPlaylist.kind !== 'torrent-collection'" class="quiet-button playlist-tool-button playlist-redownload-button" type="button" :disabled="networkMode !== 'online' || playlistRedownloadLoading" :title="networkMode !== 'online' ? 'Go online to queue missing local copies' : 'Queue videos without a local copy; existing files stay untouched'" @click="redownloadPlaylist"><span v-if="playlistRedownloadLoading" class="small-spinner" aria-hidden="true"></span><svg v-else class="ui-icon" aria-hidden="true"><use href="#yt-icon-refresh"></use></svg>{{ playlistRedownloadLoading ? 'Queuing…' : 'Redownload this playlist' }}</button>
                   <button class="quiet-button playlist-tool-button" type="button" :disabled="playlistDuplicating" @click="duplicatePlaylist"><svg v-if="!playlistDuplicating" class="ui-icon" aria-hidden="true"><use href="#yt-icon-playlist"></use></svg><span v-else class="small-spinner" aria-hidden="true"></span>{{ playlistDuplicating ? 'Duplicating…' : 'Duplicate playlist' }}</button>
                   <span class="playlist-toolbar-spacer"></span>
                   <button v-if="selectedPlaylist.source === 'local' && !['watch-later', 'daily-mix'].includes(selectedPlaylist.kind)" class="quiet-button playlist-tool-button" type="button" @click="renamePlaylist"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-edit"></use></svg>Rename</button>
@@ -982,7 +984,7 @@
                   <div class="playlist-cards">
                     <article v-for="playlist in localPlaylists" :key="playlist.id" class="playlist-card">
                       <button class="playlist-card-open" type="button" @click="openPlaylist(playlist.id)">
-                        <span class="playlist-card-cover"><img :src="playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span v-if="playlist.kind === 'smart'" class="playlist-cover-kind">Automatic</span><span class="playlist-cover-count">{{ playlist.capturedCount }} {{ playlist.capturedCount === 1 ? 'video' : 'videos' }}</span></span>
+                        <span class="playlist-card-cover"><img :src="playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span v-if="playlist.kind === 'smart'" class="playlist-cover-kind">Automatic</span><span v-else-if="playlist.kind === 'torrent-collection'" class="playlist-cover-kind">Series</span><span class="playlist-cover-count">{{ playlist.capturedCount }} {{ playlist.kind === 'torrent-collection' ? (playlist.capturedCount === 1 ? 'episode' : 'episodes') : (playlist.capturedCount === 1 ? 'video' : 'videos') }}</span></span>
                         <span class="playlist-card-title">{{ playlist.title }}</span>
                         <span class="playlist-card-meta"><template v-if="playlist.kind === 'smart'">Automatic · {{ playlist.generatedCount }} current matches</template><template v-else>Updated {{ new Date(playlist.updatedAt || playlist.createdAt).toLocaleDateString() }}</template></span>
                       </button>
@@ -1092,7 +1094,7 @@
       <article class="video-card" :class="{ 'menu-open': menuOpen, 'is-offline-stub': offlineStub, 'show-stub-actions': showStubActions && !video.downloaded }">
         <div class="video-card-thumb">
           <a class="video-card-link" :href="videoHref" @click="handleVideoLink">
-            <div class="thumb-wrap"><img :src="thumbnailSrc(video)" loading="lazy" @error="thumbnailError($event, video)" /><span v-if="['x', 'yahoo'].includes(video.sourceProvider)" class="source-platform-badge" :title="video.sourceIssues?.length ? video.sourceIssues.map(issue => issue.message).join(' · ') : (video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance')" :aria-label="video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance'">{{ video.sourceProvider === 'x' ? '𝕏' : 'Y!' }}</span><span v-if="$root.isLiveFeedStub(video, source)" class="live-feed-badge" aria-label="Captured from a Live feed" title="This stub was captured from a YouTube Live feed"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-live"></use></svg><span>LIVE FEED</span></span><span v-if="video.mixId" class="mix-card-badge" aria-label="YouTube Mix">Mix</span><span v-if="showExpiry && autoDeleteEnabled && expirySeconds > 300 && expirySeconds <= 3600" class="expiry-countdown" :aria-label="`Deleting in ${formatExpiry(expirySeconds)}`">Deleting in {{ formatExpiry(expirySeconds) }}</span><span v-if="video.duration" class="duration" :class="{ 'duration-upcoming': String(video.duration).toUpperCase() === 'UPCOMING' }">{{ video.duration }}</span></div>
+            <div class="thumb-wrap"><img :src="thumbnailSrc(video)" loading="lazy" @error="thumbnailError($event, video)" /><span v-if="['x', 'yahoo'].includes(video.sourceProvider)" class="source-platform-badge" :title="video.sourceIssues?.length ? video.sourceIssues.map(issue => issue.message).join(' · ') : (video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance')" :aria-label="video.sourceProvider === 'x' ? 'Captured from X' : 'Captured from Yahoo Finance'">{{ video.sourceProvider === 'x' ? '𝕏' : 'Y!' }}</span><span v-else-if="video.sourceProvider === 'torrent'" class="source-platform-badge torrent-source-badge" :title="video.torrentCollection ? `Episode from ${video.torrentCollection.title}` : 'Imported from a BitTorrent source'" aria-label="Imported from a BitTorrent source">TORRENT</span><span v-if="$root.isLiveFeedStub(video, source)" class="live-feed-badge" aria-label="Captured from a Live feed" title="This stub was captured from a YouTube Live feed"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-live"></use></svg><span>LIVE FEED</span></span><span v-if="video.mixId" class="mix-card-badge" aria-label="YouTube Mix">Mix</span><span v-if="showExpiry && autoDeleteEnabled && expirySeconds > 300 && expirySeconds <= 3600" class="expiry-countdown" :aria-label="`Deleting in ${formatExpiry(expirySeconds)}`">Deleting in {{ formatExpiry(expirySeconds) }}</span><span v-if="video.duration" class="duration" :class="{ 'duration-upcoming': String(video.duration).toUpperCase() === 'UPCOMING' }">{{ video.duration }}</span></div>
           </a>
           <span v-if="$root.networkMode === 'online' && $root.isLiveFeedStub(video, source) && String(video.duration || '').trim().toUpperCase() === 'LIVE'" class="live-now-card-badge" title="YouTube marked this item Live when it was captured. YourTube verifies that the broadcast is still available when opened.">LIVE CHECK</span>
           <button v-if="offlineStub" class="offline-stub-overlay" type="button" :disabled="$root.networkModeUpdating" @click="$root.switchOnlineAndPlay(video, { shorts: isShort })"><span>Not stored on this device</span><strong>{{ $root.networkModeUpdating ? 'Going online…' : 'Go online' }}</strong><small>Download and play locally</small></button>
@@ -1314,6 +1316,10 @@
               criteria.push({ newest: 'newest first', 'most-viewed': 'most viewed', 'recently-added': 'recently added' }[rules.sort] || 'newest first');
               return `${total} current matches · ${criteria.join(' · ')} · up to ${rules.limit || 50} · refreshes when opened`;
             }
+            if (playlist.kind === 'torrent-collection') {
+              const declared = Math.max(total, Number(playlist.declaredItemCount) || total);
+              return total < declared ? `${total} of ${declared} episodes acquired` : `${total} ${total === 1 ? 'episode' : 'episodes'} · Local torrent collection`;
+            }
             if (playlist.kind === 'daily-mix') {
               return this.networkMode === 'online'
                 ? `${total} picks · Generated daily from your listening`
@@ -1406,7 +1412,8 @@
           downloadedSourceCounts() {
             const x = this.downloadedVideos.filter(video => video.sourceProvider === 'x').length;
             const yahoo = this.downloadedVideos.filter(video => video.sourceProvider === 'yahoo').length;
-            return { all: this.downloadedVideos.length, x, yahoo, youtube: this.downloadedVideos.length - x - yahoo };
+            const torrent = this.downloadedVideos.filter(video => video.sourceProvider === 'torrent').length;
+            return { all: this.downloadedVideos.length, x, yahoo, torrent, youtube: this.downloadedVideos.length - x - yahoo - torrent };
           },
           downloadedKindCounts() {
             const shorts = this.downloadedVideosSourceFiltered.filter(video => video.kind === 'short').length;
@@ -1614,7 +1621,7 @@
               const savedKindFilter = localStorage.getItem('yourtube-downloaded-kind-filter');
               if (['all', 'videos', 'shorts', 'channel', 'topic'].includes(savedKindFilter)) this.downloadedKindFilter = savedKindFilter;
               const savedSourceFilter = localStorage.getItem('yourtube-downloaded-source-filter');
-              if (['all', 'youtube', 'x', 'yahoo'].includes(savedSourceFilter)) this.downloadedSourceFilter = savedSourceFilter;
+              if (['all', 'youtube', 'x', 'yahoo', 'torrent'].includes(savedSourceFilter)) this.downloadedSourceFilter = savedSourceFilter;
               if (this.downloadedKindFilter !== 'videos' && ['durationAscending', 'durationDescending'].includes(this.downloadSortOrder)) this.downloadSortOrder = 'newest';
               if (localStorage.getItem('yourtube-search-source') === 'local') this.searchSource = 'local';
             } catch {}
@@ -2462,7 +2469,7 @@
             if (this.currentView === 'downloaded' && ['channel', 'topic'].includes(kind) && this.downloadedGroupSort(kind) === 'biggestFileSize') void this.refresh();
           },
           setDownloadedSourceFilter(source) {
-            if (!['all', 'youtube', 'x', 'yahoo'].includes(source)) return;
+            if (!['all', 'youtube', 'x', 'yahoo', 'torrent'].includes(source)) return;
             this.downloadedSourceFilter = source;
             try { localStorage.setItem('yourtube-downloaded-source-filter', source); } catch {}
           },
