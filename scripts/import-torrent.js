@@ -249,7 +249,6 @@ async function sha256StableFile(filePath, onProgress = null) {
 async function verifyTorrentPayload(filePath, { size, pieceLength, pieces }, onProgress = null) {
   const before = await stat(filePath);
   if (!before.isFile() || before.size !== size) fail(`Payload size does not match the torrent manifest (expected ${size} bytes, found ${before.size}).`);
-  const checksum = createHash('sha256');
   let pieceHash = createHash('sha1');
   let pieceBytes = 0;
   let pieceIndex = 0;
@@ -257,7 +256,6 @@ async function verifyTorrentPayload(filePath, { size, pieceLength, pieces }, onP
 
   for await (const chunk of createReadStream(filePath, { signal: importAbortController.signal })) {
     checkImportInterrupted();
-    checksum.update(chunk);
     readBytes += chunk.length;
     onProgress?.(readBytes, size, pieceIndex, pieces.length / 20);
     let position = 0;
@@ -282,7 +280,17 @@ async function verifyTorrentPayload(filePath, { size, pieceLength, pieces }, onP
     fail('The payload changed while it was being verified. Retry after the file has settled.');
   }
   if (pieceIndex !== pieces.length / 20 || pieceBytes !== 0) fail('The payload ended before every torrent piece could be verified.');
-  return { checksum: checksum.digest('hex'), stat: after };
+  return { checksum: '', stat: after };
+}
+
+function fileIdentity(file) {
+  return JSON.stringify([
+    Number(file?.dev) || 0,
+    Number(file?.ino) || 0,
+    Number(file?.size) || 0,
+    Number(file?.mtimeMs || 0).toFixed(3),
+    Number(file?.ctimeMs || 0).toFixed(3)
+  ]);
 }
 
 function probeVideo(filePath) {
@@ -450,9 +458,17 @@ async function discoverExternalSubtitleSources({ payloadPath: mediaPath, torrent
   return sources;
 }
 
-async function normalizeMkvForBrowser(inputPath, temporaryOutputPath, sourceMedia, onProgress = null) {
+function mp4NeedsBrowserNormalization(sourceMedia) {
+  const video = sourceMedia?.video;
+  const audio = sourceMedia?.audioTracks?.[0] || null;
+  const browserVideo = video?.codec === 'h264' && ['yuv420p', 'yuvj420p'].includes(video.pixelFormat);
+  const browserAudio = !audio || audio.codec === 'aac' && Number(audio.channels) <= 6;
+  return !browserVideo || !browserAudio;
+}
+
+async function normalizeMediaForBrowser(inputPath, temporaryOutputPath, sourceMedia, onProgress = null) {
   const executable = process.env.FFMPEG_PATH || 'ffmpeg';
-  const canCopyVideo = sourceMedia.video.codec === 'h264' && sourceMedia.video.pixelFormat === 'yuv420p';
+  const canCopyVideo = sourceMedia.video.codec === 'h264' && ['yuv420p', 'yuvj420p'].includes(sourceMedia.video.pixelFormat);
   const sourceAudio = sourceMedia.audioTracks[0] || null;
   const audioChannels = Math.max(1, Math.min(6, Number(sourceAudio?.channels) || 2));
   const canCopyAudio = sourceAudio?.codec === 'aac' && Number(sourceAudio.channels) <= 6;
@@ -470,18 +486,22 @@ async function normalizeMkvForBrowser(inputPath, temporaryOutputPath, sourceMedi
   if (sourceAudio?.language) args.push('-metadata:s:a:0', `language=${sourceAudio.language}`);
   if (sourceAudio?.title) args.push('-metadata:s:a:0', `title=${sourceAudio.title}`);
   args.push('-f', 'mp4', temporaryOutputPath);
+  let stderr = '';
   await new Promise((resolve, reject) => {
     const child = spawn(executable, [
-      '-hide_banner', '-nostdin', '-v', 'error', '-stats_period', '0.5', '-progress', 'pipe:1', '-xerror',
+      '-hide_banner', '-nostdin', '-v', 'error', '-stats_period', '0.5', '-progress', 'pipe:1',
+      // Torrents can be piece-perfect while containing malformed source packets.
+      // Discard damaged packets and let FFmpeg recover around bad E-AC-3 frames
+      // instead of aborting an otherwise playable episode at its first decode error.
+      '-fflags', '+discardcorrupt', '-err_detect', 'ignore_err', '-max_error_rate', '1.0',
       ...args.slice(4)
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     activeImportChild = child;
-    let stderr = '';
     let stdoutBuffer = '';
     let settled = false;
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(new Error('MKV conversion exceeded six hours and was stopped.'));
+      finish(new Error('Media conversion exceeded six hours and was stopped.'));
     }, 6 * 60 * 60 * 1000);
     timeout.unref();
     const finish = error => {
@@ -514,22 +534,23 @@ async function normalizeMkvForBrowser(inputPath, temporaryOutputPath, sourceMedi
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-6000); });
     child.once('error', error => finish(Object.assign(new Error(error.code === 'ENOENT'
-      ? 'ffmpeg was not found. Install ffmpeg and retry the MKV import.'
-      : 'Could not start the MKV conversion.'), { cause: error })));
+      ? 'ffmpeg was not found. Install ffmpeg and retry the torrent import.'
+      : 'Could not start media normalization.'), { cause: error })));
     child.once('close', code => {
       if (importInterrupted) { finish(Object.assign(new Error('Import cancelled by Ctrl+C.'), { code: 'IMPORT_CANCELLED' })); return; }
       if (code === 0) { finish(null); return; }
       const detail = stderr.trim().split('\n').slice(-4).join(' ').slice(-600);
-      finish(new Error(`ffmpeg could not prepare this MKV for browser playback${detail ? `: ${detail}` : '.'}`));
+      finish(new Error(`ffmpeg could not prepare this media for browser playback${detail ? `: ${detail}` : '.'}`));
     });
   });
   const converted = probeVideo(temporaryOutputPath);
-  if (Math.abs(converted.duration - sourceMedia.duration) > 2) fail('The prepared MP4 duration differs too much from the MKV source.');
+  if (Math.abs(converted.duration - sourceMedia.duration) > 2) fail('The prepared MP4 duration differs too much from its source.');
   return {
     ...converted,
     videoCopied: canCopyVideo,
     audioCopied: canCopyAudio,
     outputAudioChannels: sourceAudio ? (canCopyAudio ? sourceAudio.channels : audioChannels) : null,
+    recoverableDecodeErrors: /invalid data found|error decoding|corrupt(?:ed)? packet/i.test(stderr),
     subtitleTracks: [],
     skippedSubtitleTracks: 0
   };
@@ -666,7 +687,7 @@ function assignLocalId(database, infoHash, torrentPath = '') {
   fail('Could not assign a stable YourTube ID because of repeated ID collisions.');
 }
 
-async function installPayload(source, destination, expectedChecksum, expectedSize, verifiedSourceStat, verifiedExistingDestinationStat = null, onProgress = null) {
+async function installPayload(source, destination, expectedChecksum, expectedSize, verifiedSourceStat, verifiedExistingDestinationStat = null, onProgress = null, allowVerifiedReplacement = false) {
   if (path.resolve(source) === path.resolve(destination)) {
     const current = await stat(source);
     if (!sameFileVersion(current, verifiedSourceStat)) fail('The payload changed after verification. Retry after the file has settled.');
@@ -674,12 +695,24 @@ async function installPayload(source, destination, expectedChecksum, expectedSiz
   }
   const existing = await stat(destination).catch(() => null);
   if (existing) {
+    if (allowVerifiedReplacement && verifiedExistingDestinationStat
+      && sameFileVersion(existing, verifiedExistingDestinationStat)) {
+      if (!expectedChecksum) fail(`Cannot safely replace ${destination} without a checksum for the prepared media.`);
+      if (!sameFileVersion(await stat(source), verifiedSourceStat)) fail('The prepared media changed before installation.');
+      // The prepared output lives beside the destination. Rename atomically replaces
+      // the verified old file while leaving the torrent client's original payload intact.
+      await rename(source, destination);
+      const replaced = await stat(destination);
+      if (replaced.size !== expectedSize) fail('The replacement media size did not match the prepared output.');
+      return 'atomically replaced the previously verified, incompatible media';
+    }
     if (!existing.isFile() || existing.size !== expectedSize) {
       fail(`A different file already occupies ${destination}; it was left untouched.`);
     }
     const existingIsAlreadyVerified = sameFileVersion(existing, verifiedSourceStat)
       || sameFileVersion(existing, verifiedExistingDestinationStat);
     if (!existingIsAlreadyVerified) {
+      if (!expectedChecksum) fail(`A different or unverified file already occupies ${destination}; it was left untouched.`);
       const checked = await sha256StableFile(destination, onProgress);
       if (checked.checksum !== expectedChecksum) fail(`A different file already occupies ${destination}; it was left untouched.`);
     }
@@ -695,12 +728,12 @@ async function installPayload(source, destination, expectedChecksum, expectedSiz
     }
     return 'linked in place (same filesystem; no second media copy)';
   } catch (error) {
-    if (error.code === 'EEXIST') return installPayload(source, destination, expectedChecksum, expectedSize, verifiedSourceStat, verifiedExistingDestinationStat, onProgress);
+    if (error.code === 'EEXIST') return installPayload(source, destination, expectedChecksum, expectedSize, verifiedSourceStat, verifiedExistingDestinationStat, onProgress, allowVerifiedReplacement);
     if (error.code !== 'EXDEV' && error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
   }
 
   const temporary = `${destination}.importing-${process.pid}-${randomUUID()}.part`;
-  const copyHash = createHash('sha256');
+  const copyHash = expectedChecksum ? createHash('sha256') : null;
   let copiedBytes = 0;
   try {
     await pipeline(
@@ -708,7 +741,7 @@ async function installPayload(source, destination, expectedChecksum, expectedSiz
       new Transform({
         transform(chunk, encoding, callback) {
           checkImportInterrupted();
-          copyHash.update(chunk);
+          copyHash?.update(chunk);
           copiedBytes += chunk.length;
           onProgress?.(copiedBytes, expectedSize);
           callback(null, chunk);
@@ -718,8 +751,10 @@ async function installPayload(source, destination, expectedChecksum, expectedSiz
       { signal: importAbortController.signal }
     );
     const copiedStat = await stat(temporary);
-    const copiedChecksum = copyHash.digest('hex');
-    if (copiedStat.size !== expectedSize || copiedChecksum !== expectedChecksum) fail('The copied payload did not match the verified source; the incomplete copy was removed.');
+    const copiedChecksum = copyHash?.digest('hex') || '';
+    if (copiedStat.size !== expectedSize || expectedChecksum && copiedChecksum !== expectedChecksum) {
+      fail('The copied payload did not match the verified source; the incomplete copy was removed.');
+    }
     if (!sameFileVersion(await stat(source), verifiedSourceStat)) fail('The source media changed during installation; the incomplete copy was removed.');
     await rename(temporary, destination);
     return 'copied into the YourTube media folder (different filesystem)';
@@ -802,7 +837,7 @@ async function main() {
   if (pieces.length !== expectedPieceCount * 20) fail('Torrent piece metadata does not match the declared payload size.');
   const extension = path.extname(payloadPath).slice(1).toLowerCase();
   if (!['mp4', 'webm', 'mkv'].includes(extension)) fail('This import accepts MP4, WebM, and MKV files.');
-  const mediaExtension = extension === 'mkv' ? 'mp4' : extension;
+  let mediaExtension = extension === 'mkv' ? 'mp4' : extension;
   const manifestExtension = path.extname(selectedFile.path).slice(1).toLowerCase();
   if (manifestExtension && manifestExtension !== extension) fail(`Payload extension .${extension} does not match torrent path .${manifestExtension}.`);
 
@@ -832,6 +867,7 @@ async function main() {
   await cleanAbandonedImportParts(torrentMediaDirectory);
   await cleanAbandonedImportParts(subtitleDirectory);
   let normalizedTempPath = '';
+  let normalizedForPlayback = false;
   const temporarySubtitlePaths = [];
   let database;
   let importId = '';
@@ -844,7 +880,8 @@ async function main() {
     const id = importId;
     priorDownload = database.prepare(`SELECT status, progress, message, stage, origin,
       integrity_status AS integrityStatus, integrity_checksum AS integrityChecksum,
-      integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs
+      integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs,
+      integrity_file_identity AS integrityFileIdentity
       FROM downloads WHERE video_id = ?`).get(importId) || null;
     const registeredAt = new Date().toISOString();
     const initialVideoUrl = `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(title)}`;
@@ -905,17 +942,19 @@ async function main() {
       }
     };
 
-    reportProgress(verifiedByTorrentClient ? 'Checking acquired torrent file' : 'Verifying torrent pieces', 0, `0 B / ${formatBytes(length)}`,
-      verifiedByTorrentClient ? `${verifiedByTorrentClient} verified the selected torrent pieces. Checking a stable SHA-256 for this episode.` : 'Checking torrent piece hashes and source checksum.');
+    reportProgress(verifiedByTorrentClient ? 'Torrent pieces verified' : 'Verifying torrent pieces', verifiedByTorrentClient ? 100 : 0,
+      verifiedByTorrentClient ? `${formatBytes(length)} · verified by ${verifiedByTorrentClient}` : `0 B / ${formatBytes(length)}`,
+      verifiedByTorrentClient ? `${verifiedByTorrentClient} already verified the torrent pieces; skipping a second full-file read.` : 'Checking the torrent piece hashes in one pass.');
     let payload;
     if (verifiedByTorrentClient) {
-      payload = await sha256StableFile(payloadPath, (done, total) => {
-        reportProgress('Checking acquired torrent file', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, `${verifiedByTorrentClient} piece verification completed; computing the episode SHA-256.`);
-      });
-      if (payload.stat.size !== length) fail(`Payload size does not match the torrent manifest (expected ${length} bytes, found ${payload.stat.size}).`);
+      const verifiedStat = await stat(payloadPath);
+      if (!sameFileVersion(payloadStat, verifiedStat) || verifiedStat.size !== length) {
+        fail('The torrent client’s verified payload changed before YourTube could import it.');
+      }
+      payload = { checksum: '', stat: verifiedStat };
     } else {
       payload = await verifyTorrentPayload(payloadPath, { size: length, pieceLength, pieces }, (done, total) => {
-        reportProgress('Verifying torrent pieces', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Checking torrent piece hashes and source checksum.');
+        reportProgress('Verifying torrent pieces', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Checking the torrent piece hashes in one pass.');
       });
     }
     finishProgressLine();
@@ -940,9 +979,11 @@ async function main() {
     let localMediaPath = payloadPath;
     let localMediaPayload = payload;
     let media = sourceMedia;
-    if (extension === 'mkv') {
+    normalizedForPlayback = extension === 'mkv' || extension === 'mp4' && mp4NeedsBrowserNormalization(sourceMedia);
+    if (normalizedForPlayback) {
+      mediaExtension = 'mp4';
       normalizedTempPath = path.join(torrentMediaDirectory, `.torrent-import-${process.pid}-${randomUUID()}.mp4.part`);
-      const normalized = await normalizeMkvForBrowser(payloadPath, normalizedTempPath, sourceMedia, percent => {
+      const normalized = await normalizeMediaForBrowser(payloadPath, normalizedTempPath, sourceMedia, percent => {
         reportProgress('Preparing browser-playable MP4', percent, '', 'Remuxing supported tracks and converting only incompatible codecs.');
       });
       finishProgressLine();
@@ -966,7 +1007,7 @@ async function main() {
       }
     });
     const subtitleTracks = subtitleResult.tracks;
-    if (extension === 'mkv') finishProgressLine();
+    if (normalizedForPlayback) finishProgressLine();
     media = {
       ...media,
       normalization: {
@@ -977,50 +1018,101 @@ async function main() {
     };
     const destination = path.join(torrentMediaDirectory, `${id}.${mediaExtension}`);
     let verifiedExistingDestinationStat = null;
+    let replaceVerifiedExisting = false;
     if (path.resolve(localMediaPath) === path.resolve(destination)) {
       verifiedExistingDestinationStat = localMediaPayload.stat;
     } else {
       const existing = await stat(destination).catch(() => null);
       if (existing) {
-        if (!existing.isFile() || existing.size !== localMediaPayload.stat.size) {
-          fail(`A different file already occupies ${destination}; it was left untouched.`);
-        }
-        if (sameFileVersion(existing, localMediaPayload.stat)) {
-          verifiedExistingDestinationStat = existing;
-        } else {
-          reportProgress('Comparing existing local media', 0, 'Checking the file already stored under this ID.', 'Checking whether this imported media is already present.');
+        if (!existing.isFile()) fail(`A different file already occupies ${destination}; it was left untouched.`);
+        let existingMatchesPreparedOutput = sameFileVersion(existing, localMediaPayload.stat);
+        if (!existingMatchesPreparedOutput && localMediaPayload.checksum && existing.size === localMediaPayload.stat.size) {
+          reportProgress('Comparing existing local media', 0, 'Checking the file already stored under this ID.', 'Checking whether this prepared output is already present.');
           const checkedExisting = await sha256StableFile(destination, (done, total) => {
-            reportProgress('Comparing existing local media', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Checking whether this imported media is already present.');
+            reportProgress('Comparing existing local media', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Checking whether this prepared output is already present.');
           });
           finishProgressLine();
-          if (checkedExisting.checksum !== localMediaPayload.checksum) {
-            fail(`A different file already occupies ${destination}; it was left untouched.`);
+          existingMatchesPreparedOutput = checkedExisting.checksum === localMediaPayload.checksum;
+          if (existingMatchesPreparedOutput) verifiedExistingDestinationStat = checkedExisting.stat;
+        }
+        if (existingMatchesPreparedOutput) {
+          verifiedExistingDestinationStat = existing;
+        } else {
+          let priorIntegrityProvesExisting = false;
+          if (priorDownload?.status === 'ready'
+            && priorDownload.integrityStatus === 'torrent-verified'
+            && Number(priorDownload.integrityFileSize) === existing.size
+            && Number(priorDownload.integrityFileMtimeMs) === existing.mtimeMs
+            && priorDownload.integrityFileIdentity === fileIdentity(existing)) {
+            priorIntegrityProvesExisting = true;
+          } else if (priorDownload?.status === 'ready'
+            && ['verified', 'container-checked'].includes(priorDownload.integrityStatus)
+            && /^[a-f0-9]{64}$/i.test(String(priorDownload.integrityChecksum || ''))
+            && Number(priorDownload.integrityFileSize) === existing.size
+            && Number(priorDownload.integrityFileMtimeMs) === existing.mtimeMs) {
+            if (priorDownload.integrityFileIdentity === fileIdentity(existing)) {
+              priorIntegrityProvesExisting = true;
+            } else {
+              priorIntegrityProvesExisting = (await sha256StableFile(destination)).checksum === priorDownload.integrityChecksum;
+            }
           }
-          verifiedExistingDestinationStat = checkedExisting.stat;
+
+          if (priorIntegrityProvesExisting) {
+            verifiedExistingDestinationStat = existing;
+            replaceVerifiedExisting = normalizedForPlayback;
+          } else {
+            if (!localMediaPayload.checksum || existing.size !== localMediaPayload.stat.size) {
+              fail(`A different or unverified file already occupies ${destination}; it was left untouched.`);
+            }
+            reportProgress('Comparing existing local media', 0, 'Checking the file already stored under this ID.', 'Checking whether this imported media is already present.');
+            const checkedExisting = await sha256StableFile(destination, (done, total) => {
+              reportProgress('Comparing existing local media', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Checking whether this imported media is already present.');
+            });
+            finishProgressLine();
+            if (checkedExisting.checksum !== localMediaPayload.checksum) {
+              fail(`A different file already occupies ${destination}; it was left untouched.`);
+            }
+            verifiedExistingDestinationStat = checkedExisting.stat;
+          }
         }
       }
     }
     const now = new Date().toISOString();
     const videoUrl = `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(title)}${torrentIdentityPath ? `&torrentPath=${encodeURIComponent(torrentIdentityPath)}` : ''}`;
-    const alreadyReadyAndVerified = priorDownload?.status === 'ready'
+    const alreadyReadyAndVerified = !replaceVerifiedExisting && ((priorDownload?.status === 'ready'
       && ['verified', 'container-checked'].includes(priorDownload.integrityStatus)
       && priorDownload.integrityChecksum === localMediaPayload.checksum
       && Number(priorDownload.integrityFileSize) === localMediaPayload.stat.size
       && verifiedExistingDestinationStat?.size === localMediaPayload.stat.size
-      && Number(priorDownload.integrityFileMtimeMs) === verifiedExistingDestinationStat.mtimeMs;
+      && Number(priorDownload.integrityFileMtimeMs) === verifiedExistingDestinationStat.mtimeMs
+      || priorDownload?.status === 'ready'
+      && ['verified', 'container-checked'].includes(priorDownload.integrityStatus)
+      && /^[a-f0-9]{64}$/i.test(String(priorDownload.integrityChecksum || ''))
+      && verifiedExistingDestinationStat?.size === Number(priorDownload.integrityFileSize)
+      && Number(priorDownload.integrityFileMtimeMs) === verifiedExistingDestinationStat.mtimeMs
+      || priorDownload?.status === 'ready'
+      && priorDownload.integrityStatus === 'torrent-verified'
+      && verifiedExistingDestinationStat?.size === localMediaPayload.stat.size
+      && Number(priorDownload.integrityFileSize) === verifiedExistingDestinationStat.size
+      && Number(priorDownload.integrityFileMtimeMs) === verifiedExistingDestinationStat.mtimeMs
+      && priorDownload.integrityFileIdentity === fileIdentity(verifiedExistingDestinationStat)));
     const metadata = {
       sourceProvider: 'torrent',
       torrent: {
         infoHash, name: torrentName, path: torrentIdentityPath, fileExtension: extension, fileSizeBytes: length,
-        pieceLength, pieceCount: expectedPieceCount, payloadChecksum: payload.checksum,
+        pieceLength, pieceCount: expectedPieceCount,
+        pieceVerification: verifiedByTorrentClient || 'YourTube BitTorrent v1 piece hashes',
+        fingerprint: { scheme: 'btih-v1-file', infoHash, path: torrentIdentityPath, fileSizeBytes: length, pieceLength, pieceCount: expectedPieceCount },
+        ...(payload.checksum ? { payloadChecksum: payload.checksum } : {}),
         ...(manifest.multiFile ? { collection: { id: `torrent-${infoHash}`, title: collectionTitle, position: collectionPosition, count: collectionCount } } : {}),
         localMediaExtension: mediaExtension,
         sourceMediaInfo: sourceMedia,
         subtitleTracks,
-        ...(extension === 'mkv' ? { normalization: {
+        ...(normalizedForPlayback ? { normalization: {
           container: 'mp4',
           video: media.normalization.videoCopied ? 'copied without re-encoding' : 'transcoded to H.264',
           audio: media.normalization.audioCopied ? 'copied as AAC' : media.normalization.outputAudioChannels ? `converted to AAC ${media.normalization.outputAudioChannels}-channel` : 'no audio stream',
+          recoverableDecodeErrors: Boolean(media.normalization.recoverableDecodeErrors),
           subtitles: media.normalization.subtitleTracks,
           skippedSubtitleTracks: media.normalization.skippedSubtitleTracks
         } } : {}),
@@ -1104,15 +1196,43 @@ async function main() {
       const installMethod = await installPayload(
         localMediaPath, destination, localMediaPayload.checksum, localMediaPayload.stat.size,
         localMediaPayload.stat, verifiedExistingDestinationStat,
-        (done, total) => reportProgress('Installing prepared media', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Copying the prepared file into YourTube’s media folder.')
+        (done, total) => reportProgress('Installing prepared media', done / total * 100, `${formatBytes(done)} / ${formatBytes(total)}`, 'Copying the prepared file into YourTube’s media folder.'),
+        replaceVerifiedExisting
       );
       reportProgress('Installing prepared media', 100, `${formatBytes(localMediaPayload.stat.size)} installed`, 'Verified media installed into YourTube’s media folder.');
       finishProgressLine();
+      const installedStat = await stat(destination);
+      if (!installedStat.isFile() || installedStat.size !== localMediaPayload.stat.size) {
+        fail('The installed media size did not match the torrent-verified payload.');
+      }
+      const canTrustTorrentPieces = !normalizedForPlayback
+        && !/^(1|true|yes|on)$/i.test(String(process.env.YOURTUBE_KEEP_TRANSCRIPTION_AUDIO || 'off').trim());
+      if (!alreadyReadyAndVerified && canTrustTorrentPieces) {
+        const proofSaved = database.prepare(`UPDATE downloads SET integrity_status = 'torrent-verified', integrity_checked_at = ?,
+          integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = '',
+          updated_at = ? WHERE video_id = ? AND status = 'importing' AND origin = 'torrent-import'`)
+          .run(new Date().toISOString(), installedStat.size, installedStat.mtimeMs, fileIdentity(installedStat), new Date().toISOString(), id);
+        if (proofSaved.changes !== 1) fail('Could not bind the verified torrent pieces to the installed media file.');
+      }
       if (alreadyReadyAndVerified) {
         database.prepare(`UPDATE downloads SET status = 'ready', message = ?, progress = 0, stage = '', updated_at = ?, origin = 'torrent-import'
           WHERE video_id = ?`).run('This media file was already integrity-verified and remains ready.', new Date().toISOString(), id);
       } else {
-        reportProgress('Waiting for media integrity check', 99, '', 'Media is installed. YourTube will verify it before marking it ready.');
+        if (canTrustTorrentPieces) {
+          const readyAt = new Date().toISOString();
+          database.prepare(`UPDATE downloads SET status = 'ready', previously_downloaded = 1,
+            acquired_at = ?, expires_at = '', expiry_paused_ms = NULL, started_at = '',
+            message = ?, progress = 100, stage = 'Ready to play', updated_at = ?, origin = 'torrent-import'
+            WHERE video_id = ? AND integrity_status = 'torrent-verified' AND integrity_file_identity = ?`)
+            .run(readyAt, 'Torrent pieces verified; media is ready without a duplicate full-file scan.', readyAt, id, fileIdentity(installedStat));
+          database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
+          database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+          reportProgress('Ready to play', 100, `${formatBytes(installedStat.size)} · torrent verified`, 'Torrent-verified media is ready; no separate FFmpeg integrity decode was run.');
+        } else {
+          reportProgress('Waiting for media integrity check', 99, '', normalizedForPlayback
+            ? 'The browser-compatible MP4 output still needs YourTube’s media integrity check.'
+            : 'YourTube will prepare transcription audio before marking the file ready.');
+        }
       }
       console.log(manifest.multiFile
         ? `Imported episode ${collectionPosition + 1}/${collectionCount} into “${collectionTitle}”.`
@@ -1134,23 +1254,27 @@ async function main() {
         console.log(`Source subtitle ${index + 1}: ${track.title || track.language || 'language unspecified'} · ${displayCodec(track.codec)}`);
       }
       console.log(`Torrent payload: ${length} bytes · ${extension.toUpperCase()}`);
-      if (extension === 'mkv') {
+      if (normalizedForPlayback) {
         const normalization = media.normalization;
         const audioLabel = normalization.audioCopied ? 'AAC stream-copied' : normalization.outputAudioChannels ? `AAC ${normalization.outputAudioChannels}-channel` : 'no audio stream';
         console.log(`Prepared local media: ${localMediaPayload.stat.size} bytes · MP4 · video ${normalization.videoCopied ? 'stream-copied' : 'converted to H.264'} · audio ${audioLabel}`);
+        if (normalization.recoverableDecodeErrors) console.warn('FFmpeg skipped recoverable damaged source packets while preparing this torrent media.');
         if (normalization.subtitleTracks.length) console.log(`Subtitles extracted for playback: ${normalization.subtitleTracks.map(track => track.title || track.language || track.codec).join(', ')}`);
         if (normalization.skippedSubtitleTracks) console.log(`Subtitle tracks skipped: ${normalization.skippedSubtitleTracks} unsupported or malformed track(s)`);
       }
       console.log(`Media install: ${installMethod}`);
       console.log(`Torrent info hash: ${infoHash}`);
+      console.log(`Torrent fingerprint: BitTorrent v1 ${infoHash} · ${torrentIdentityPath || path.basename(selectedFile.path)} · ${length} bytes · ${expectedPieceCount} piece hashes`);
       console.log(verifiedByTorrentClient
-        ? `${verifiedByTorrentClient}-verified payload: ${length} bytes · SHA-256 ${payload.checksum}`
-        : `Piece verification: ${expectedPieceCount}/${expectedPieceCount} passed · SHA-256 ${payload.checksum}`);
+        ? `Piece verification: already completed by ${verifiedByTorrentClient}; YourTube skipped a duplicate payload read.`
+        : `Piece verification: ${expectedPieceCount}/${expectedPieceCount} SHA-1 piece hashes passed in one pass.`);
       if (subtitleTracks.length) console.log(`WebVTT subtitles saved: ${subtitleTracks.length} track${subtitleTracks.length === 1 ? '' : 's'} under media/torrents/subtitles/`);
-      if (extension === 'mkv') console.log(`Prepared media SHA-256: ${localMediaPayload.checksum}`);
+      if (normalizedForPlayback) console.log(`Prepared media SHA-256: ${localMediaPayload.checksum}`);
       console.log(alreadyReadyAndVerified
         ? 'This exact media file was already verified and remains ready to play.'
-        : 'YourTube will run its media integrity check before marking the file ready to play.');
+        : !normalizedForPlayback && !/^(1|true|yes|on)$/i.test(String(process.env.YOURTUBE_KEEP_TRANSCRIPTION_AUDIO || 'off').trim())
+          ? 'Torrent-verified media is ready to play; no duplicate FFmpeg decode or checksum pass was run.'
+          : 'YourTube will run the required local media processing before marking the file ready to play.');
       console.log(`Local player: http://127.0.0.1:${process.env.PORT || '4173'}/watch/${id}`);
     } catch (error) { throw error; }
   } catch (error) {

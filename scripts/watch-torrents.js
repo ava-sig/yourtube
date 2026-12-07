@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
-import { constants as fsConstants, watch } from 'node:fs';
+import { constants as fsConstants, existsSync, watch } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebTorrent from 'webtorrent';
@@ -14,18 +16,36 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const dataDirectory = path.resolve(process.env.YOURTUBE_DATA_DIR || path.join(root, 'data'));
 const mediaDirectory = path.resolve(process.env.YOURTUBE_MEDIA_DIR || path.join(dataDirectory, 'media'));
 const torrentDirectory = path.join(mediaDirectory, 'torrents');
+const mediaSearchRoots = [...new Set(String(process.env.YOURTUBE_MEDIA_SEARCH_DIRS || mediaDirectory)
+  .split(path.delimiter).map(value => value.trim()).filter(Boolean).map(value => path.resolve(value)))];
+const torrentMediaSearchDirectories = [...new Set([torrentDirectory, ...mediaSearchRoots.map(directory => path.join(directory, 'torrents'))])];
+const externalMediaStorageUnavailable = process.env.YOURTUBE_EXTERNAL_MEDIA_UNAVAILABLE === '1';
+const externalMediaVolumeRoot = String(process.env.YOURTUBE_EXTERNAL_MEDIA_VOLUME_ROOT || '').trim();
 const inboxDirectories = [torrentDirectory, path.join(torrentDirectory, 'incoming')];
-const stagingRoot = path.join(dataDirectory, 'torrent-staging');
+const stagingRoot = path.resolve(process.env.YOURTUBE_TORRENT_STAGING_DIR || path.join(dataDirectory, 'torrent-staging'));
 const acquisitionStatusPath = path.join(dataDirectory, 'torrent-acquisition-status.json');
 const processedDirectory = path.join(dataDirectory, 'torrents', 'processed');
 const failedDirectory = path.join(dataDirectory, 'torrents', 'failed');
 const collectionsDirectory = path.join(dataDirectory, 'torrents', 'collections');
 const plansDirectory = path.join(dataDirectory, 'torrents', 'plans');
+const retryRequestsDirectory = path.join(dataDirectory, 'torrents', 'retry-requests');
 const supportedVideoExtensions = new Set(['.mkv', '.mp4', '.webm']);
 const supportedSubtitleExtensions = new Set(['.ass', '.srt', '.ssa', '.vtt']);
+const MAX_ACTIVE_TORRENT_WORKERS = 2;
+const QBITTORRENT_UNAVAILABLE_RETRY_MS = 60 * 60_000;
 const retryByPath = new Map();
 const failureCounts = new Map();
 const stableFileObservations = new Map();
+const activeWorkerJobs = new Map();
+const activeInfoHashes = new Set();
+const activeTorrents = new Set();
+const activeQbittorrentHashes = new Set();
+const activeImporters = new Set();
+const activeTorrentStops = new Set();
+const acquisitionStatuses = new Map();
+const activeReconciliationHashes = new Set();
+const reconciliationRetryAt = new Map();
+const jobStorage = new AsyncLocalStorage();
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 let stopping = false;
 let client = null;
@@ -34,17 +54,28 @@ let qbittorrent = null;
 let qbittorrentStartupError = '';
 let qbittorrentReady = false;
 let qbittorrentNextProbeAt = 0;
-let activeTorrent = null;
-let activeQbittorrentHash = '';
-let activeImporter = null;
-let activeTorrentStop = null;
 let scanTimer = null;
 let inboxWatchers = [];
-let currentJob = null;
 let scanningInbox = false;
 let acquisitionStatus = { status: 'idle' };
 let acquisitionStatusWrite = Promise.resolve();
 let acquisitionStatusHeartbeat = null;
+let importerLock = Promise.resolve();
+let reconciliationTimer = null;
+let reconciliationTask = null;
+let torrentStatusDatabase = null;
+let lastReconciliationErrorAt = 0;
+let lastQBittorrentUnavailableLogAt = 0;
+
+function getCurrentJob() { return jobStorage.getStore()?.job || null; }
+function setCurrentJob(job) {
+  const store = jobStorage.getStore();
+  if (store) store.job = job;
+}
+
+const currentJob = new Proxy({}, {
+  get(_target, property) { return getCurrentJob()?.[property]; }
+});
 
 class PermanentTorrentError extends Error {
   constructor(message) { super(message); this.name = 'PermanentTorrentError'; }
@@ -79,6 +110,27 @@ function log(message) {
   console.log(`[torrent-folder] ${message}`);
 }
 
+function isQBittorrentUnavailableError(error) {
+  return error?.status == null && /Could not reach the qBittorrent Web UI|qBittorrent Web UI request timed out|fetch failed|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH/i.test(String(error?.message || error));
+}
+
+async function markQBittorrentUnavailable(error, { infoHash = '', previous = null } = {}) {
+  const now = Date.now();
+  const wasReady = qbittorrentReady;
+  qbittorrentReady = false;
+  qbittorrentNextProbeAt = now + QBITTORRENT_UNAVAILABLE_RETRY_MS;
+  if (wasReady || now - lastQBittorrentUnavailableLogAt >= QBITTORRENT_UNAVAILABLE_RETRY_MS) {
+    lastQBittorrentUnavailableLogAt = now;
+    log(`qBittorrent Web UI is unreachable; next background check in 1 hour: ${error?.message || error}`);
+  }
+  await publishAcquisitionStatus({
+    ...(previous || {}),
+    ...(infoHash ? { infoHash } : {}),
+    status: 'waiting-backend', stage: 'Waiting for qBittorrent',
+    message: error?.message || 'The qBittorrent Web UI is not reachable yet.'
+  });
+}
+
 function formatBytes(value) {
   const bytes = Math.max(0, Number(value) || 0);
   if (bytes < 1024) return `${bytes} B`;
@@ -92,9 +144,27 @@ function formatBytes(value) {
   return `${scaled.toFixed(scaled >= 10 ? 0 : 1)} ${unit}`;
 }
 
-function publishAcquisitionStatus(next = acquisitionStatus) {
-  acquisitionStatus = { ...next, backend: torrentBackend, updatedAt: new Date().toISOString() };
-  const serialized = `${JSON.stringify(acquisitionStatus)}\n`;
+function acquisitionStatusSnapshot() {
+  const jobs = [...acquisitionStatuses.values()].sort((left, right) =>
+    String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')));
+  const activeHashes = new Set([
+    ...[...activeWorkerJobs.values()].map(job => String(job.infoHash || '').toLowerCase()),
+    ...activeReconciliationHashes
+  ].filter(Boolean));
+  const activeJobs = jobs.filter(job => activeHashes.has(String(job.infoHash || '').toLowerCase()));
+  const primary = activeJobs[0] || jobs[0] || acquisitionStatus;
+  return {
+    ...primary,
+    backend: torrentBackend,
+    workerSlots: MAX_ACTIVE_TORRENT_WORKERS,
+    activeCount: activeWorkerJobs.size + activeReconciliationHashes.size,
+    activeJobs,
+    jobs
+  };
+}
+
+function writeAcquisitionStatusSnapshot() {
+  const serialized = `${JSON.stringify(acquisitionStatusSnapshot())}\n`;
   acquisitionStatusWrite = acquisitionStatusWrite.then(async () => {
     const temporaryPath = `${acquisitionStatusPath}.${process.pid}.tmp`;
     await writeFile(temporaryPath, serialized, { mode: 0o600 });
@@ -105,8 +175,21 @@ function publishAcquisitionStatus(next = acquisitionStatus) {
   return acquisitionStatusWrite;
 }
 
-function clearAcquisitionStatus() {
-  return publishAcquisitionStatus({ status: 'idle' });
+function publishAcquisitionStatus(next = acquisitionStatus) {
+  const updated = { ...next, backend: torrentBackend, updatedAt: new Date().toISOString() };
+  if (updated.infoHash) acquisitionStatuses.set(String(updated.infoHash).toLowerCase(), updated);
+  else acquisitionStatus = updated;
+  return writeAcquisitionStatusSnapshot();
+}
+
+function clearAcquisitionStatus(infoHash = '') {
+  if (infoHash) {
+    acquisitionStatuses.delete(String(infoHash).toLowerCase());
+    return writeAcquisitionStatusSnapshot();
+  }
+  acquisitionStatuses.clear();
+  acquisitionStatus = { status: 'idle', backend: torrentBackend, updatedAt: new Date().toISOString() };
+  return publishAcquisitionStatus(acquisitionStatus);
 }
 
 function collectionFile(infoHash) { return path.join(collectionsDirectory, `${infoHash}.json`); }
@@ -158,20 +241,30 @@ async function waitForCollectionStart(infoHash, collection) {
   let lastStatusAt = 0;
   while (!stopping) {
     const plan = await readTorrentPlan(infoHash, episodeCount);
+    if (plan.paused) {
+      collection.state = 'paused';
+      await writeJsonFile(collectionFile(infoHash), collection);
+      await publishAcquisitionStatus({
+        status: 'paused', stage: 'Paused by you', title: collection.title,
+        manifestName: collection.manifestName, infoHash, episodeNumber: 0,
+        episodeCount, cooldownUntil: collection.cooldownUntil,
+        message: 'This pack is paused. Other queued torrents can continue.'
+      });
+      return null;
+    }
     const remainingMs = Math.max(0, Date.parse(collection.cooldownUntil || '') - Date.now());
-    if (!plan.paused && (plan.startImmediately || remainingMs <= 0)) return plan;
-    const paused = plan.paused;
+    if (plan.startImmediately || remainingMs <= 0) return plan;
     const now = Date.now();
     if (now - lastStatusAt >= 5_000) {
       lastStatusAt = now;
-      collection.state = paused ? 'paused' : 'cooldown';
+      collection.state = 'cooldown';
       await writeJsonFile(collectionFile(infoHash), collection);
       await publishAcquisitionStatus({
-        status: paused ? 'paused' : 'cooldown',
-        stage: paused ? 'Paused by you' : 'Episode selection window',
+        status: 'cooldown',
+        stage: 'Episode selection window',
         title: collection.title, manifestName: collection.manifestName, infoHash,
         episodeNumber: 0, episodeCount, cooldownUntil: collection.cooldownUntil,
-        message: paused ? 'Resume the season pack when you are ready.' : 'Choose episodes within the first minute; all episodes are selected by default.'
+        message: 'Choose episodes within the first minute; all episodes are selected by default.'
       });
     }
     await wait(Math.min(1_000, remainingMs || 1_000));
@@ -262,7 +355,7 @@ function waitForSelectedFiles(torrent, selectedFiles, totalBytes, infoHash, getA
       torrent.off('error', onError);
       torrent.off('download', checkComplete);
       torrent.off('done', checkComplete);
-      if (activeTorrentStop === stop) activeTorrentStop = null;
+      activeTorrentStops.delete(stop);
     };
     const finish = (error, outcome = 'complete') => {
       if (settled) return;
@@ -338,7 +431,7 @@ function waitForSelectedFiles(torrent, selectedFiles, totalBytes, infoHash, getA
     torrent.on('error', onError);
     torrent.on('download', checkComplete);
     torrent.on('done', checkComplete);
-    activeTorrentStop = stop;
+    activeTorrentStops.add(stop);
     checkComplete();
   });
 }
@@ -347,7 +440,7 @@ async function waitForQBittorrentFiles(infoHash, selectedFiles, totalBytes, getE
   let lastLogAt = 0;
   let lastTrackerCheckAt = 0;
   let pausedByPlan = false;
-  activeQbittorrentHash = infoHash;
+  activeQbittorrentHashes.add(infoHash);
   while (!stopping) {
     const decision = await getEpisodeDecision?.();
     if (decision === 'paused') {
@@ -435,20 +528,25 @@ async function waitForQBittorrentFiles(infoHash, selectedFiles, totalBytes, getE
   throw Object.assign(new Error('Torrent acquisition stopped for server shutdown.'), { code: 'WORKER_STOPPED' });
 }
 
-function runImporter(args) {
-  return new Promise((resolve, reject) => {
+async function runImporter(args) {
+  const previousImport = importerLock;
+  let releaseImport;
+  importerLock = new Promise(resolve => { releaseImport = resolve; });
+  await previousImport;
+  try {
+    return await new Promise((resolve, reject) => {
     if (stopping) { reject(Object.assign(new Error('Torrent acquisition stopped.'), { code: 'WORKER_STOPPED' })); return; }
     const child = spawn(process.execPath, [path.join(root, 'scripts', 'import-torrent.js'), ...args], {
       cwd: root,
       stdio: 'inherit',
       env: process.env
     });
-    activeImporter = child;
+    activeImporters.add(child);
     let settled = false;
     const finish = (error, code) => {
       if (settled) return;
       settled = true;
-      if (activeImporter === child) activeImporter = null;
+      activeImporters.delete(child);
       if (error) reject(error);
       else if (code === 0) resolve();
       else reject(Object.assign(new Error(`Torrent media importer exited with code ${code ?? 'unknown'}.`), { code: 'IMPORT_FAILED' }));
@@ -456,7 +554,10 @@ function runImporter(args) {
     child.once('error', error => finish(error));
     child.once('close', (code, signal) => finish(signal ? new Error(`Torrent media importer ended with ${signal}.`) : null, code));
     if (stopping) child.kill('SIGINT');
-  });
+    });
+  } finally {
+    releaseImport();
+  }
 }
 
 async function writeQBittorrentOwnershipMarker(stagingDirectory, infoHash) {
@@ -472,6 +573,79 @@ async function isQBittorrentTorrentManaged(stagingDirectory, infoHash, torrent) 
     const marker = JSON.parse(await readFile(path.join(stagingDirectory, '.yourtube-torrent.json'), 'utf8'));
     return marker?.owner === 'yourtube' && marker?.infoHash === infoHash;
   } catch { return false; }
+}
+
+function getTorrentStatusDatabase() {
+  if (torrentStatusDatabase) return torrentStatusDatabase;
+  const isRepositoryDefault = path.resolve(dataDirectory) === path.resolve(root, 'data');
+  const databasePath = path.join(dataDirectory, isRepositoryDefault ? 'yourtube.runtime.sqlite' : 'yourtube.sqlite');
+  if (!existsSync(databasePath)) return null;
+  try {
+    torrentStatusDatabase = new DatabaseSync(databasePath);
+    torrentStatusDatabase.exec('PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;');
+    return torrentStatusDatabase;
+  } catch (error) {
+    torrentStatusDatabase?.close();
+    torrentStatusDatabase = null;
+    throw error;
+  }
+}
+
+function getTorrentMediaRows(infoHash) {
+  const database = getTorrentStatusDatabase();
+  if (!database) return new Map();
+  const rows = database.prepare(`SELECT t.torrent_path AS torrentPath, t.video_id AS id,
+      t.file_extension AS fileExtension, d.status AS status
+    FROM torrent_media_sources t LEFT JOIN downloads d ON d.video_id = t.video_id
+    WHERE t.info_hash = ?`).all(infoHash);
+  return new Map(rows.map(row => [row.torrentPath, row]));
+}
+
+async function findArchivedTorrentManifest(infoHash, entries, preferredName = '') {
+  const suffix = `-${infoHash}.torrent`;
+  const candidates = entries.filter(entry => entry.isFile()
+      && (entry.name === `${infoHash}.torrent` || entry.name.endsWith(suffix) || entry.name === preferredName))
+    .map(entry => path.join(processedDirectory, entry.name));
+  for (const candidate of candidates) {
+    if (await inspectTorrentInfoHash(candidate) === infoHash) return candidate;
+  }
+  return '';
+}
+
+function qbittorrentFileForEpisode(files, episode) {
+  const relative = String(episode.path || '').replaceAll('\\', '/').replace(/^\/+/, '');
+  const expectedSize = Number(episode.fileSizeBytes ?? episode.length) || 0;
+  if (!relative || !expectedSize) return null;
+  const candidates = files.filter(file => {
+    const name = String(file.name || '').replaceAll('\\', '/').replace(/^\/+/, '');
+    return (name === relative || name.endsWith(`/${relative}`)) && Number(file.size) === expectedSize;
+  });
+  if (candidates.length === 1) return candidates[0];
+  const basename = path.posix.basename(relative);
+  const basenameMatches = files.filter(file => path.posix.basename(String(file.name || '').replaceAll('\\', '/')) === basename
+    && Number(file.size) === expectedSize);
+  return basenameMatches.length === 1 ? basenameMatches[0] : null;
+}
+
+async function isTorrentEpisodeLocallyReady(episode, mediaRow) {
+  if (!mediaRow) return episode.state === 'saved';
+  if (mediaRow.status !== 'ready') return false;
+  const extension = String(mediaRow.fileExtension || path.extname(episode.path || '').slice(1)).toLowerCase();
+  const mediaExtension = extension === 'mkv' ? 'mp4' : extension;
+  for (const directory of torrentMediaSearchDirectories) {
+    const info = await stat(path.join(directory, `${mediaRow.id}.${mediaExtension}`)).catch(() => null);
+    if (info?.isFile()) return true;
+  }
+  return false;
+}
+
+async function externalMediaVolumeUnavailableNow() {
+  if (externalMediaStorageUnavailable) return true;
+  if (!externalMediaVolumeRoot || !externalMediaVolumeRoot.startsWith('/Volumes/')) return false;
+  const [volumeInfo, volumesInfo] = await Promise.all([
+    stat(externalMediaVolumeRoot).catch(() => null), stat('/Volumes').catch(() => null)
+  ]);
+  return !volumeInfo?.isDirectory() || !volumesInfo?.isDirectory() || volumeInfo.dev === volumesInfo.dev;
 }
 
 function destroyTorrent(torrent) {
@@ -583,12 +757,12 @@ async function processTorrentWithQBittorrent({ torrentPath, torrentBytes, infoHa
       const episodeFiles = [video, ...episodeSubtitles.get(video)];
       const selectedFiles = episodeFiles.map(file => ({ ...manifestFiles.get(file.path), path: file.path }));
       const episodeBytes = episodeFiles.reduce((total, file) => total + file.length, 0);
-      currentJob = {
-        ...currentJob,
+      setCurrentJob({
+        ...getCurrentJob(),
         filePath: video.path,
         episodeNumber,
         episodeCount: videos.length
-      };
+      });
       if (collection) await updateCollection(collection, current => {
         current.state = 'downloading';
         current.episodes[position].state = 'downloading';
@@ -644,15 +818,33 @@ async function processTorrentWithQBittorrent({ torrentPath, torrentBytes, infoHa
     if (!stopping) await qbittorrent.pause(infoHash).catch(() => {});
     throw error;
   } finally {
-    activeQbittorrentHash = '';
+    activeQbittorrentHashes.delete(infoHash);
   }
 
-  await qbittorrent.pause(infoHash);
-  if (managedByYourTube) await qbittorrent.remove(infoHash, true);
-  await rm(stagingDirectory, { recursive: true, force: true });
+  const acquiredFiles = await qbittorrent.getFiles(infoHash);
+  const filesWithIds = acquiredFiles.map((file, index) => ({
+    ...file, resolvedId: Number(file.index ?? file.id ?? index)
+  }));
+  const fileIds = filesWithIds.map(file => file.resolvedId);
+  const seedableIds = filesWithIds.filter(file => Number(file.progress) >= 0.999999)
+    .map(file => file.resolvedId);
+  await qbittorrent.setFilePriority(infoHash, fileIds, 0);
+  if (seedableIds.length) {
+    // Keep the verified originals in qBittorrent's save path. YourTube may
+    // remux/transcode a separate playable copy, but seeding must use the exact
+    // bytes named by the torrent manifest.
+    await qbittorrent.setFilePriority(infoHash, seedableIds, 1);
+    await qbittorrent.setUploadLimit(infoHash, 0);
+    await qbittorrent.resume(infoHash);
+    log(`Completed acquisition; keeping ${seedableIds.length} verified torrent files in qBittorrent for seeding from ${stagingDirectory}.`);
+  } else {
+    await qbittorrent.pause(infoHash);
+    log(`Completed acquisition, but qBittorrent reported no complete payload files to seed; retained ${stagingDirectory}.`);
+  }
   if (collection) await updateCollection(collection, current => {
     current.state = 'complete';
     current.completedCount = completedCount;
+    current.seedState = seedableIds.length ? 'seeding' : 'retained';
     current.episodes.forEach(episode => {
       if (episode.state !== 'saved') episode.state = 'excluded';
     });
@@ -702,7 +894,7 @@ async function processTorrentFile(torrentPath) {
       infoHash, title: collectionTitle, torrentName: manifest.torrentName,
       manifestName: path.basename(torrentPath),
       createdAt: previousCollection?.createdAt || new Date().toISOString(),
-      state: 'cooldown',
+      state: 'cooldown', removedAt: '',
       cooldownUntil: previousCollection?.cooldownUntil || new Date(Date.now() + 60_000).toISOString(),
       episodes: videos.map((video, index) => {
         const previous = previousEpisodes.get(video.path);
@@ -713,7 +905,7 @@ async function processTorrentFile(torrentPath) {
         };
       })
     };
-    if (!await readJsonFile(planFile(infoHash))) {
+    if (!await readJsonFile(planFile(infoHash)) || previousCollection?.removedAt) {
       const numbers = allEpisodeNumbers(videos.length);
       await writeJsonFile(planFile(infoHash), {
         infoHash, includedEpisodes: numbers, episodeOrder: numbers,
@@ -722,7 +914,7 @@ async function processTorrentFile(torrentPath) {
     }
     await writeJsonFile(collectionFile(infoHash), collection);
   }
-  currentJob = { torrentPath, infoHash, title: collectionTitle || manifest.torrentName, manifestName: path.basename(torrentPath) };
+  setCurrentJob({ torrentPath, infoHash, title: collectionTitle || manifest.torrentName, manifestName: path.basename(torrentPath) });
   if (collection) {
     await publishAcquisitionStatus({
       status: 'cooldown', stage: 'Episode selection window', title: currentJob.title,
@@ -733,8 +925,12 @@ async function processTorrentFile(torrentPath) {
       peerCount: 0, seeds: 0, leechers: 0,
       message: 'Choose episodes within the first minute; all episodes are selected by default.'
     });
-    await waitForCollectionStart(infoHash, collection);
-    const plan = await readTorrentPlan(infoHash, videos.length);
+    const plan = await waitForCollectionStart(infoHash, collection);
+    if (!plan) {
+      retryByPath.set(torrentPath, Date.now() + 5_000);
+      setCurrentJob(null);
+      return;
+    }
     await updateCollection(collection, current => {
       current.state = 'downloading';
       current.includedEpisodes = plan.includedEpisodes;
@@ -754,7 +950,7 @@ async function processTorrentFile(torrentPath) {
   log(`Acquiring ${manifest.multiFile ? `${videos.length} videos from` : ''} “${currentJob.title}” (${infoHash}).`);
   if (torrentBackend === 'qbittorrent') {
     if (!qbittorrent) {
-      currentJob = null;
+      setCurrentJob(null);
       throw new Error(qbittorrentStartupError || 'qBittorrent Web UI is not configured.');
     }
     let imported = false;
@@ -766,8 +962,8 @@ async function processTorrentFile(torrentPath) {
       imported = true;
     } finally {
       if (!stopping) {
-        currentJob = null;
-        if (imported) await clearAcquisitionStatus();
+        setCurrentJob(null);
+        if (imported) await clearAcquisitionStatus(infoHash);
       }
     }
     return;
@@ -783,7 +979,7 @@ async function processTorrentFile(torrentPath) {
       downloadLimit: -1,
       uploadLimit: 0
     });
-    activeTorrent = torrent;
+    activeTorrents.add(torrent);
     torrent.on('warning', error => {
       const message = String(error.message || error);
       if (/not on (?:the )?whitelist/i.test(message)) {
@@ -837,7 +1033,7 @@ async function processTorrentFile(torrentPath) {
       const episodeFiles = [video, ...episodeSubtitles.get(video)];
       const selectedFiles = episodeFiles.map(file => selected.get(file.path));
       const episodeBytes = episodeFiles.reduce((total, file) => total + file.length, 0);
-      currentJob = { ...currentJob, filePath: video.path, episodeNumber, episodeCount: videos.length };
+      setCurrentJob({ ...getCurrentJob(), filePath: video.path, episodeNumber, episodeCount: videos.length });
       if (collection) await updateCollection(collection, current => {
         current.state = 'downloading';
         current.episodes[position].state = 'downloading';
@@ -893,9 +1089,9 @@ async function processTorrentFile(torrentPath) {
     }
 
     await destroyTorrent(torrent);
-    if (activeTorrent === torrent) activeTorrent = null;
-    currentJob = null;
-    await clearAcquisitionStatus();
+    activeTorrents.delete(torrent);
+    setCurrentJob(null);
+    await clearAcquisitionStatus(infoHash);
     await rm(stagingDirectory, { recursive: true, force: true });
     if (collection) await updateCollection(collection, current => {
       current.state = 'complete';
@@ -909,12 +1105,205 @@ async function processTorrentFile(torrentPath) {
     retryByPath.delete(torrentPath);
     stableFileObservations.delete(torrentPath);
   } finally {
-    if (torrent && activeTorrent === torrent) {
+    if (torrent && activeTorrents.has(torrent)) {
       await destroyTorrent(torrent);
-      activeTorrent = null;
+      activeTorrents.delete(torrent);
     }
-    if (!stopping) currentJob = null;
+    if (!stopping) setCurrentJob(null);
   }
+}
+
+function torrentPayloadState(progress, priority, torrent) {
+  if (progress >= 0.999999) return 'complete';
+  if (Number(priority) === 0) return 'unselected';
+  const state = String(torrent.state || '');
+  if (/paused/i.test(state)) return 'paused';
+  if (/stalled/i.test(state)) return 'stalled';
+  if (/downloading|forced|metaDL|checkingDL|allocating|moving/i.test(state) || Number(torrent.dlspeed) > 0) return 'downloading';
+  return 'queued';
+}
+
+function torrentPayloadPackState(percent, torrent) {
+  if (percent >= 99.999) return 'complete';
+  const state = String(torrent.state || '');
+  if (/paused/i.test(state)) return 'paused';
+  if (/stalled/i.test(state)) return 'stalled';
+  if (/downloading|forced|metaDL|checkingDL|allocating|moving/i.test(state) || Number(torrent.dlspeed) > 0) return 'downloading';
+  return 'queued';
+}
+
+async function reconcileManagedQBittorrentCollections() {
+  if (reconciliationTask || stopping || torrentBackend !== 'qbittorrent' || !qbittorrent || !qbittorrentReady) return reconciliationTask;
+  reconciliationTask = (async () => {
+    const externalVolumeUnavailable = await externalMediaVolumeUnavailableNow();
+    const [collectionEntries, processedEntries] = await Promise.all([
+      readdir(collectionsDirectory, { withFileTypes: true }).catch(() => []),
+      readdir(processedDirectory, { withFileTypes: true }).catch(() => [])
+    ]);
+    for (const entry of collectionEntries) {
+      if (stopping || (torrentBackend === 'qbittorrent' && !qbittorrentReady)) break;
+      if (!entry.isFile() || !/^[a-f0-9]{40}\.json$/i.test(entry.name)) continue;
+      const infoHash = entry.name.slice(0, 40).toLowerCase();
+      if (activeInfoHashes.has(infoHash) || activeQbittorrentHashes.has(infoHash)) continue;
+      const retryAt = reconciliationRetryAt.get(infoHash) || 0;
+      if (Date.now() < retryAt) continue;
+
+      try {
+        const collection = await readJsonFile(path.join(collectionsDirectory, entry.name));
+        if (!collection || collection.infoHash !== infoHash || collection.removedAt || !Array.isArray(collection.episodes)) continue;
+        const stagingDirectory = path.join(stagingRoot, infoHash);
+        const [torrent] = await qbittorrent.listTorrents(infoHash);
+        if (!await isQBittorrentTorrentManaged(stagingDirectory, infoHash, torrent)) continue;
+        const qbtFiles = await qbittorrent.getFiles(infoHash);
+        const mediaRows = getTorrentMediaRows(infoHash);
+        let changed = false;
+        let bytesDone = 0;
+        let bytesTotal = 0;
+        const completedEpisodes = [];
+
+        for (const episode of collection.episodes) {
+          const expectedSize = Number(episode.fileSizeBytes) || 0;
+          const qbtFile = qbittorrentFileForEpisode(qbtFiles, episode);
+          if (!qbtFile || !expectedSize) continue;
+          const fraction = Math.max(0, Math.min(1, Number(qbtFile.progress) || 0));
+          const progress = Math.round(fraction * 1000) / 10;
+          const state = torrentPayloadState(fraction, qbtFile.priority, torrent);
+          const priorProgress = Number(episode.torrentPayloadProgress);
+          const priorState = String(episode.torrentPayloadState || '');
+          if (!Number.isFinite(priorProgress) || Math.abs(priorProgress - progress) >= 0.1 || priorState !== state
+            || Number(episode.torrentPayloadPriority) !== Number(qbtFile.priority)) changed = true;
+          episode.torrentPayloadProgress = progress;
+          episode.torrentPayloadState = state;
+          episode.torrentPayloadPriority = Number(qbtFile.priority);
+          bytesDone += Math.floor(fraction * expectedSize);
+          bytesTotal += expectedSize;
+
+          if (state === 'downloading' && priorState !== 'downloading') {
+            log(`Observed qBittorrent downloading ${episode.path} outside the YourTube acquisition worker (${progress.toFixed(1)}%).`);
+          } else if (state === 'complete' && priorState !== 'complete') {
+            log(`qBittorrent completed the torrent payload for ${episode.path}.`);
+          }
+
+          const mediaRow = mediaRows.get(episode.path);
+          const locallyReady = await isTorrentEpisodeLocallyReady(episode, mediaRow);
+          const previouslyImported = mediaRow?.status === 'ready' || episode.state === 'saved';
+          if (locallyReady && episode.state !== 'saved') {
+            episode.state = 'saved';
+            changed = true;
+          } else if (fraction >= 0.999999 && !locallyReady
+            && !(externalVolumeUnavailable && previouslyImported)
+            && (episode.state !== 'excluded' || Number(qbtFile.priority) > 0)) {
+            completedEpisodes.push({ episode, qbtFile });
+          }
+        }
+
+        const payloadProgress = bytesTotal ? Math.round(bytesDone / bytesTotal * 1000) / 10 : 0;
+        const payloadState = torrentPayloadPackState(payloadProgress, torrent);
+        if (Math.abs((Number(collection.torrentPayloadProgress) || 0) - payloadProgress) >= 0.1
+          || collection.torrentPayloadState !== payloadState
+          || collection.torrentPayloadClientState !== String(torrent.state || '')) changed = true;
+        collection.torrentPayloadProgress = payloadProgress;
+        collection.torrentPayloadState = payloadState;
+        collection.torrentPayloadClientState = String(torrent.state || '');
+        collection.torrentPayloadBytesDone = bytesDone;
+        collection.torrentPayloadBytesTotal = bytesTotal;
+        collection.torrentPayloadUpdatedAt = new Date().toISOString();
+        if (changed) await writeJsonFile(collectionFile(infoHash), collection);
+
+        if (!completedEpisodes.length) continue;
+        const torrentPath = await findArchivedTorrentManifest(infoHash, processedEntries, collection.manifestName);
+        if (!torrentPath) {
+          throw new Error(`Completed torrent payloads are waiting for their archived manifest (${infoHash.slice(0, 10)}).`);
+        }
+        const torrentBytes = await readFile(torrentPath);
+        const parsed = parseBencode(torrentBytes);
+        const manifest = torrentFileList(parsed.info);
+        const videos = manifest.files.filter(file => supportedVideoExtensions.has(path.extname(file.path).toLowerCase()));
+        const subtitleFiles = manifest.files.filter(file => supportedSubtitleExtensions.has(path.extname(file.path).toLowerCase()));
+        const collectionTitle = collection.title || manifest.torrentName;
+        const savePath = path.resolve(torrent.save_path || stagingDirectory);
+        let manifestEpisodesImported = false;
+
+        for (const { episode } of completedEpisodes) {
+          if (stopping) break;
+          const retryKey = `${infoHash}:${episode.path}`;
+          if (Date.now() < (reconciliationRetryAt.get(retryKey) || 0)) continue;
+          const video = videos.find(file => file.path === episode.path);
+          if (!video || video.length !== Number(episode.fileSizeBytes)) continue;
+          const previousEpisodeState = episode.state;
+          const position = Number(episode.number) - 1;
+          if (!Number.isInteger(position) || position < 0 || position >= videos.length) continue;
+          const activeSubtitlePaths = [];
+          for (const subtitle of subtitlesForVideo(video, subtitleFiles)) {
+            const subtitleFile = qbittorrentFileForEpisode(qbtFiles, subtitle);
+            if (!subtitleFile || Number(subtitleFile.progress) < 0.999999) continue;
+            const subtitlePath = await findDownloadedFile(savePath, subtitle.path, subtitle.length, manifest.torrentName).catch(() => '');
+            if (subtitlePath) activeSubtitlePaths.push(subtitlePath);
+          }
+          const stagedVideo = await findDownloadedFile(savePath, video.path, video.length, manifest.torrentName);
+          const importerArgs = [torrentPath, stagedVideo, '--torrent-path', video.path, '--verified-by-qbittorrent'];
+          for (const subtitlePath of activeSubtitlePaths) importerArgs.push('--subtitle', subtitlePath);
+          if (manifest.multiFile && videos.length > 1) importerArgs.push(
+            '--collection-title', collectionTitle,
+            '--collection-position', String(position),
+            '--collection-count', String(videos.length)
+          );
+
+          activeReconciliationHashes.add(infoHash);
+          episode.state = 'verifying';
+          collection.updatedAt = new Date().toISOString();
+          await writeJsonFile(collectionFile(infoHash), collection);
+          await publishAcquisitionStatus({
+            status: 'importing', stage: 'Importing completed qBittorrent file',
+            title: collectionTitle, manifestName: path.basename(torrentPath), infoHash,
+            filePath: video.path, episodeNumber: episode.number, episodeCount: videos.length,
+            bytesDone: video.length, totalBytes: video.length, percent: 100,
+            downloadSpeed: 0, uploadSpeed: 0, peerCount: 0, seeds: 0, leechers: 0,
+            message: 'qBittorrent completed this file; YourTube is adding it to the local library.'
+          });
+          try {
+            log(`Reconciling completed qBittorrent file into the local library: ${video.path}`);
+            await runImporter(importerArgs);
+            episode.state = 'saved';
+            delete episode.torrentPayloadError;
+            collection.completedCount = collection.episodes.filter(item => item.state === 'saved').length;
+            collection.updatedAt = new Date().toISOString();
+            await writeJsonFile(collectionFile(infoHash), collection);
+            reconciliationRetryAt.delete(retryKey);
+            manifestEpisodesImported = true;
+            log(`Reconciled ${video.path}; it is now available in the local library.`);
+          } catch (error) {
+            episode.state = previousEpisodeState || 'excluded';
+            episode.torrentPayloadError = error.message || String(error);
+            collection.updatedAt = new Date().toISOString();
+            await writeJsonFile(collectionFile(infoHash), collection);
+            reconciliationRetryAt.set(retryKey, Date.now() + 30_000);
+            throw error;
+          } finally {
+            activeReconciliationHashes.delete(infoHash);
+            await clearAcquisitionStatus(infoHash);
+          }
+        }
+        if (manifestEpisodesImported) {
+          collection.completedCount = collection.episodes.filter(item => item.state === 'saved').length;
+          collection.updatedAt = new Date().toISOString();
+          await writeJsonFile(collectionFile(infoHash), collection);
+        }
+        reconciliationRetryAt.delete(infoHash);
+      } catch (error) {
+        if (qbittorrentReady && isQBittorrentUnavailableError(error)) {
+          await markQBittorrentUnavailable(error, { infoHash, previous: acquisitionStatuses.get(infoHash) || null });
+          break;
+        }
+        reconciliationRetryAt.set(infoHash, Date.now() + 30_000);
+        if (!stopping && Date.now() - lastReconciliationErrorAt >= 30_000) {
+          lastReconciliationErrorAt = Date.now();
+          console.warn(`[torrent-folder] Managed torrent reconciliation will retry: ${error.message || error}`);
+        }
+      }
+    }
+  })().finally(() => { reconciliationTask = null; });
+  return reconciliationTask;
 }
 
 async function listTorrentFiles() {
@@ -933,27 +1322,122 @@ async function listTorrentFiles() {
     .sort((left, right) => left.mtimeMs - right.mtimeMs || collator.compare(left.path, right.path));
 }
 
-async function scanInbox() {
-  if (stopping || currentJob || scanningInbox) return;
-  if (torrentBackend === 'qbittorrent') {
-    if (!qbittorrent) return;
-    if (!qbittorrentReady) {
-      if (Date.now() < qbittorrentNextProbeAt) return;
-      qbittorrentNextProbeAt = Date.now() + 30_000;
-      try {
-        const version = await qbittorrent.apiVersion();
-        qbittorrentReady = true;
-        log(`Connected to qBittorrent ${version}; tracker identity is provided by qBittorrent.`);
-      } catch (error) {
-        console.warn(`[torrent-folder] qBittorrent Web UI is not reachable yet: ${error.message || error}`);
-        return;
+async function inspectTorrentInfoHash(torrentPath) {
+  try {
+    const bytes = await readFile(torrentPath);
+    const parsed = parseBencode(bytes);
+    return createHash('sha1').update(bytes.subarray(parsed.infoStart, parsed.infoEnd)).digest('hex');
+  } catch { return ''; }
+}
+
+function scheduleTorrentFile(file, infoHash) {
+  const initialJob = {
+    torrentPath: file.path,
+    infoHash,
+    title: path.basename(file.path, path.extname(file.path)),
+    manifestName: path.basename(file.path)
+  };
+  const task = jobStorage.run({ job: initialJob }, async () => {
+    try {
+      await processTorrentFile(file.path);
+    } catch (error) {
+      if (stopping || error.code === 'WORKER_STOPPED') return;
+      const job = getCurrentJob();
+      const jobInfoHash = String(job?.infoHash || infoHash || '').toLowerCase();
+      const previous = (jobInfoHash && acquisitionStatuses.get(jobInfoHash)) || acquisitionStatus;
+      if (error instanceof TrackerClientRejectedError) {
+        const delayMs = 6 * 60 * 60_000;
+        retryByPath.set(file.path, Date.now() + delayMs);
+        await publishAcquisitionStatus({ ...previous, ...(jobInfoHash ? { infoHash: jobInfoHash } : {}), status: 'retrying', stage: 'Waiting for an allowed torrent client', message: error.message, retryAt: new Date(Date.now() + delayMs).toISOString() });
+        console.error(`[torrent-folder] ${path.basename(file.path)} is waiting for an allowed torrent client; retrying in 6 hours: ${error.message}`);
+      } else if (error instanceof PermanentTorrentError) {
+        await publishAcquisitionStatus({ ...previous, ...(jobInfoHash ? { infoHash: jobInfoHash } : {}), status: 'error', stage: 'Torrent rejected', message: error.message });
+        console.error(`[torrent-folder] Rejected ${path.basename(file.path)}: ${error.message}`);
+        try { await archiveTorrent(file.path, failedDirectory, 'Moved invalid torrent to failed'); }
+        catch (archiveError) { console.error('[torrent-folder] Could not archive rejected torrent:', archiveError.message || archiveError); }
+        failureCounts.delete(file.path);
+        retryByPath.delete(file.path);
+        stableFileObservations.delete(file.path);
+      } else if (torrentBackend === 'qbittorrent' && isQBittorrentUnavailableError(error)) {
+        const retryAt = Date.now() + QBITTORRENT_UNAVAILABLE_RETRY_MS;
+        retryByPath.set(file.path, retryAt);
+        await markQBittorrentUnavailable(error, { infoHash: jobInfoHash, previous });
+      } else {
+        const count = (failureCounts.get(file.path) || 0) + 1;
+        const delayMs = Math.min(15 * 60_000, 5_000 * 2 ** Math.min(8, count - 1));
+        retryByPath.set(file.path, Date.now() + delayMs);
+        await publishAcquisitionStatus({ ...previous, ...(jobInfoHash ? { infoHash: jobInfoHash } : {}), status: 'retrying', stage: 'Retry scheduled', message: error.message, retryAt: new Date(Date.now() + delayMs).toISOString() });
+        console.error(`[torrent-folder] ${path.basename(file.path)} paused after an acquisition error; retrying in ${Math.ceil(delayMs / 1000)}s: ${error.message || error}`);
       }
     }
-  }
+  });
+  activeWorkerJobs.set(file.path, { infoHash, promise: task });
+  if (infoHash) activeInfoHashes.add(infoHash);
+  void task.finally(() => {
+    activeWorkerJobs.delete(file.path);
+    if (infoHash) activeInfoHashes.delete(infoHash);
+    void writeAcquisitionStatusSnapshot();
+    void scanInbox();
+  });
+}
+
+async function scanInbox() {
+  if (stopping || scanningInbox || activeWorkerJobs.size >= MAX_ACTIVE_TORRENT_WORKERS) return;
   scanningInbox = true;
   try {
+    const retryRequests = await readdir(retryRequestsDirectory, { withFileTypes: true }).catch(() => []);
+    for (const entry of retryRequests) {
+      if (stopping) return;
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const requestPath = path.join(retryRequestsDirectory, entry.name);
+      let retryRequest;
+      try { retryRequest = JSON.parse(await readFile(requestPath, 'utf8')); } catch {
+        await unlink(requestPath).catch(() => {});
+        continue;
+      }
+      const infoHash = String(retryRequest.infoHash || '').toLowerCase();
+      if (!/^[a-f0-9]{40}$/.test(infoHash)) {
+        await unlink(requestPath).catch(() => {});
+        continue;
+      }
+      if (activeInfoHashes.has(infoHash) || activeReconciliationHashes.has(infoHash)) continue;
+      const matchingFiles = [];
+      for (const file of await listTorrentFiles()) {
+        if (await inspectTorrentInfoHash(file.path) === infoHash) matchingFiles.push(file);
+      }
+      if (!matchingFiles.length) {
+        await unlink(requestPath).catch(() => {});
+        continue;
+      }
+      for (const file of matchingFiles) {
+        retryByPath.delete(file.path);
+        failureCounts.delete(file.path);
+        reconciliationRetryAt.delete(infoHash);
+      }
+      await unlink(requestPath).catch(() => {});
+      log(`Manual retry released ${matchingFiles.length} queued manifest${matchingFiles.length === 1 ? '' : 's'} for ${infoHash.slice(0, 10)}.`);
+    }
+
+    if (torrentBackend === 'qbittorrent') {
+      if (!qbittorrent) return;
+      if (!qbittorrentReady) {
+        if (Date.now() < qbittorrentNextProbeAt) return;
+        qbittorrentNextProbeAt = Date.now() + QBITTORRENT_UNAVAILABLE_RETRY_MS;
+        try {
+          const version = await qbittorrent.apiVersion();
+          qbittorrentReady = true;
+          log(`Connected to qBittorrent ${version}; tracker identity is provided by qBittorrent.`);
+          if (acquisitionStatus.status === 'waiting-backend') await publishAcquisitionStatus({ status: 'idle' });
+        } catch (error) {
+          await markQBittorrentUnavailable(error);
+          return;
+        }
+      }
+    }
+    if (stopping || activeWorkerJobs.size >= MAX_ACTIVE_TORRENT_WORKERS) return;
     for (const file of await listTorrentFiles()) {
       if (stopping) return;
+      if (activeWorkerJobs.has(file.path) || activeWorkerJobs.size >= MAX_ACTIVE_TORRENT_WORKERS) continue;
       const eligibleAt = retryByPath.get(file.path) || 0;
       if (Date.now() < eligibleAt) continue;
       const observed = stableFileObservations.get(file.path);
@@ -962,34 +1446,9 @@ async function scanInbox() {
         continue;
       }
       if (Date.now() - observed.firstSeenAt < 2_000) continue;
-      try {
-        await processTorrentFile(file.path);
-      } catch (error) {
-        if (stopping || error.code === 'WORKER_STOPPED') return;
-        if (error instanceof TrackerClientRejectedError) {
-          const delayMs = 6 * 60 * 60_000;
-          retryByPath.set(file.path, Date.now() + delayMs);
-          await publishAcquisitionStatus({ ...acquisitionStatus, status: 'retrying', stage: 'Waiting for an allowed torrent client', message: error.message, retryAt: new Date(Date.now() + delayMs).toISOString() });
-          console.error(`[torrent-folder] ${path.basename(file.path)} is waiting for an allowed torrent client; retrying in 6 hours: ${error.message}`);
-          return;
-        }
-        if (error instanceof PermanentTorrentError) {
-          await publishAcquisitionStatus({ ...acquisitionStatus, status: 'error', stage: 'Torrent rejected', message: error.message });
-          console.error(`[torrent-folder] Rejected ${path.basename(file.path)}: ${error.message}`);
-          try { await archiveTorrent(file.path, failedDirectory, 'Moved invalid torrent to failed'); }
-          catch (archiveError) { console.error('[torrent-folder] Could not archive rejected torrent:', archiveError.message || archiveError); }
-          failureCounts.delete(file.path);
-          retryByPath.delete(file.path);
-          stableFileObservations.delete(file.path);
-        } else {
-          const count = (failureCounts.get(file.path) || 0) + 1;
-          const delayMs = Math.min(15 * 60_000, 5_000 * 2 ** Math.min(8, count - 1));
-          retryByPath.set(file.path, Date.now() + delayMs);
-          await publishAcquisitionStatus({ ...acquisitionStatus, status: 'retrying', stage: 'Retry scheduled', message: error.message, retryAt: new Date(Date.now() + delayMs).toISOString() });
-          console.error(`[torrent-folder] ${path.basename(file.path)} paused after an acquisition error; retrying in ${Math.ceil(delayMs / 1000)}s: ${error.message || error}`);
-        }
-        return;
-      }
+      const infoHash = await inspectTorrentInfoHash(file.path);
+      if (infoHash && (activeInfoHashes.has(infoHash) || activeReconciliationHashes.has(infoHash))) continue;
+      scheduleTorrentFile(file, infoHash);
     }
   } finally {
     scanningInbox = false;
@@ -1000,33 +1459,43 @@ async function stopWorker(signal) {
   if (stopping) return;
   stopping = true;
   clearInterval(acquisitionStatusHeartbeat);
-  await publishAcquisitionStatus({ ...acquisitionStatus, status: 'stopped', stage: 'Pausing for server shutdown', message: 'Partial torrent data is retained for resume.' });
+  clearInterval(reconciliationTimer);
+  reconciliationTimer = null;
+  await publishAcquisitionStatus({ ...acquisitionStatus, status: 'stopped', stage: 'Pausing active acquisition', message: 'Partial downloads remain staged for resume; completed qBittorrent torrents remain available for seeding.' });
   clearInterval(scanTimer);
   for (const watcher of inboxWatchers) watcher.close();
   inboxWatchers = [];
-  activeTorrentStop?.();
-  if (activeImporter && activeImporter.exitCode === null && activeImporter.signalCode === null) {
-    try { activeImporter.kill('SIGINT'); } catch {}
-    await new Promise(resolve => activeImporter?.once('close', resolve) || resolve());
+  for (const stop of activeTorrentStops) stop();
+  const importers = [...activeImporters];
+  for (const importer of importers) {
+    if (importer.exitCode !== null || importer.signalCode !== null) continue;
+    try { importer.kill('SIGINT'); } catch {}
   }
-  if (activeQbittorrentHash && qbittorrent) {
-    await qbittorrent.pause(activeQbittorrentHash).catch(error => {
-      console.warn('[torrent-folder] Could not pause qBittorrent before shutdown:', error.message || error);
-    });
-  }
-  if (activeTorrent) {
-    await destroyTorrent(activeTorrent);
-    activeTorrent = null;
-  }
+  if (importers.length) await Promise.all(importers.map(importer => importer.exitCode !== null || importer.signalCode !== null
+    ? Promise.resolve() : new Promise(resolve => importer.once('close', resolve))));
+  if (qbittorrent) await Promise.all([...activeQbittorrentHashes].map(infoHash =>
+    qbittorrent.pause(infoHash).catch(error => {
+      console.warn(`[torrent-folder] Could not pause qBittorrent ${infoHash.slice(0, 10)} before shutdown:`, error.message || error);
+    })));
+  await Promise.all([...activeTorrents].map(async torrent => {
+    await destroyTorrent(torrent);
+    activeTorrents.delete(torrent);
+  }));
+  activeTorrents.clear();
   if (client) await new Promise(resolve => client.destroy(() => resolve()));
-  log(`Stopped on ${signal}; partial torrent files remain staged for resume.`);
+  await Promise.all([...activeWorkerJobs.values()].map(job => job.promise.catch(() => {})));
+  await reconciliationTask?.catch(() => {});
+  torrentStatusDatabase?.close();
+  torrentStatusDatabase = null;
+  log(`Stopped on ${signal}; partial files remain staged for resume and completed qBittorrent torrents remain available for seeding.`);
   process.exitCode = signal === 'SIGINT' ? 130 : 143;
 }
 
 async function main() {
   await Promise.all([mkdir(torrentDirectory, { recursive: true }), mkdir(stagingRoot, { recursive: true }),
     mkdir(processedDirectory, { recursive: true }), mkdir(failedDirectory, { recursive: true }),
-    mkdir(collectionsDirectory, { recursive: true }), mkdir(plansDirectory, { recursive: true })]);
+    mkdir(collectionsDirectory, { recursive: true }), mkdir(plansDirectory, { recursive: true }),
+    mkdir(retryRequestsDirectory, { recursive: true })]);
   let torrentSettings;
   try {
     torrentSettings = await loadTorrentClientSettings();
@@ -1049,8 +1518,7 @@ async function main() {
         if (!qbittorrent && /URL, username, and password/.test(error.message || '')) {
           qbittorrentStartupError = error.message;
         } else if (qbittorrent) {
-          qbittorrentNextProbeAt = Date.now() + 30_000;
-          console.warn(`[torrent-folder] qBittorrent Web UI is not reachable yet: ${error.message || error}`);
+          await markQBittorrentUnavailable(error);
         } else {
           qbittorrentStartupError = error.message || String(error);
         }
@@ -1059,6 +1527,7 @@ async function main() {
     if (qbittorrentStartupError) {
       console.error(`[torrent-folder] qBittorrent backend is not ready: ${qbittorrentStartupError}`);
       console.error(`[torrent-folder] Configure ${torrentSettings?.path || path.join(dataDirectory, 'torrent-client.json')} or set YOURTUBE_QBITTORRENT_* environment variables.`);
+      await publishAcquisitionStatus({ status: 'waiting-backend', stage: 'Waiting for qBittorrent', message: qbittorrentStartupError });
     }
   } else {
     torrentBackend = 'qbittorrent';
@@ -1076,16 +1545,31 @@ async function main() {
     }
   }
   scanTimer = setInterval(() => { void scanInbox(); }, 5_000);
+  reconciliationTimer = setInterval(() => { void reconcileManagedQBittorrentCollections(); }, 15_000);
+  reconciliationTimer.unref?.();
   log(`Watching ${inboxDirectories.join(' and ')}. Add a .torrent file to queue it.`);
+  if (externalMediaStorageUnavailable) {
+    log('External media storage is unavailable; previously imported episodes are protected until it reconnects, while new completed episodes can still be imported locally.');
+  }
   log(torrentBackend === 'qbittorrent'
-    ? 'Using the qBittorrent Web API with no YourTube per-torrent upload cap; qBittorrent global transfer limits still apply.'
-    : 'Using WebTorrent; trackers that require an allowlisted client need the qBittorrent backend.');
-  await clearAcquisitionStatus();
+    ? 'Using the qBittorrent Web API with no YourTube per-torrent upload cap; completed originals stay in qBittorrent for seeding, subject to qBittorrent global transfer limits.'
+    : 'Using WebTorrent in download-only mode; completed payloads are not seeded. Configure qBittorrent to retain and seed completed torrents.');
+  if (torrentBackend === 'qbittorrent' && !qbittorrentReady) {
+    await publishAcquisitionStatus({
+      status: 'waiting-backend', stage: 'Waiting for qBittorrent',
+      message: qbittorrentStartupError || 'The qBittorrent Web UI is not reachable yet.'
+    });
+  } else await clearAcquisitionStatus();
   acquisitionStatusHeartbeat = setInterval(() => {
-    if (acquisitionStatus.status !== 'idle' && !stopping) void publishAcquisitionStatus({ ...acquisitionStatus });
+    if (stopping) return;
+    void writeAcquisitionStatusSnapshot();
   }, 5_000);
   acquisitionStatusHeartbeat.unref?.();
-  log('Torrent videos are imported one at a time and published under media/torrents after the normal integrity check.');
+  log(`Up to ${MAX_ACTIVE_TORRENT_WORKERS} torrent collections can acquire concurrently; episodes within each pack are imported one at a time and published under media/torrents after the normal integrity check.`);
+  if (torrentBackend === 'qbittorrent') {
+    log('Reconciling qBittorrent progress for YourTube-managed torrent collections every 15 seconds; completed local-missing episodes are imported automatically.');
+    void reconcileManagedQBittorrentCollections();
+  }
   await scanInbox();
   while (!stopping) await wait(1_000);
 }
