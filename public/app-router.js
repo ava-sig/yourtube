@@ -80,6 +80,8 @@
   let miniLayout = 'popup';
   let miniLastVolume = readPlaybackAudioSettings().lastAudibleVolume;
   let miniServerReconnectTimer = null;
+  let miniServerReconnectVideoId = '';
+  const isBackgroundTrafficPaused = () => Boolean(window.yourtubeBackgroundTraffic?.paused);
   const routeCaches = new Map();
   const routeLoads = new Map();
   let playerTemplatePromise;
@@ -93,6 +95,19 @@
   let observedAppNoticeLayer = null;
   let observedPlayerNoticeLayer = null;
   let noticeStackFrame = 0;
+  const noticeScrollbarTimers = new WeakMap();
+
+  document.addEventListener('scroll', event => {
+    const target = event.target === document ? document.documentElement : event.target;
+    if (!(target instanceof HTMLElement)
+      || (target.scrollHeight <= target.clientHeight + 1 && target.scrollWidth <= target.clientWidth + 1)) return;
+    target.classList.add('is-scrollbar-active');
+    clearTimeout(noticeScrollbarTimers.get(target));
+    noticeScrollbarTimers.set(target, setTimeout(() => {
+      target.classList.remove('is-scrollbar-active');
+      noticeScrollbarTimers.delete(target);
+    }, 700));
+  }, { capture: true, passive: true });
 
   function syncNoticeLayerStack() {
     const appLayer = document.body.querySelector(':scope > .app-notice-layer');
@@ -244,9 +259,15 @@
   function clearMiniSession() {
     miniRestoreGeneration++;
     miniSessionActive = false;
-    if (miniServerReconnectTimer) clearInterval(miniServerReconnectTimer);
-    miniServerReconnectTimer = null;
+    stopMiniServerReconnectPolling();
     try { localStorage.removeItem(miniSessionStorageKey); } catch {}
+  }
+
+  function stopMiniServerReconnectPolling() {
+    if (typeof miniServerReconnectTimer === 'number') clearInterval(miniServerReconnectTimer);
+    else miniServerReconnectTimer?.cancel?.();
+    window.yourtubeBackgroundTraffic?.cancel('router:mini-server-reconnect');
+    miniServerReconnectTimer = null;
   }
 
   function disposeLivePlayback(video) {
@@ -319,31 +340,30 @@
   }
 
   function watchForMiniServerReconnect(id) {
+    miniServerReconnectVideoId = id;
+    if (isBackgroundTrafficPaused()) return;
     if (!miniSessionActive || miniServerReconnectTimer) return;
     let checking = false;
     const probe = async () => {
-      if (checking || !miniSessionActive) return;
+      if (checking || !miniSessionActive || isBackgroundTrafficPaused()) return;
       let saved;
       try { saved = JSON.parse(localStorage.getItem(miniSessionStorageKey) || 'null'); } catch {}
       if (saved?.id !== id) {
-        clearInterval(miniServerReconnectTimer);
-        miniServerReconnectTimer = null;
+        stopMiniServerReconnectPolling();
         return;
       }
       checking = true;
       try {
         const response = await fetch(`/api/videos/${encodeURIComponent(id)}?refresh=${Date.now()}`, { cache: 'no-store' });
-        if (!miniSessionActive) return;
+        if (!miniSessionActive || isBackgroundTrafficPaused()) return;
         let latest;
         try { latest = JSON.parse(localStorage.getItem(miniSessionStorageKey) || 'null'); } catch {}
         if (latest?.id !== id) return;
         if (response.status === 404) {
-          clearInterval(miniServerReconnectTimer);
-          miniServerReconnectTimer = null;
+          stopMiniServerReconnectPolling();
           miniState.textContent = 'Saved video is unavailable';
         } else if (response.ok) {
-          clearInterval(miniServerReconnectTimer);
-          miniServerReconnectTimer = null;
+          stopMiniServerReconnectPolling();
           if (routeCaches.has('watch')) {
             window.dispatchEvent(new CustomEvent('yourtube-retry-active-player', {
               detail: { id, resumeAt: Math.max(0, Number(saved.currentTime) || 0) }
@@ -361,9 +381,33 @@
       } catch {} finally { checking = false; }
     };
     miniState.textContent = 'Waiting for YourTube server…';
-    miniServerReconnectTimer = setInterval(() => { void probe(); }, 2500);
-    void probe();
+    const traffic = window.yourtubeBackgroundTraffic;
+    if (traffic?.schedule) {
+      miniServerReconnectTimer = traffic.schedule('router:mini-server-reconnect', probe, {
+        key: `mini-server-reconnect:${id}`,
+        intervalMs: 2500,
+        cooldownMs: 2200,
+        enabled: () => miniSessionActive && !isBackgroundTrafficPaused(),
+        initialDelayMs: 350,
+        resumeDelayMs: 900
+      });
+    } else {
+      miniServerReconnectTimer = setInterval(() => { void probe(); }, 2500);
+      void probe();
+    }
   }
+
+  window.addEventListener('yourtube-background-traffic-change', event => {
+    if (event.detail?.paused) {
+      stopMiniServerReconnectPolling();
+      return;
+    }
+    if (!miniSessionActive) return;
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(miniSessionStorageKey) || 'null'); } catch {}
+    const id = saved?.id || miniServerReconnectVideoId;
+    if (id) watchForMiniServerReconnect(id);
+  });
 
   async function refreshQueue() {
     const request = ++miniQueueRequest;
@@ -504,6 +548,7 @@
   function routeKind(url) {
     if (/^\/(?:watch|shorts)\/[A-Za-z0-9_-]{11}\/?$/.test(url.pathname)) return 'watch';
     if (url.pathname === '/downloads') return 'downloads';
+    if (url.pathname === '/home-cinema') return 'home-cinema';
     return 'home';
   }
 
@@ -525,8 +570,11 @@
       const parsed = new DOMParser().parseFromString(html, 'text/html');
       const watchApp = parsed.querySelector('#watch-app');
       const playerHeader = parsed.querySelector('.watch-header');
-      const inlineScript = [...parsed.scripts].find(script => !script.src);
-      if (!watchApp || !playerHeader || !inlineScript) throw new Error('The local player view is incomplete.');
+      const playerEntry = parsed.querySelector('[data-yourtube-player-entry]');
+      if (!watchApp || !playerHeader || !playerEntry) throw new Error('The local player view is incomplete.');
+      const playerScriptResponse = await fetch('/js/player-app.js', { cache: 'no-store' });
+      if (!playerScriptResponse.ok) throw new Error('The local player code could not be loaded.');
+      const playerScript = await playerScriptResponse.text();
       if (!playerStyle) {
         playerStyle = document.createElement('style');
         playerStyle.id = 'player-route-styles';
@@ -553,7 +601,7 @@
           window.__yourtubePlayerInitialResumeAt = bootOptions.resumeAt;
           window.__yourtubePlayerInitialMiniRestore = Boolean(bootOptions.miniRestore);
         }
-        new Function(inlineScript.textContent)();
+        new Function(playerScript)();
         route.started = true;
         route.noticeLayer = watchApp.querySelector('.player-notice-layer');
         if (route.noticeLayer) {
@@ -709,6 +757,7 @@
     if (playerStyle) playerStyle.disabled = true;
     if (homeStyles) homeStyles.disabled = false;
     activeRoute = 'home';
+    window.dispatchEvent(new CustomEvent('yourtube-route-change', { detail: { route: 'home' } }));
     document.body.classList.remove('yourtube-shorts-page', 'yourtube-shorts-comments-open');
     if (dispatchPopstate) {
       const event = new PopStateEvent('popstate', { state: { yourtubeInternalShellUpdate: true } });
@@ -751,7 +800,7 @@
       if (currentId !== targetId || queueSelection || shortsModeChanged) window.yourtubeWatchNavigate?.(url.href, { fromRouter: true, refreshSameVideo: Boolean(queueSelection) });
       return;
     }
-    if (activeRoute === kind && kind === 'downloads') return;
+    if (activeRoute === kind && ['downloads', 'home-cinema'].includes(kind)) return;
     if (kind === 'watch' && !miniPlayer.hidden && !miniVideoSlot.querySelector('video')) {
       clearMiniSession();
       setMiniPlayerVisible(false);
@@ -770,10 +819,14 @@
     if (homeStyles) homeStyles.disabled = true;
     if (playerStyle) playerStyle.disabled = false;
     activeRoute = kind;
+    window.dispatchEvent(new CustomEvent('yourtube-route-change', { detail: { route: kind } }));
     if (route.noticeLayer) route.noticeLayer.hidden = false;
     scheduleNoticeLayerStack();
     document.body.querySelector('.route-navigation-error')?.remove();
-    document.title = kind === 'downloads' ? 'Downloads in progress · YourTube' : 'YourTube';
+    document.title = kind === 'downloads' ? 'Downloads in progress · YourTube'
+      : kind === 'home-cinema' ? 'Home Cinema · YourTube' : 'YourTube';
+    route.root.querySelector('#watch-nav-downloads')?.classList.toggle('selected', kind === 'downloads');
+    route.root.querySelector('#watch-nav-home-cinema')?.classList.toggle('selected', kind === 'home-cinema');
     if (kind === 'watch') {
       const requestedId = decodeURIComponent(url.pathname.split('/').pop() || '');
       restoreVideoToPlayer(route);
@@ -793,7 +846,7 @@
     const kind = routeKind(url);
     if (kind === 'home') {
       handoffWatchPlayback();
-      activateHome(url, { dispatchPopstate: options.dispatchPopstate ?? activeRoute !== 'home' });
+      activateHome(url, { dispatchPopstate: options.dispatchPopstate ?? (activeRoute !== 'home' || /^\/reconcile(?:\/|$)/i.test(url.pathname)) });
       return;
     }
     try {
@@ -826,7 +879,7 @@
     if (link.matches('.recommendation-link')) return;
     let url;
     try { url = new URL(link.href, location.origin); } catch { return; }
-    if (url.origin !== location.origin || !['watch', 'downloads'].includes(routeKind(url)) && url.pathname !== '/' && !url.pathname.startsWith('/channel/')) return;
+    if (url.origin !== location.origin || !['watch', 'downloads', 'home-cinema'].includes(routeKind(url)) && url.pathname !== '/' && !url.pathname.startsWith('/channel/') && !/^\/reconcile(?:\/|$)/i.test(url.pathname)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     navigate(url.href);

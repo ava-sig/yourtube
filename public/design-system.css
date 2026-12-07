@@ -77,6 +77,53 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+/* Shared by every route; the router disables home.css on player-backed views. */
+.media-storage-notice { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; border: 1px solid #485b68; border-radius: 15px; background: linear-gradient(145deg, #1d2a32, #151a1e 72%); color: #e8f0f3; }
+.media-storage-notice.is-copying { border-color: #485b68; background: linear-gradient(145deg, #1d2a32, #151a1e 72%); }
+.media-storage-notice.is-completed { border-color: #426b56; background: linear-gradient(145deg, #1c3028, #151a18 74%); }
+.media-storage-notice.is-error, .media-storage-notice.is-unavailable { border-color: #755c43; background: linear-gradient(145deg, #33271c, #1b1916 74%); }
+.media-storage-notice-icon { display: grid; width: 34px; height: 34px; flex: 0 0 34px; place-items: center; border: 1px solid #718c9c66; border-radius: 11px; background: #d7eff00a; color: #b7d5df; }
+.media-storage-notice.is-completed .media-storage-notice-icon { border-color: #6ea17d66; color: #a7d6b3; }
+.media-storage-notice.is-error .media-storage-notice-icon, .media-storage-notice.is-unavailable .media-storage-notice-icon { border-color: #b38a5f66; color: #e0bd8e; }
+.storage-drive-icon { position: relative; display: block; width: 19px; height: 19px; flex: 0 0 19px; box-sizing: border-box; border: 1.7px solid currentColor; border-radius: 3px; }
+.storage-drive-icon::before { position: absolute; top: 4px; right: 0; left: 0; border-top: 1.5px solid currentColor; content: ''; }
+.storage-drive-icon i { position: absolute; top: 12px; width: 2px; height: 2px; border-radius: 50%; background: currentColor; }
+.storage-drive-icon i:nth-child(1) { left: 4px; }
+.storage-drive-icon i:nth-child(2) { left: 8px; }
+.storage-drive-icon i:nth-child(3) { left: 12px; }
+.media-storage-notice-content { display: block; position: relative; z-index: 1; min-width: 0; flex: 1 1 auto; visibility: visible; opacity: 1; }
+.media-storage-notice-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.media-storage-notice-heading strong { display: block; min-width: 0; flex: 1 1 auto; color: #f2f6f7; font-size: 14px; font-weight: 680; }
+.media-storage-network-state { flex: 0 0 auto; padding: 3px 8px; border: 1px solid #d5ad7066; border-radius: 99px; background: #d5ad7014; color: #e7c68f; font-size: 10px; font-weight: 700; letter-spacing: .04em; }
+.media-storage-notice-heading button { width: 24px; height: 24px; flex: 0 0 auto; border-radius: 50%; background: #ffffff0b; color: #c6d0d5; font-size: 19px; line-height: 1; }
+.media-storage-notice-heading .media-storage-notice-detail-toggle { width: auto; height: 25px; padding: 0 9px; border: 1px solid #ffffff1a; border-radius: 99px; font-size: 10px; font-weight: 650; line-height: 1; }
+.media-storage-notice-heading button:hover { background: #ffffff19; color: white; }
+.media-storage-notice-content p { margin: 4px 0 0; color: #b7c3ca; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.media-storage-notice-content .media-storage-waiting { color: #d8c29d; font-size: 11px; }
+.media-storage-notice-content .media-storage-network-detail { color: #e3c18d; }
+.media-storage-progress { height: 5px; margin-top: 11px; overflow: hidden; border-radius: 99px; background: #ffffff18; }
+.media-storage-progress > span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #71b9d1, #a3d8d1); transition: width .25s ease; }
+.media-storage-notice.is-completed .media-storage-progress > span { background: linear-gradient(90deg, #6bb589, #a2d4a9); }
+.media-storage-notice.is-indeterminate .media-storage-progress > span { width: 36%; background: linear-gradient(90deg, transparent, #8fc5d5, transparent); animation: media-storage-scan 1.35s ease-in-out infinite; }
+@keyframes media-storage-scan { from { transform: translateX(-110%); } to { transform: translateX(310%); } }
+.media-storage-progress-caption { display: flex; justify-content: space-between; gap: 12px; margin-top: 5px; color: #9cabb2; font-size: 10px; font-variant-numeric: tabular-nums; }
+.media-storage-progress-caption span:last-child { min-width: 0; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.media-storage-path { display: block; margin-top: 7px; color: #83929a; font-size: 9px; overflow-wrap: anywhere; }
+.media-storage-notice.is-compact { width: min(390px, calc(100vw - 32px)); justify-self: end; align-items: center; gap: 9px; padding: 7px 10px; }
+.media-storage-notice.is-compact .media-storage-notice-icon { width: 27px; height: 27px; flex-basis: 27px; border-radius: 9px; }
+.media-storage-notice.is-compact .storage-drive-icon { width: 16px; height: 16px; flex-basis: 16px; }
+.media-storage-notice.is-compact .media-storage-notice-heading strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.media-storage-notice.is-compact .media-storage-progress { height: 3px; margin-top: 5px; }
+@media (prefers-reduced-motion: reduce) { .media-storage-notice.is-indeterminate .media-storage-progress > span { animation: none; } }
+
+html, body, * { scrollbar-width: thin !important; scrollbar-color: transparent transparent !important; }
+*::-webkit-scrollbar { width: 7px !important; height: 7px !important; }
+*::-webkit-scrollbar-track { background: transparent !important; }
+*::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 99px; background: transparent !important; background-clip: padding-box; transition: background-color 180ms ease; }
+.is-scrollbar-active { scrollbar-color: #687582aa transparent !important; }
+.is-scrollbar-active::-webkit-scrollbar { display: block !important; }
+.is-scrollbar-active::-webkit-scrollbar-thumb { background-color: #687582aa !important; }
+
 .icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 .ui-icon { display: block; width: 18px; height: 18px; flex: 0 0 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .ui-icon-fill { fill: currentColor; stroke: none; }

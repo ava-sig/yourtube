@@ -1,0 +1,98 @@
+
+      .mini-player[hidden] { display: none; }
+      .mini-player { position: fixed; z-index: 100; top: auto; right: 22px; bottom: 22px; width: min(540px, calc(100vw - 32px)); height: auto; min-height: 0; max-height: min(84vh, 820px); flex: 0 0 auto; display: flex; flex-direction: column; overflow: hidden; padding: 0; border: 1px solid #414141; border-radius: 14px; background: #181818; color: #f1f1f1; box-shadow: 0 14px 48px #000c; }
+      .mini-player-header { display: flex; flex: 0 0 auto; min-height: 56px; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px 8px 16px; border-bottom: 1px solid #303030; cursor: grab; touch-action: none; }
+      .mini-player-header:active { cursor: grabbing; }
+      .mini-player-title-wrap { display: grid; min-width: 0; gap: 3px; }
+      .mini-player-title-wrap strong { color: #aaa; font-size: 10px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; }
+      .mini-player-title-wrap span { overflow: hidden; font-size: 14px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+      .mini-player-actions { display: flex; flex: 0 0 auto; gap: 4px; }
+      .mini-player-actions button { display: grid; width: 34px; height: 34px; place-items: center; border: 1px solid transparent; border-radius: 9px; background: transparent; color: #ddd; font: inherit; font-size: 18px; cursor: pointer; }
+      .mini-player-actions button:hover { border-color: #454545; background: #292929; color: #fff; }
+      .mini-player-video-slot { flex: 0 0 auto; width: 100%; background: #000; }
+      #mini-player:fullscreen { inset: 0; width: 100vw; height: 100vh; max-height: none; border: 0; border-radius: 0; }
+      #mini-player:fullscreen .mini-player-queue-toolbar,
+      #mini-player:fullscreen .mini-player-queue-panel { display: none; }
+      #mini-player:fullscreen .mini-player-video-slot { display: grid; min-height: 0; flex: 1 1 auto; place-items: center; }
+      #mini-player:fullscreen .mini-player-video-slot video { width: 100%; height: 100%; max-height: none; aspect-ratio: auto; object-fit: contain; }
+      .mini-player-restore-loading { min-height: 150px; display: grid; place-items: center; padding: 24px; color: #aaa; font-size: 13px; }
+      .mini-player-restore-loading::before { width: 24px; height: 24px; margin-bottom: 10px; border: 3px solid #444; border-top-color: #ff0033; border-radius: 50%; content: ''; animation: mini-player-restore-spin .8s linear infinite; }
+      .mini-player-restore-error { min-height: 120px; display: grid; place-items: center; margin: 0; padding: 22px; color: #f2c5c5; font-size: 13px; text-align: center; }
+      .mini-player-restore-recovery { display: block; max-width: calc(100% - 24px); margin: 0 auto 16px; padding: 9px 13px; border: 1px solid #55453c; border-radius: 18px; background: #28231f; color: #f1d1a1; font: inherit; font-size: 12px; cursor: pointer; }
+      @keyframes mini-player-restore-spin { to { transform: rotate(360deg); } }
+      .mini-player-video-slot video { display: block; width: 100%; aspect-ratio: 16 / 9; max-height: min(48vh, 360px); background: #000; object-fit: contain; }
+      .mini-player-queue-toolbar { display: flex; flex: 0 0 auto; min-height: 48px; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 12px 5px 16px; color: #aaa; font-size: 11px; }
+      .mini-player-playback-state { display: inline-flex; min-width: 0; align-items: center; gap: 7px; overflow: hidden; }
+      .mini-player-state-dot { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; background: #69c98c; box-shadow: 0 0 8px #69c98c55; }
+      #mini-player-state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .mini-player-queue-toolbar button { display: inline-flex; min-width: 0; height: 34px; flex: 0 0 auto; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid #383838; border-radius: 18px; background: #222; color: #ddd; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
+      .mini-player-queue-toolbar button:hover, .mini-player-queue-toolbar button[aria-expanded="true"] { border-color: #555; background: #2a2a2a; color: #fff; }
+      .mini-player-queue-count { display: grid; min-width: 20px; height: 20px; place-items: center; border-radius: 10px; background: #3ea6ff; color: #07131d; font-size: 10px; font-weight: 750; font-variant-numeric: tabular-nums; }
+      .mini-player-queue-chevron { color: #999; font-size: 14px; transition: transform .16s ease; }
+      .mini-player-queue-toolbar button[aria-expanded="true"] .mini-player-queue-chevron { transform: rotate(180deg); }
+      .mini-player-queue-panel { display: flex; min-height: 0; flex-direction: column; border-top: 1px solid #303030; background: #141414; }
+      .mini-player-queue-panel[hidden] { display: none; }
+      .mini-player-queue-heading { display: flex; flex: 0 0 auto; align-items: baseline; justify-content: space-between; gap: 10px; padding: 11px 16px 8px; }
+      .mini-player-queue-heading strong { color: #eee; font-size: 12px; }
+      .mini-player-queue-heading span { color: #888; font-size: 10px; }
+      .mini-player-queue { display: grid; max-height: min(270px, 30vh); gap: 2px; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 0 8px 9px; list-style: none; scrollbar-color: #555 transparent; }
+      .mini-player-queue li { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 9px; }
+      .mini-player-queue li:hover { background: #202020; }
+      .mini-queue-position { flex: 0 0 20px; color: #888; font-size: 10px; font-variant-numeric: tabular-nums; text-align: center; }
+      .mini-queue-play { display: flex; min-width: 0; flex: 1; align-items: center; gap: 10px; padding: 0; border-radius: 6px; background: transparent; color: #eee; text-align: left; cursor: pointer; }
+      .mini-queue-thumbnail-wrap { position: relative; display: grid; width: 112px; flex: 0 0 112px; aspect-ratio: 16 / 9; place-items: center; overflow: hidden; border-radius: 6px; background: linear-gradient(135deg, #2c3038, #17191e); }
+      .mini-queue-thumbnail { display: block; width: 100%; height: 100%; object-fit: cover; }
+      .mini-queue-duration { position: absolute; right: 4px; bottom: 4px; padding: 1px 4px; border-radius: 3px; background: #000c; color: #fff; font-size: 9px; font-variant-numeric: tabular-nums; }
+      .mini-queue-progress { position: absolute; right: 0; bottom: 0; left: 0; height: 2px; background: #ffffff40; }
+      .mini-queue-progress span { display: block; height: 100%; background: #ff0033; }
+      .mini-queue-copy { display: grid; min-width: 0; gap: 5px; }
+      .mini-queue-title { display: -webkit-box; overflow: hidden; color: #eee; font-size: 12px; font-weight: 650; line-height: 1.3; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .mini-queue-meta { overflow: hidden; color: #999; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+      .mini-queue-remove { display: grid; width: 30px; height: 30px; flex: 0 0 30px; place-items: center; border-radius: 50%; background: transparent; color: #999; font-size: 17px; cursor: pointer; }
+      .mini-queue-remove:hover { background: #383838; color: #fff; }
+      .mini-queue-empty { padding: 14px 12px 18px; color: #888; font-size: 11px; text-align: center; }
+      .mini-player-audio-bar { display: none; }
+      #mini-player.is-minimized { top: auto !important; right: 0 !important; bottom: 0 !important; left: var(--mini-player-left, 248px) !important; width: calc(100vw - var(--mini-player-left, 248px)) !important; max-width: none; max-height: none; min-height: 82px; border-radius: 15px 0 0 0; border-bottom: 0; box-shadow: 0 -12px 36px #0008; overflow: hidden; }
+      #mini-player.is-minimized .mini-player-header,
+      #mini-player.is-minimized .mini-player-queue-toolbar,
+      #mini-player.is-minimized .mini-player-queue-panel { display: none; }
+      #mini-player.is-minimized .mini-player-video-slot { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); opacity: 0; pointer-events: none; }
+      #mini-player.is-minimized .mini-player-video-slot video { width: 1px; height: 1px; min-height: 1px; max-height: 1px; aspect-ratio: auto; }
+      #mini-player.is-minimized .mini-player-audio-bar { display: grid; min-width: 0; min-height: 82px; grid-template-columns: minmax(170px, 1.1fr) minmax(280px, 1.25fr) minmax(240px, 1fr) auto; align-items: center; gap: 16px; padding: 10px 18px; }
+      .mini-audio-track { display: flex; min-width: 0; align-items: center; gap: 12px; }
+      .mini-audio-avatar { position: relative; display: grid; width: 48px; height: 48px; flex: 0 0 48px; place-items: center; overflow: hidden; border: 1px solid #ffffff1b; border-radius: 50%; background: linear-gradient(145deg, #323944, #17191e); color: #e9edf3; font-size: 14px; font-weight: 750; }
+      .mini-audio-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+      .mini-audio-track-copy { display: grid; min-width: 0; gap: 4px; }
+      .mini-audio-track-copy strong,.mini-audio-track-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .mini-audio-track-copy strong { color: #f2f4f7; font-size: 13px; font-weight: 700; }
+      .mini-audio-track-copy span { color: #a4abb5; font-size: 11px; }
+      .mini-audio-transport { display: flex; min-width: 0; align-items: center; gap: 9px; }
+      .mini-audio-play,.mini-audio-volume-button,#mini-player-maximize,#mini-player-audio-return,#mini-player-audio-close { display: grid; width: 36px; height: 36px; flex: 0 0 36px; place-items: center; border: 1px solid #ffffff14; border-radius: 50%; background: #ffffff0a; color: #e9edf3; cursor: pointer; }
+      .mini-audio-play:hover,.mini-audio-volume-button:hover,#mini-player-maximize:hover,#mini-player-audio-return:hover,#mini-player-audio-close:hover { background: #ffffff16; color: #fff; }
+      .mini-audio-play .ui-icon { width: 18px; height: 18px; }
+      .mini-audio-time { min-width: 32px; color: #abb2bb; font-size: 10px; font-variant-numeric: tabular-nums; text-align: center; }
+      .mini-audio-seek,.mini-audio-volume { height: 4px; accent-color: #ff344d; cursor: pointer; }
+      .mini-audio-seek { min-width: 60px; flex: 1; appearance: none; border-radius: 99px; background: linear-gradient(to right, #ff344d var(--played, 0%), #454a52 var(--played, 0%)); }
+      .mini-audio-seek::-webkit-slider-thumb { width: 11px; height: 11px; appearance: none; border: 0; border-radius: 50%; background: #ff4058; }
+      .mini-audio-seek::-moz-range-thumb { width: 11px; height: 11px; border: 0; border-radius: 50%; background: #ff4058; }
+      .mini-audio-volume-wrap { display: flex; align-items: center; gap: 6px; }
+      .mini-audio-volume-button { width: 30px; height: 30px; flex-basis: 30px; border: 0; background: transparent; }
+      .mini-audio-volume-button .ui-icon { width: 17px; height: 17px; }
+      .mini-audio-volume { width: 68px; }
+      .mini-player-audio-up-next { display: grid; min-width: 0; gap: 5px; }
+      .mini-audio-up-next-label { color: #8e98a4; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+      .mini-audio-up-next-label span { color: #e1e6ec; }
+      .mini-audio-queue { display: flex; min-width: 0; gap: 7px; overflow-x: auto; scrollbar-width: none; }
+      .mini-audio-queue::-webkit-scrollbar { display: none; }
+      .mini-audio-queue-item { display: flex; width: 150px; min-width: 0; flex: 0 0 150px; align-items: center; gap: 7px; padding: 4px; border: 1px solid #ffffff0e; border-radius: 9px; background: #ffffff06; color: #e7eaf0; text-align: left; cursor: pointer; }
+      .mini-audio-queue-item:hover { border-color: #ffffff25; background: #ffffff0d; }
+      .mini-audio-queue-item img,.mini-audio-queue-placeholder { display: grid; width: 54px; height: 34px; flex: 0 0 54px; place-items: center; overflow: hidden; border-radius: 5px; background: #292e36; object-fit: cover; color: #929aa5; font-size: 10px; }
+      .mini-audio-queue-item img[hidden] { display: none; }
+      .mini-audio-queue-item span:last-child { display: -webkit-box; overflow: hidden; font-size: 10px; font-weight: 650; line-height: 1.3; text-overflow: ellipsis; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+      .mini-player-audio-actions { display: flex; align-items: center; gap: 6px; }
+      .mini-player-audio-actions .ui-icon { width: 17px; height: 17px; }
+      @media (max-width: 1200px) { #mini-player.is-minimized .mini-player-audio-bar { grid-template-columns: minmax(150px, .9fr) minmax(260px, 1.15fr) minmax(190px, .9fr) auto; gap: 10px; padding-inline: 12px; } .mini-audio-volume { width: 50px; } }
+      @media (max-width: 900px) { #mini-player.is-minimized .mini-player-audio-bar { grid-template-columns: minmax(120px, .8fr) minmax(230px, 1.2fr) minmax(150px, .8fr) auto; gap: 8px; padding-inline: 10px; } .mini-audio-avatar { width: 40px; height: 40px; flex-basis: 40px; } .mini-audio-queue-item { width: 125px; flex-basis: 125px; } }
+      @media (max-width: 720px) { #mini-player.is-minimized .mini-player-audio-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; padding: 8px 10px; } .mini-audio-track { grid-column: 1; grid-row: 1; } .mini-audio-transport { grid-column: 1 / -1; grid-row: 2; } .mini-player-audio-up-next { grid-column: 1; grid-row: 3; } .mini-player-audio-actions { grid-column: 2; grid-row: 1; } #mini-player.is-minimized { min-height: 0; } #mini-player.is-minimized .mini-player-audio-bar { padding-bottom: 9px; } .mini-audio-volume { width: 56px; } }
+      @media (max-width: 560px) { .mini-player { right: 8px; bottom: 8px; width: min(460px, calc(100vw - 16px)); max-height: 84vh; } .mini-player-video-slot video { max-height: 42vh; } .mini-queue-thumbnail-wrap { width: 96px; flex-basis: 96px; } #mini-player.is-minimized { right: 0 !important; bottom: 0 !important; } .mini-audio-queue-item { width: 118px; flex-basis: 118px; } }
+      @media (max-width: 560px) { .mini-player { right: 8px; bottom: 8px; width: min(460px, calc(100vw - 16px)); max-height: 84vh; } .mini-player-video-slot video { max-height: 42vh; } .mini-queue-thumbnail-wrap { width: 96px; flex-basis: 96px; } }
