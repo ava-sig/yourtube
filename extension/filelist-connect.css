@@ -1,0 +1,18 @@
+:root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b0d10; color: #f2f4f7; }
+* { box-sizing: border-box; }
+body { display: grid; min-height: 100vh; margin: 0; padding: 28px; place-items: center; background: radial-gradient(ellipse at 50% 0%, #233143 0, #10151c 45%, #0b0d10 78%); }
+.connect-card { width: min(100%, 540px); padding: clamp(26px, 6vw, 48px); border: 1px solid #ffffff18; border-radius: 24px; background: linear-gradient(150deg, #171d25f5, #111419f5 72%); box-shadow: 0 30px 90px #0009, inset 0 1px #ffffff0b; }
+.brand { display: flex; align-items: center; gap: 10px; color: #f5f7fa; font-size: 17px; font-weight: 750; letter-spacing: -.03em; }
+.brand-mark { color: #ff244b; font-size: 21px; }
+.eyebrow { margin: 42px 0 10px; color: #9fb8d2; font-size: 10px; font-weight: 750; letter-spacing: .18em; }
+h1 { max-width: 390px; margin: 0; font-size: clamp(27px, 5vw, 38px); line-height: 1.08; letter-spacing: -.045em; }
+.intro { max-width: 430px; margin: 17px 0 25px; color: #aeb8c4; font-size: 15px; line-height: 1.65; }
+.permission-note { display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; padding: 16px; border: 1px solid #8ebbe51b; border-radius: 15px; background: #8ebbe50a; }
+.lock-mark { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 10px; background: #8ebbe51a; color: #abd0f1; font-size: 21px; }
+.permission-note p { margin: 0; color: #c0c9d2; font-size: 12px; line-height: 1.65; }
+button { display: flex; width: 100%; align-items: center; justify-content: space-between; margin-top: 22px; padding: 15px 17px; border: 1px solid #8fc4f35c; border-radius: 12px; background: linear-gradient(115deg, #4a91c63c, #4174a832); color: #edf7ff; font: inherit; font-size: 14px; font-weight: 700; cursor: pointer; transition: background .18s ease, border-color .18s ease, transform .18s ease; }
+button:hover { transform: translateY(-1px); border-color: #a8d2f4a0; background: linear-gradient(115deg, #4a91c65c, #4174a84d); }
+button:disabled { opacity: .58; cursor: wait; transform: none; }
+#filelist-connect-status { min-height: 18px; margin: 14px 0 0; color: #8995a2; font-size: 11px; line-height: 1.5; }
+#filelist-connect-status.is-error { color: #f0a9a9; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; } }

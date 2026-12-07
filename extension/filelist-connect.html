@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect FileList · YourTube</title>
+  <link rel="stylesheet" href="filelist-connect.css">
+  <script src="filelist-connect.js" defer></script>
+</head>
+<body>
+  <main class="connect-card">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">▶</span><span>YourTube</span></div>
+    <p class="eyebrow">HOME CINEMA · FILELIST</p>
+    <h1>Connect your FileList session</h1>
+    <p class="intro">YourTube needs your signed-in FileList session to search its catalog and fetch torrent manifests you choose.</p>
+    <div class="permission-note">
+      <span class="lock-mark" aria-hidden="true">⌑</span>
+      <p>Your browser will ask for FileList-only access. YourTube reads the required session cookies after sign-in, with a response-header fallback if Chrome cannot list them, then sends them to your local server for private storage. Cookie values are never shown or logged.</p>
+    </div>
+    <button id="filelist-connect-continue" type="button">Continue to FileList <span aria-hidden="true">↗</span></button>
+    <p id="filelist-connect-status" role="status" aria-live="polite">No cookie values are shown in the app or written to its logs.</p>
+  </main>
+</body>
+</html>
