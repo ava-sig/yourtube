@@ -14,7 +14,8 @@
     "torrent:import": "node scripts/import-torrent.js",
     "torrent:watch": "node scripts/watch-torrents.js",
     "backfill:durations": "node scripts/backfill-video-durations.js",
-    "backfill:topics": "node scripts/backfill-video-topics.js"
+    "backfill:topics": "node scripts/backfill-video-topics.js",
+    "repair:yahoo-sources": "node scripts/repair-yahoo-sources.js"
   },
   "dependencies": {
     "hls.js": "1.7.4",
