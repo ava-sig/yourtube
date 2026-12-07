@@ -1,10 +1,10 @@
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
-import { constants as fsConstants, createReadStream, existsSync, readFileSync, unlinkSync, watch as watchFileSystem } from 'node:fs';
+import { constants as fsConstants, createReadStream, createWriteStream, existsSync, readFileSync, statSync, unlinkSync, watch as watchFileSystem } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { spawn, spawnSync } from 'node:child_process';
-import { access, copyFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, copyFile, link, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { inferVideoTopic, normalizeTopicLabel } from './lib/topic-classifier.js';
@@ -17,9 +17,28 @@ import {
 import { migrateYouTubeSourceAvailability } from './lib/youtube-source-migrations.js';
 import { ensureTorrentMediaSchema } from './lib/torrent-schema.js';
 import { lookupTorrentTvmazeMetadata, scrapeTvmazeEpisodeDiscussion } from './lib/tvmaze.js';
-import { parseBencode } from './lib/torrent-manifest.js';
+import { parseBencode, torrentFileList } from './lib/torrent-manifest.js';
+import { ensureCoreDatabaseSchema } from './lib/database/schema.js';
+import { openDatabase } from './lib/database/connection.js';
+import { listHomeFeedVideos } from './lib/database/repositories/home-feed.js';
+import { listDownloadLibraryRows } from './lib/database/repositories/download-library.js';
+import { listShorts } from './lib/database/repositories/shorts.js';
+import { listHistory } from './lib/database/repositories/history.js';
+import { listLikedVideos, listKeptVideos } from './lib/database/repositories/preferences.js';
+import { channelAvatarSelect } from './lib/database/repositories/channel-selects.js';
+import { searchLibrary } from './lib/database/repositories/search.js';
+import { serveFrontendAsset, versionFrontendDocument } from './lib/http/frontend-assets.js';
+import { handleSearchRoute } from './lib/http/routes/search.js';
+import { handleSavedLibraryRoute } from './lib/http/routes/saved-library.js';
+import { handleHomeFeedRoute } from './lib/http/routes/home-feed.js';
+import { handleFilelistTorrentRoute } from './lib/http/routes/filelist-torrents.js';
+import { getFilelistCollectionEnrichment, runFilelistCollectionMetadataQueue } from './lib/filelist-enrichment.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+try { process.loadEnvFile(path.join(root, '.env')); }
+catch (error) {
+  if (error.code !== 'ENOENT') console.warn('[config] Could not load .env:', error.message || error);
+}
 let serverShuttingDown = false;
 const activeChildProcesses = new Set();
 const redownloadingTorrentHashes = new Set();
@@ -42,45 +61,122 @@ const dataDirectoryIsRepositoryDefault = dataDirectory === repositoryDataDirecto
 // Keep the committed starter immutable; native runtime writes go to an ignored sibling database.
 const databasePath = path.join(dataDirectory, dataDirectoryIsRepositoryDefault ? 'yourtube.runtime.sqlite' : 'yourtube.sqlite');
 const legacyOrStarterDatabasePath = path.join(dataDirectory, 'yourtube.sqlite');
+
+function normalizeExternalVolumePath(directory) {
+  const absolute = path.resolve(directory);
+  const relative = path.relative('/Volumes', absolute);
+  if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) return absolute;
+  const [volumeName, ...parts] = relative.split(path.sep);
+  const rootIndex = parts.findIndex(part => part.toLowerCase() === 'yourtube');
+  const assetPath = rootIndex >= 0 ? parts.slice(rootIndex + 1) : parts;
+  return path.join('/Volumes', volumeName, 'yourtube', ...assetPath);
+}
+
 const configuredMediaDirectory = String(process.env.YOURTUBE_MEDIA_DIR || '').trim();
-const mediaDirectory = path.resolve(configuredMediaDirectory || path.join(dataDirectory, 'media'));
-const shortsMediaDirectory = path.join(mediaDirectory, 'shorts');
-const torrentMediaDirectory = path.join(mediaDirectory, 'torrents');
-const torrentInboxDirectory = path.join(torrentMediaDirectory, 'incoming');
-const torrentStagingDirectory = path.join(dataDirectory, 'torrent-staging');
+const localMediaDirectory = path.resolve(path.join(dataDirectory, 'media'));
+const configuredExternalMediaDirectory = configuredMediaDirectory ? normalizeExternalVolumePath(configuredMediaDirectory) : '';
+let mediaDirectory = localMediaDirectory;
+const fallbackMediaDirectories = String(process.env.YOURTUBE_MEDIA_FALLBACK_DIRS || '')
+  .split(path.delimiter)
+  .map(value => value.trim())
+  .filter(Boolean)
+  .map(normalizeExternalVolumePath)
+  .filter((value, index, values) => value !== localMediaDirectory
+    && value !== configuredExternalMediaDirectory && values.indexOf(value) === index);
+const localTorrentStagingDirectory = path.resolve(path.join(dataDirectory, 'torrent-staging'));
+const configuredExternalTorrentStagingDirectory = String(process.env.YOURTUBE_TORRENT_STAGING_DIR || '').trim();
+let mediaStorageRoots = [localMediaDirectory, ...fallbackMediaDirectories].map(directory => ({
+  directory,
+  shorts: path.join(directory, 'shorts'),
+  torrents: path.join(directory, 'torrents')
+}));
+let shortsMediaDirectory = path.join(mediaDirectory, 'shorts');
+let torrentMediaDirectory = path.join(mediaDirectory, 'torrents');
+let torrentInboxDirectory = path.join(torrentMediaDirectory, 'incoming');
+let torrentStagingDirectory = localTorrentStagingDirectory;
 const torrentProcessedDirectory = path.join(dataDirectory, 'torrents', 'processed');
 const torrentFailedDirectory = path.join(dataDirectory, 'torrents', 'failed');
 const torrentAcquisitionStatusPath = path.join(dataDirectory, 'torrent-acquisition-status.json');
 const torrentCollectionsDirectory = path.join(dataDirectory, 'torrents', 'collections');
 const torrentPlansDirectory = path.join(dataDirectory, 'torrents', 'plans');
-const transcriptionAudioDirectory = path.join(dataDirectory, 'transcription-audio');
+const localTranscriptionAudioDirectory = path.resolve(path.join(dataDirectory, 'transcription-audio'));
+const localQuarantineDirectory = path.resolve(path.join(dataDirectory, 'quarantine'));
+const localImageCacheDirectory = path.resolve(path.join(dataDirectory, 'images'));
+const configuredExternalTranscriptionAudioValue = String(process.env.YOURTUBE_TRANSCRIPTION_AUDIO_DIR || '').trim();
+const configuredExternalQuarantineValue = String(process.env.YOURTUBE_QUARANTINE_DIR || '').trim();
+const configuredExternalImageCacheValue = String(process.env.YOURTUBE_IMAGE_CACHE_DIR || '').trim();
+const configuredExternalTranscriptionAudioDirectory = configuredExternalTranscriptionAudioValue
+  ? normalizeExternalVolumePath(configuredExternalTranscriptionAudioValue) : '';
+const configuredExternalQuarantineDirectory = configuredExternalQuarantineValue
+  ? normalizeExternalVolumePath(configuredExternalQuarantineValue) : '';
+const configuredExternalImageCacheDirectory = configuredExternalImageCacheValue
+  ? normalizeExternalVolumePath(configuredExternalImageCacheValue) : '';
+let transcriptionAudioDirectory = localTranscriptionAudioDirectory;
+let quarantineDirectory = localQuarantineDirectory;
+let imageCacheDirectory = localImageCacheDirectory;
 const keepTranscriptionAudio = /^(1|true|yes|on)$/i.test(String(process.env.YOURTUBE_KEEP_TRANSCRIPTION_AUDIO || 'off').trim());
-const mediaDirectoryIsExternal = Boolean(configuredMediaDirectory);
-const imageCacheDirectory = path.join(dataDirectory, 'images');
+let mediaDirectoryIsExternal = false;
+let externalMediaTargetUnavailable = Boolean(configuredExternalMediaDirectory);
+let externalStorageTarget = null;
+let mediaStoragePreference = 'external';
+let mediaStorageMoveRequested = '';
+let lastKnownExternalStorageDistribution = null;
+let lastMediaStorageMove = null;
+let mediaStorageConflicts = new Set();
+let mediaStorageMigrationPromise = null;
+let mediaStorageBulkReconcileActive = false;
+let mediaStorageConflictResolutionActive = false;
+let mediaStorageMigrationTarget = null;
+let mediaStorageMigrationAbortController = null;
+let mediaStorageMonitor = null;
+let mediaStorageTransitionPending = false;
+let mediaStorageStatus = {
+  state: configuredExternalMediaDirectory ? 'searching' : 'local',
+  phase: 'idle',
+  message: configuredExternalMediaDirectory ? 'Looking for the external media drive.' : 'Using local media storage.',
+  transitionId: '',
+  startedAt: '',
+  updatedAt: new Date().toISOString(),
+  activeDirectory: mediaDirectory,
+  targetDirectory: configuredExternalMediaDirectory,
+  waitingFor: [],
+  scannedFiles: 0,
+  scannedBytes: 0,
+  totalFiles: 0,
+  completedFiles: 0,
+  totalBytes: 0,
+  completedBytes: 0,
+  currentFile: '',
+  currentFileBytes: 0,
+  currentFileSize: 0,
+  moved: 0,
+  deduplicated: 0,
+  keptLocal: 0,
+  conflicts: 0,
+  lastEvent: null
+};
+let mediaStorageBlockerSignature = '';
+let mediaStorageProgressUpdatedAt = 0;
+let mediaStorageRetryAt = 0;
 const mediaContentTypes = Object.freeze({ webm: 'video/webm', mp4: 'video/mp4' });
 const backgroundCaptureStaleMs = 5 * 60_000;
 const downloadRetryDelay = 10_000;
 await mkdir(dataDirectory, { recursive: true });
-if (!mediaDirectoryIsExternal) await mkdir(mediaDirectory, { recursive: true });
-if (!mediaDirectoryIsExternal) await mkdir(shortsMediaDirectory, { recursive: true });
-else {
-  try {
-    const mediaRoot = await stat(mediaDirectory);
-    if (mediaRoot.isDirectory()) await mkdir(shortsMediaDirectory, { recursive: true });
-  } catch {}
-}
+await mkdir(localMediaDirectory, { recursive: true });
+await mkdir(path.join(localMediaDirectory, 'shorts'), { recursive: true });
+await mkdir(path.join(localMediaDirectory, 'torrents', 'incoming'), { recursive: true });
 await mkdir(torrentInboxDirectory, { recursive: true });
 await mkdir(torrentStagingDirectory, { recursive: true });
 await mkdir(torrentProcessedDirectory, { recursive: true });
 await mkdir(torrentFailedDirectory, { recursive: true });
 await mkdir(torrentCollectionsDirectory, { recursive: true });
 await mkdir(torrentPlansDirectory, { recursive: true });
-await mkdir(imageCacheDirectory, { recursive: true });
-if (keepTranscriptionAudio) await mkdir(transcriptionAudioDirectory, { recursive: true });
+await mkdir(localImageCacheDirectory, { recursive: true });
+await mkdir(localQuarantineDirectory, { recursive: true });
+if (keepTranscriptionAudio) await mkdir(localTranscriptionAudioDirectory, { recursive: true });
 if (databasePath !== legacyOrStarterDatabasePath && !existsSync(databasePath) && existsSync(legacyOrStarterDatabasePath)) {
   // Checkpoint legacy WAL changes before making a one-time copy into the runtime database.
-  const legacyDatabase = new DatabaseSync(legacyOrStarterDatabasePath);
-  legacyDatabase.exec('PRAGMA busy_timeout = 5000;');
+  const legacyDatabase = openDatabase(legacyOrStarterDatabasePath);
   let checkpoint;
   try {
     checkpoint = legacyDatabase.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
@@ -99,8 +195,7 @@ if (databasePath !== legacyOrStarterDatabasePath && !existsSync(databasePath) &&
 const favicon = await readFile(path.join(root, 'public', 'favicon.ico'));
 const vueRuntime = await readFile(path.join(root, 'public', 'vendor', 'vue.global.prod.js'));
 const imagePlaceholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
-const database = new DatabaseSync(databasePath);
-database.exec('PRAGMA busy_timeout = 5000;');
+const database = openDatabase(databasePath);
 const port = Number(process.env.PORT || 4173);
 const hostArgument = process.argv.slice(2).find(argument => argument.startsWith('--host='))?.slice('--host='.length);
 const hostIndex = process.argv.indexOf('--host');
@@ -136,25 +231,1249 @@ function readDockerGatewayAddresses() {
 }
 const dockerGatewayAddresses = readDockerGatewayAddresses();
 
+function configuredVolumeRoot(directory) {
+  const absolute = path.resolve(directory);
+  const relative = path.relative('/Volumes', absolute);
+  if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) return '';
+  const volumeName = relative.split(path.sep)[0];
+  return volumeName ? path.join('/Volumes', volumeName) : '';
+}
+
+async function mountedVolumeRoot(volumeRoot) {
+  if (!volumeRoot) return true;
+  const [volumeInfo, volumesInfo] = await Promise.all([
+    stat(volumeRoot).catch(() => null), stat('/Volumes').catch(() => null)
+  ]);
+  return Boolean(volumeInfo?.isDirectory() && volumesInfo?.isDirectory() && volumeInfo.dev !== volumesInfo.dev);
+}
+
+function mediaStorageRootIsMountedSync(directory) {
+  const volumeRoot = configuredVolumeRoot(directory);
+  if (!volumeRoot) return true;
+  try {
+    const volumeInfo = statSync(volumeRoot);
+    const volumesInfo = statSync('/Volumes');
+    const directoryInfo = statSync(directory);
+    return volumeInfo.isDirectory() && volumesInfo.isDirectory()
+      && volumeInfo.dev !== volumesInfo.dev && directoryInfo.isDirectory()
+      && directoryInfo.dev === volumeInfo.dev;
+  } catch { return false; }
+}
+
+async function mediaStorageRootIsMounted(directory) {
+  const volumeRoot = configuredVolumeRoot(directory);
+  if (!volumeRoot) return true;
+  if (!await mountedVolumeRoot(volumeRoot)) return false;
+  const [volumeInfo, directoryInfo] = await Promise.all([
+    stat(volumeRoot).catch(() => null), stat(directory).catch(() => null)
+  ]);
+  return Boolean(volumeInfo?.isDirectory() && directoryInfo?.isDirectory()
+    && directoryInfo.dev === volumeInfo.dev);
+}
+
+async function externalStorageVolumeMounted(target) {
+  return Boolean(target?.mediaDirectory && await mediaStorageRootIsMounted(target.mediaDirectory));
+}
+
+async function resolveMountedVolumePath(volumeRoot, relativePath) {
+  const absolute = path.resolve(volumeRoot, relativePath);
+  const relative = path.relative(volumeRoot, absolute);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return absolute;
+  const parts = relative.split(path.sep).filter(Boolean);
+  let current = volumeRoot;
+  for (let index = 0; index < parts.length; index += 1) {
+    const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+    const entry = entries.find(candidate => candidate.name === parts[index])
+      || entries.find(candidate => candidate.name.toLowerCase() === parts[index].toLowerCase());
+    if (!entry) return path.join(current, ...parts.slice(index));
+    current = path.join(current, entry.name);
+  }
+  return current;
+}
+
+async function resolveExternalStorageTargetOnVolume(target) {
+  if (!target?.volumeRoot) return target;
+  const resolved = { ...target };
+  for (const key of ['mediaDirectory', 'imageCacheDirectory', 'quarantineDirectory', 'transcriptionAudioDirectory', 'torrentStagingDirectory']) {
+    const relative = path.relative(target.volumeRoot, target[key]);
+    if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) continue;
+    resolved[key] = await resolveMountedVolumePath(target.volumeRoot, relative);
+  }
+  return resolved;
+}
+
+function makeExternalStorageTarget(mediaPath, volumeRoot = '') {
+  const media = path.resolve(mediaPath);
+  const data = path.dirname(media);
+  const configuredRoot = configuredVolumeRoot(configuredExternalMediaDirectory);
+  const resolveConfiguredVolumePath = (configuredPath, fallbackPath) => {
+    if (!configuredPath) return fallbackPath;
+    const absolute = path.resolve(configuredPath);
+    if (!volumeRoot || !configuredRoot) return absolute;
+    const relative = path.relative(configuredRoot, absolute);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return absolute;
+    return path.resolve(volumeRoot, relative);
+  };
+  return {
+    volumeRoot,
+    mediaDirectory: media,
+    imageCacheDirectory: resolveConfiguredVolumePath(configuredExternalImageCacheDirectory, path.join(data, 'images')),
+    quarantineDirectory: resolveConfiguredVolumePath(configuredExternalQuarantineDirectory, path.join(data, 'quarantine')),
+    transcriptionAudioDirectory: resolveConfiguredVolumePath(configuredExternalTranscriptionAudioDirectory, path.join(data, 'transcription-audio')),
+    torrentStagingDirectory: resolveConfiguredVolumePath(configuredExternalTorrentStagingDirectory, path.join(data, 'torrent-staging'))
+  };
+}
+
+async function discoverExternalStorageTarget() {
+  if (configuredExternalMediaDirectory) {
+    const volumeRoot = configuredVolumeRoot(configuredExternalMediaDirectory);
+    if (!volumeRoot) {
+      if (!await stat(configuredExternalMediaDirectory).catch(() => null)) return null;
+      return makeExternalStorageTarget(configuredExternalMediaDirectory);
+    }
+    if (await mountedVolumeRoot(volumeRoot)) {
+      return resolveExternalStorageTargetOnVolume(makeExternalStorageTarget(configuredExternalMediaDirectory, volumeRoot));
+    }
+
+    // macOS may assign a different mount name than the one recorded in .env.
+    // Follow the same YourTube directory on the mounted drive and remap all
+    // configured asset paths relative to that drive root.
+    const configuredRelativeMedia = path.relative(volumeRoot, configuredExternalMediaDirectory);
+    const relativeParts = configuredRelativeMedia.split(path.sep).filter(Boolean);
+    const yourTubeIndex = relativeParts.findIndex(part => part.toLowerCase() === 'yourtube');
+    if (yourTubeIndex < 0) return null;
+    const yourTubeRelativeRoot = path.join(...relativeParts.slice(0, yourTubeIndex + 1));
+    const volumes = await readdir('/Volumes', { withFileTypes: true }).catch(() => []);
+    for (const entry of volumes) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const mountedRoot = path.join('/Volumes', entry.name);
+      if (path.resolve(mountedRoot) === path.resolve(volumeRoot) || !await mountedVolumeRoot(mountedRoot)) continue;
+      const yourTubeRoot = await resolveMountedVolumePath(mountedRoot, yourTubeRelativeRoot);
+      const info = await stat(yourTubeRoot).catch(() => null);
+      if (!info?.isDirectory()) continue;
+      const mediaPathWithinRoot = relativeParts.slice(yourTubeIndex + 1);
+      return resolveExternalStorageTargetOnVolume(makeExternalStorageTarget(path.join(yourTubeRoot, ...mediaPathWithinRoot), mountedRoot));
+    }
+    return null;
+  }
+
+  const volumes = await readdir('/Volumes', { withFileTypes: true }).catch(() => []);
+  for (const entry of volumes) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const volumeRoot = path.join('/Volumes', entry.name);
+    if (!await mountedVolumeRoot(volumeRoot)) continue;
+    const yourTubeRoot = await resolveMountedVolumePath(volumeRoot, 'yourtube');
+    const info = await stat(yourTubeRoot).catch(() => null);
+    if (!info?.isDirectory()) continue;
+    return resolveExternalStorageTargetOnVolume(makeExternalStorageTarget(path.join(yourTubeRoot, 'data', 'media'), volumeRoot));
+  }
+  return null;
+}
+
+function configureMediaStorage(target = null, preference = mediaStoragePreference) {
+  externalStorageTarget = target;
+  const useExternalAsPrimary = Boolean(target && preference === 'external');
+  mediaDirectoryIsExternal = useExternalAsPrimary;
+  mediaDirectory = useExternalAsPrimary ? target.mediaDirectory : localMediaDirectory;
+  shortsMediaDirectory = path.join(mediaDirectory, 'shorts');
+  torrentMediaDirectory = path.join(mediaDirectory, 'torrents');
+  torrentInboxDirectory = path.join(torrentMediaDirectory, 'incoming');
+  torrentStagingDirectory = useExternalAsPrimary ? target.torrentStagingDirectory : localTorrentStagingDirectory;
+  imageCacheDirectory = useExternalAsPrimary ? target.imageCacheDirectory : localImageCacheDirectory;
+  quarantineDirectory = useExternalAsPrimary ? target.quarantineDirectory : localQuarantineDirectory;
+  transcriptionAudioDirectory = useExternalAsPrimary ? target.transcriptionAudioDirectory : localTranscriptionAudioDirectory;
+  const directories = target
+    ? preference === 'external'
+      ? [target.mediaDirectory, localMediaDirectory, ...fallbackMediaDirectories]
+      : [localMediaDirectory, target.mediaDirectory, ...fallbackMediaDirectories]
+    : [localMediaDirectory, ...fallbackMediaDirectories];
+  mediaStorageRoots = [...new Set(directories)].map(directory => ({
+    directory,
+    shorts: path.join(directory, 'shorts'),
+    torrents: path.join(directory, 'torrents')
+  }));
+}
+
+async function hashFileSha256(filePath, { signal } = {}) {
+  const hash = createHash('sha256');
+  await new Promise((resolve, reject) => {
+    const stream = createReadStream(filePath, signal ? { signal } : undefined);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.once('error', reject);
+    stream.once('end', resolve);
+  });
+  return hash.digest('hex');
+}
+
+function storageFileIdentity(category, filePath) {
+  const basename = path.basename(filePath);
+  if (category === 'media') {
+    const match = basename.match(/^([A-Za-z0-9_-]{11})\.(?:webm|mp4)$/i);
+    return { videoId: match?.[1] || '', imageKey: '' };
+  }
+  if (category === 'images') return { videoId: '', imageKey: /^[a-f0-9]{64}$/i.test(basename) ? basename : '' };
+  return { videoId: '', imageKey: '' };
+}
+
+function trustedStorageChecksum(category, filePath, identity) {
+  if (category === 'media' && identity.videoId) {
+    const row = database.prepare(`SELECT integrity_checksum AS checksum, integrity_status AS status
+      FROM downloads WHERE video_id = ?`).get(identity.videoId);
+    if (['verified', 'container-checked'].includes(row?.status) && /^[a-f0-9]{64}$/i.test(String(row?.checksum || ''))) {
+      return String(row.checksum).toLowerCase();
+    }
+  }
+  if (category === 'images' && identity.imageKey) {
+    const row = database.prepare('SELECT payload_checksum AS checksum FROM cached_images WHERE image_key = ?').get(identity.imageKey);
+    if (/^[a-f0-9]{64}$/i.test(String(row?.checksum || ''))) return String(row.checksum).toLowerCase();
+  }
+  return '';
+}
+
+function persistStorageConflict(context) {
+  const now = new Date().toISOString();
+  const existing = database.prepare(`SELECT conflict_id AS id, status, source_sha256 AS sourceSha,
+    destination_sha256 AS destinationSha, expected_sha256 AS expectedSha
+    FROM media_storage_conflicts WHERE category = ? AND relative_path = ?
+      AND source_path = ? AND destination_path = ?`).get(
+    context.category, context.relativePath, context.sourcePath, context.destinationPath
+  );
+  if (existing?.status === 'preserved' && existing.sourceSha === context.sourceSha
+    && existing.destinationSha === context.destinationSha && existing.expectedSha === context.expectedSha) {
+    return { id: existing.id, preserved: true };
+  }
+  const id = existing?.id || randomUUID();
+  database.prepare(`INSERT INTO media_storage_conflicts
+    (conflict_id, migration_id, category, relative_path, video_id, source_path, destination_path,
+      source_label, destination_label, source_sha256, destination_sha256, expected_sha256,
+      source_size, destination_size, reason, status, decision, created_at, updated_at, resolved_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unresolved', '', ?, ?, '')
+    ON CONFLICT(category, relative_path, source_path, destination_path) DO UPDATE SET
+      migration_id = excluded.migration_id, video_id = excluded.video_id,
+      source_label = excluded.source_label, destination_label = excluded.destination_label,
+      source_sha256 = excluded.source_sha256, destination_sha256 = excluded.destination_sha256,
+      expected_sha256 = excluded.expected_sha256, source_size = excluded.source_size,
+      destination_size = excluded.destination_size, reason = excluded.reason,
+      status = 'unresolved', decision = '', updated_at = excluded.updated_at, resolved_at = ''`)
+    .run(id, context.migrationId, context.category, context.relativePath, context.videoId,
+      context.sourcePath, context.destinationPath, context.sourceLabel, context.destinationLabel,
+      context.sourceSha, context.destinationSha, context.expectedSha, context.sourceSize,
+      context.destinationSize, context.reason, now, now);
+  return { id, preserved: false };
+}
+
+function recordStorageFileOutcome(context, outcome) {
+  const now = new Date().toISOString();
+  database.prepare(`INSERT INTO media_storage_file_ledger
+    (migration_id, category, relative_path, video_id, source_path, destination_path,
+      source_sha256, destination_sha256, expected_sha256, outcome, occurred_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(context.migrationId, context.category, context.relativePath, context.videoId,
+      context.sourcePath, context.destinationPath, context.sourceSha, context.destinationSha,
+      context.expectedSha, outcome, now);
+  recordMediaStorageAction({ actor: 'system', action: 'media.storage_asset_reconciled',
+    entityType: context.videoId ? 'video' : 'storage-asset', entityId: context.videoId || context.relativePath,
+    outcome, reasonCode: context.reason || outcome, sourceComponent: 'media-storage',
+    evidence: 'The asset copies were compared by SHA-256 and the selected safe outcome was recorded.',
+    details: { migrationId: context.migrationId, category: context.category, relativePath: context.relativePath,
+      sourcePath: context.sourcePath, destinationPath: context.destinationPath,
+      sourceSha256: context.sourceSha, destinationSha256: context.destinationSha,
+      expectedSha256: context.expectedSha, sourceSize: context.sourceSize,
+      destinationSize: context.destinationSize, outcome } });
+}
+
+async function installVerifiedStorageCopy(sourcePath, destinationPath, expectedSourceHash,
+  onCopyProgress = () => {}, { assertAvailable = async () => {}, signal, preserveSource = false } = {}) {
+  await assertAvailable();
+  const sourceBefore = await stat(sourcePath);
+  await mkdir(path.dirname(destinationPath), { recursive: true });
+  const temporaryPath = `${destinationPath}.${randomUUID()}.moving`;
+  const backupPath = `${destinationPath}.${randomUUID()}.backup.moving`;
+  let destinationBackedUp = false;
+  let destinationInstalled = false;
+  try {
+    const sourceStream = createReadStream(sourcePath);
+    sourceStream.on('data', chunk => onCopyProgress(chunk.length, 'copying'));
+    await pipeline(sourceStream, createWriteStream(temporaryPath, { flags: 'wx' }), ...(signal ? [{ signal }] : []));
+    await assertAvailable();
+    onCopyProgress(0, 'verifying');
+    const [sourceAfter, temporaryInfo, temporaryHash] = await Promise.all([
+      stat(sourcePath), stat(temporaryPath), hashFileSha256(temporaryPath)
+    ]);
+    if (sourceAfter.size !== sourceBefore.size || sourceAfter.mtimeMs !== sourceBefore.mtimeMs
+      || temporaryInfo.size !== sourceBefore.size || temporaryHash !== expectedSourceHash) {
+      throw new Error('The canonical source changed during reconciliation; both original copies were retained.');
+    }
+    await assertAvailable();
+    if (await stat(destinationPath).catch(() => null)) {
+      await rename(destinationPath, backupPath);
+      destinationBackedUp = true;
+    }
+    await rename(temporaryPath, destinationPath);
+    destinationInstalled = true;
+    if (await hashFileSha256(destinationPath) !== expectedSourceHash) {
+      throw new Error('The replacement copy failed its checksum verification; the previous destination was restored.');
+    }
+    await assertAvailable();
+    if (destinationBackedUp) {
+      await unlink(backupPath);
+      destinationBackedUp = false;
+    }
+    destinationInstalled = false;
+    if (!preserveSource) await unlink(sourcePath);
+  } catch (error) {
+    if (destinationInstalled) await unlink(destinationPath).catch(() => {});
+    if (destinationBackedUp) await rename(backupPath, destinationPath).catch(() => {});
+    await unlink(temporaryPath).catch(() => {});
+    throw error;
+  }
+}
+
+function updateMediaStorageStatus(patch) {
+  mediaStorageStatus = { ...mediaStorageStatus, ...patch, updatedAt: new Date().toISOString() };
+}
+
+function externalStorageUnavailableError() {
+  return Object.assign(new Error('The external drive became unavailable during the library move.'), {
+    code: 'EXTERNAL_MEDIA_UNAVAILABLE'
+  });
+}
+
+async function assertExternalStorageAvailable(target, signal) {
+  if (signal?.aborted) throw signal.reason || Object.assign(new Error('The library move was interrupted.'), { code: 'STORAGE_MOVE_INTERRUPTED' });
+  const volumeRoot = target?.volumeRoot || configuredVolumeRoot(target?.mediaDirectory || '');
+  if (volumeRoot && !await mountedVolumeRoot(volumeRoot)) throw externalStorageUnavailableError();
+  const mediaInfo = target?.mediaDirectory ? await stat(target.mediaDirectory).catch(() => null) : null;
+  if (!mediaInfo?.isDirectory()) throw externalStorageUnavailableError();
+  if (volumeRoot) {
+    const rootInfo = await stat(volumeRoot).catch(() => null);
+    const volumesInfo = await stat('/Volumes').catch(() => null);
+    if (!rootInfo?.isDirectory() || !volumesInfo?.isDirectory() || rootInfo.dev === volumesInfo.dev || mediaInfo.dev !== rootInfo.dev) {
+      throw externalStorageUnavailableError();
+    }
+  }
+}
+
+async function moveStorageFile(sourcePath, destinationPath, onCopyProgress = () => {}, {
+  assertAvailable = async () => {}, signal, context = null, preserveSource = false
+} = {}) {
+  await assertAvailable();
+  const sourceBefore = await stat(sourcePath);
+  const destinationBefore = await stat(destinationPath).catch(() => null);
+  const identity = context ? storageFileIdentity(context.category, sourcePath) : { videoId: '', imageKey: '' };
+  const expectedSha = context ? trustedStorageChecksum(context.category, sourcePath, identity) : '';
+  const sourceSha = await hashFileSha256(sourcePath);
+  const destinationSha = destinationBefore?.isFile() ? await hashFileSha256(destinationPath) : '';
+  const baseContext = context ? { ...context, videoId: identity.videoId, expectedSha,
+    sourceSha, destinationSha, sourceSize: sourceBefore.size, destinationSize: destinationBefore?.size || 0 } : null;
+
+  const retainConflict = async reason => {
+    if (baseContext) {
+      baseContext.reason = reason;
+      const conflict = persistStorageConflict(baseContext);
+      if (baseContext.videoId) mediaStorageConflicts.add(baseContext.videoId);
+      recordStorageFileOutcome(baseContext, conflict.preserved ? 'preserved-both' : 'needs-user-choice');
+      return conflict.preserved ? 'preserved' : 'conflict';
+    }
+    return 'conflict';
+  };
+
+  if (!destinationBefore) {
+    if (expectedSha && sourceSha !== expectedSha) return retainConflict('trusted-checksum-mismatch');
+    await mkdir(path.dirname(destinationPath), { recursive: true });
+    if (preserveSource) {
+      await installVerifiedStorageCopy(sourcePath, destinationPath, sourceSha, onCopyProgress,
+        { assertAvailable, signal, preserveSource: true });
+    } else {
+      try {
+        await assertAvailable();
+        await rename(sourcePath, destinationPath);
+        await assertAvailable();
+      } catch (error) {
+        if (error.code !== 'EXDEV') throw error;
+        await installVerifiedStorageCopy(sourcePath, destinationPath, sourceSha, onCopyProgress, { assertAvailable, signal });
+      }
+    }
+    if (baseContext) {
+      baseContext.destinationSha = sourceSha;
+      baseContext.destinationSize = sourceBefore.size;
+      recordStorageFileOutcome(baseContext, preserveSource ? 'kept-local-copy-created' : 'moved');
+    }
+    return preserveSource ? 'kept-local-copy-created' : 'moved';
+  }
+
+  onCopyProgress(0, 'verifying');
+  if (sourceBefore.isFile() && destinationBefore.isFile() && sourceSha === destinationSha) {
+    await assertAvailable();
+    if (!preserveSource) await unlink(sourcePath);
+    if (baseContext) recordStorageFileOutcome(baseContext, preserveSource ? 'kept-local-copy-preserved' : 'deduplicated');
+    return preserveSource ? 'kept-local-copy-preserved' : 'deduplicated';
+  }
+
+  if (expectedSha && sourceSha !== expectedSha && destinationSha !== expectedSha) {
+    return retainConflict('trusted-checksum-mismatch');
+  }
+  if (expectedSha && destinationSha === expectedSha) {
+    await assertAvailable();
+    if (!preserveSource) await unlink(sourcePath);
+    if (baseContext) recordStorageFileOutcome(baseContext, preserveSource ? 'kept-local-copy-preserved' : 'reconciled-destination');
+    return preserveSource ? 'kept-local-copy-preserved' : 'reconciled-destination';
+  }
+  if (expectedSha && sourceSha === expectedSha) {
+    await installVerifiedStorageCopy(sourcePath, destinationPath, sourceSha, onCopyProgress,
+      { assertAvailable, signal, preserveSource });
+    if (baseContext) {
+      baseContext.destinationSha = sourceSha;
+      baseContext.destinationSize = sourceBefore.size;
+      recordStorageFileOutcome(baseContext, preserveSource ? 'kept-local-copy-reconciled' : 'reconciled-source');
+    }
+    return preserveSource ? 'kept-local-copy-reconciled' : 'reconciled-source';
+  }
+  return retainConflict(expectedSha ? 'trusted-checksum-mismatch' : 'different-content-no-trusted-checksum');
+}
+
+async function scanMediaStorageTrees(trees, assertAvailable = async () => {}) {
+  const files = [];
+  const pending = trees
+    .filter(([sourceRoot, destinationRoot]) => path.resolve(sourceRoot) !== path.resolve(destinationRoot))
+    .map(([source, destination, category = 'media']) => ({ source, destination, category }));
+  let scannedBytes = 0;
+  updateMediaStorageStatus({ phase: 'scanning', message: 'Counting local media and supporting assets before the move.', scannedFiles: 0, scannedBytes: 0, totalFiles: 0, totalBytes: 0 });
+  while (pending.length) {
+    await assertAvailable();
+    const current = pending.pop();
+    const entries = await readdir(current.source, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      await assertAvailable();
+      if (entry.name === '.DS_Store' || entry.name === '.localized' || entry.name.startsWith('._') || entry.name.endsWith('.moving')) continue;
+      const sourcePath = path.join(current.source, entry.name);
+      const destinationPath = path.join(current.destination, entry.name);
+      if (entry.isDirectory()) {
+        pending.push({ source: sourcePath, destination: destinationPath, category: current.category });
+      } else if (entry.isFile()) {
+        const info = await stat(sourcePath);
+        files.push({ sourcePath, destinationPath, size: info.size, category: current.category,
+          relativePath: path.relative(trees.find(tree => tree[2] === current.category)?.[0] || current.source, sourcePath) });
+        scannedBytes += info.size;
+        updateMediaStorageStatus({ scannedFiles: files.length, scannedBytes, totalFiles: 0, totalBytes: 0 });
+      }
+    }
+  }
+  return files;
+}
+
+async function getMediaStorageBlockers({ includeReconciliation = true } = {}) {
+  const blockers = [];
+  if (jobs.size || downloadStartingIds.size) blockers.push('media downloads are active');
+  if (mediaFolderImports.size || mediaFolderImportJobs.size || mediaFolderScanPromise) blockers.push('media folder scan or import is active');
+  if (integrityVerificationJobs.size) blockers.push('media integrity checks are active');
+  if (keptLocalMediaWorkerRunning) blockers.push('a local Keep copy is being prepared');
+  if (remoteImageInFlight.size) blockers.push('images are being cached');
+  if (downloadedMetadataWorkerRunning) {
+    const current = database.prepare("SELECT phase, message FROM download_metadata WHERE status = 'running' ORDER BY updated_at DESC LIMIT 1").get();
+    const phase = String(current?.phase || current?.message || '').trim();
+    blockers.push(phase ? `metadata enrichment is active (${phase})` : 'metadata enrichment is active');
+  }
+  if (mediaStorageMigrationPromise) blockers.push('another storage move is active');
+  if (includeReconciliation && (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive)) {
+    blockers.push('a storage conflict decision is active');
+  }
+  try {
+    const status = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8'));
+    if (status.status && !['idle', 'waiting-backend'].includes(status.status)) blockers.push('torrent acquisition is active');
+  } catch (error) {
+    if (error.code !== 'ENOENT') blockers.push('torrent acquisition status is being updated');
+  }
+  return [...new Set(blockers)];
+}
+
+function restartTorrentWorkerForStorageChange() {
+  if (serverShuttingDown) return;
+  if (!torrentWorkerProcess) {
+    if (torrentWorkerRestartTimer) clearTimeout(torrentWorkerRestartTimer);
+    torrentWorkerRestartTimer = setTimeout(() => {
+      torrentWorkerRestartTimer = null;
+      startTorrentFolderWorker();
+    }, 50);
+    torrentWorkerRestartTimer.unref?.();
+    return;
+  }
+  torrentWorkerStorageRestart = true;
+  try { torrentWorkerProcess.kill('SIGTERM'); }
+  catch (error) { console.warn('[torrent-folder] Could not restart worker for media storage change:', error.message || error); }
+}
+
+async function reconcileRemovableMediaStorage() {
+  if (serverShuttingDown) return;
+  if (mediaStorageMigrationPromise) {
+    if (mediaStorageMigrationTarget && !await externalStorageVolumeMounted(mediaStorageMigrationTarget)) {
+      mediaStorageMigrationAbortController?.abort(externalStorageUnavailableError());
+    }
+    return;
+  }
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return;
+  const target = await discoverExternalStorageTarget();
+  if (!target) {
+    const wasExternal = mediaDirectoryIsExternal;
+    const hadExternalTarget = Boolean(externalStorageTarget);
+    if (wasExternal || hadExternalTarget) {
+      configureMediaStorage(null, 'local');
+      console.warn('[media-storage] External volume is unavailable; YourTube is using local storage. External-only files will return when the volume is mounted again.');
+      attachMediaFolderWatcher();
+      if (wasExternal || hadExternalTarget) {
+        handleMediaFolderChange();
+        restartTorrentWorkerForStorageChange();
+      }
+    }
+    externalMediaTargetUnavailable = Boolean(configuredExternalMediaDirectory || wasExternal
+      || hadExternalTarget || mediaStorageMoveRequested || mediaStorageStatus.state === 'unavailable'
+      || Number(lastKnownExternalStorageDistribution?.files) > 0);
+    if (externalMediaTargetUnavailable) {
+      const alreadyUnavailable = mediaStorageStatus.state === 'unavailable';
+      const transitionId = alreadyUnavailable && mediaStorageStatus.transitionId ? mediaStorageStatus.transitionId : randomUUID();
+      const requestedDestination = mediaStorageMoveRequested || mediaStoragePreference;
+      const message = mediaStorageMoveRequested
+        ? `The external drive is not mounted. The requested move to ${mediaStorageMoveRequested === 'external' ? 'the drive' : 'this computer'} will resume when it reconnects.`
+        : wasExternal
+          ? 'The external drive disconnected. YourTube is using local storage for new media; drive-only files will return when it is mounted.'
+          : hadExternalTarget
+            ? 'The external drive disconnected. YourTube is using this computer; drive-only files will return when it reconnects.'
+            : 'The configured external drive is not mounted. YourTube is using local storage until it appears.';
+      updateMediaStorageStatus({ state: 'unavailable', phase: 'waiting-for-drive', message, transitionId,
+        startedAt: alreadyUnavailable ? mediaStorageStatus.startedAt : new Date().toISOString(),
+        activeDirectory: mediaDirectory, targetDirectory: configuredExternalMediaDirectory || mediaStorageStatus.targetDirectory,
+        destination: requestedDestination, waitingFor: ['external drive'] });
+      if (!alreadyUnavailable) {
+        persistMediaStorageEvent({ id: transitionId, status: 'unavailable', completedAt: '', occurredAt: new Date().toISOString(),
+          message, activeDirectory: mediaDirectory, targetDirectory: configuredExternalMediaDirectory,
+          destination: requestedDestination, actor: mediaStorageMoveRequested ? 'user' : 'system' });
+        recordMediaStorageAction({ actor: mediaStorageMoveRequested ? 'user' : 'system', action: 'media.storage_volume_unavailable', entityType: 'storage', entityId: transitionId,
+          outcome: 'fallback-local', reasonCode: 'external-volume-missing', sourceComponent: 'media-storage',
+          evidence: 'The external media volume could not be found; new media work remains on local storage.',
+          details: { activeDirectory: mediaDirectory, targetDirectory: configuredExternalMediaDirectory,
+            requestedDestination: mediaStorageMoveRequested || '' } });
+      }
+    } else {
+      updateMediaStorageStatus({ state: 'local', phase: 'idle', message: 'Using local media storage.', activeDirectory: mediaDirectory, destination: 'local', waitingFor: [] });
+    }
+    return;
+  }
+  // Volume discovery is asynchronous. A conflict decision may have started
+  // while it was in flight, so recheck before changing active storage roots.
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return;
+
+  const externalWasUnavailable = externalMediaTargetUnavailable || mediaStorageStatus.state === 'unavailable';
+  externalMediaTargetUnavailable = false;
+  const destination = mediaStorageMoveRequested || mediaStoragePreference;
+  const destinationDirectory = destination === 'external' ? target.mediaDirectory : localMediaDirectory;
+  if (!mediaStorageMoveRequested && destination === 'local') {
+    const activeTorrentStage = torrentStagingDirectory;
+    const hasActiveTorrentStage = (await readdir(activeTorrentStage).catch(() => [])).length > 0;
+    configureMediaStorage(target, 'local');
+    if (hasActiveTorrentStage) torrentStagingDirectory = activeTorrentStage;
+    if (externalWasUnavailable) {
+      const occurredAt = new Date().toISOString();
+      const message = 'External drive connected. YourTube is using this computer for new media; the drive library is available as a secondary location.';
+      const event = { id: randomUUID(), status: 'available', occurredAt, completedAt: occurredAt,
+        message, activeDirectory: mediaDirectory, targetDirectory: target.mediaDirectory,
+        externalDirectory: target.mediaDirectory, volumeRoot: target.volumeRoot || '', destination: 'local', actor: 'system' };
+      persistMediaStorageEvent(event);
+      recordMediaStorageAction({ action: 'media.storage_volume_available', entityType: 'storage', entityId: event.id,
+        outcome: 'available', reasonCode: 'external-volume-reconnected', sourceComponent: 'media-storage',
+        evidence: 'The previously unavailable external media volume was detected again.',
+        details: { activeDirectory: mediaDirectory, externalDirectory: target.mediaDirectory,
+          volumeRoot: target.volumeRoot || '', preference: 'local' } });
+    }
+    if (!['scanning', 'copying', 'finalizing'].includes(mediaStorageStatus.state)) {
+      updateMediaStorageStatus({ state: 'local', phase: 'ready', message: 'YourTube is using this computer for new media. The external drive remains available.',
+        activeDirectory: mediaDirectory, targetDirectory: target.mediaDirectory, destination: 'local', waitingFor: [] });
+    }
+    if (externalWasUnavailable) restartTorrentWorkerForStorageChange();
+    return;
+  }
+  if (!mediaStorageMoveRequested && destination === 'external'
+    && mediaDirectoryIsExternal && path.resolve(target.mediaDirectory) === path.resolve(mediaDirectory)) {
+    if (!['scanning', 'copying', 'finalizing'].includes(mediaStorageStatus.state)) {
+      updateMediaStorageStatus({ state: 'ready', phase: 'ready', message: 'YourTube is using the external media library.', activeDirectory: mediaDirectory,
+        targetDirectory: mediaDirectory, destination: 'external', waitingFor: [] });
+    }
+    return;
+  }
+  if (mediaStorageStatus.state === 'error' && Date.now() < mediaStorageRetryAt) return;
+
+  mediaStorageTransitionPending = true;
+  const sameTransition = mediaStorageStatus.transitionId
+    && mediaStorageStatus.destination === destination
+    && path.resolve(mediaStorageStatus.targetDirectory || '') === path.resolve(destinationDirectory)
+    && ['detected', 'waiting', 'error', 'unavailable'].includes(mediaStorageStatus.state);
+  const transitionId = sameTransition ? mediaStorageStatus.transitionId : randomUUID();
+  const startedAt = sameTransition && mediaStorageStatus.startedAt ? mediaStorageStatus.startedAt : new Date().toISOString();
+  if (!sameTransition) {
+    mediaStorageBlockerSignature = '';
+    mediaStorageRetryAt = 0;
+    updateMediaStorageStatus({ state: 'detected', phase: 'detected', message: `External drive detected. Preparing to move the library to ${destination === 'external' ? 'the drive' : 'this computer'}.`,
+      transitionId, startedAt, targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory,
+      activeDirectory: mediaDirectory, destination, requestedBy: mediaStorageMoveRequested ? 'user' : 'system', waitingFor: [],
+      scannedFiles: 0, totalFiles: 0, completedFiles: 0, totalBytes: 0, completedBytes: 0,
+      currentFile: '', currentFileBytes: 0, currentFileSize: 0, moved: 0, deduplicated: 0, keptLocal: 0, conflicts: 0 });
+  }
+  const blockers = await getMediaStorageBlockers();
+  if (blockers.length) {
+    const signature = blockers.join('|');
+    updateMediaStorageStatus({ state: 'waiting', phase: 'waiting-for-safe-window',
+      message: `Move to ${destination === 'external' ? 'the external drive' : 'this computer'} is waiting because ${blockers[0]}.`, transitionId, startedAt,
+      targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory, activeDirectory: mediaDirectory,
+      destination, requestedBy: mediaStorageMoveRequested ? 'user' : 'system', waitingFor: blockers });
+    if (signature !== mediaStorageBlockerSignature) {
+      mediaStorageBlockerSignature = signature;
+      recordMediaStorageAction({ actor: mediaStorageMoveRequested ? 'user' : 'system', action: 'media.storage_migration_waiting', entityType: 'storage', entityId: transitionId,
+        outcome: 'waiting', reasonCode: 'active-work-protected', sourceComponent: 'media-storage',
+        evidence: 'Storage migration is waiting for active media work to reach a safe point.', details: { blockers, destination } });
+    }
+    mediaStorageTransitionPending = false;
+    return;
+  }
+  mediaStorageBlockerSignature = '';
+  mediaStorageMigrationTarget = target;
+  mediaStorageMigrationAbortController = new AbortController();
+  const migrationSignal = mediaStorageMigrationAbortController.signal;
+  const assertMigrationStorageAvailable = () => assertExternalStorageAvailable(target, migrationSignal);
+  updateMediaStorageStatus({ state: 'scanning', phase: 'preparing', message: `Starting the safe move to ${destination === 'external' ? 'the external drive' : 'this computer'}.`,
+    transitionId, startedAt, targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory,
+    activeDirectory: mediaDirectory, destination, requestedBy: mediaStorageMoveRequested ? 'user' : 'system', waitingFor: [] });
+  recordMediaStorageAction({ actor: mediaStorageMoveRequested ? 'user' : 'system', action: 'media.storage_migration_started', entityType: 'storage', entityId: transitionId,
+    outcome: 'started', reasonCode: mediaStorageMoveRequested ? 'user-requested-location-change' : 'external-volume-detected', sourceComponent: 'media-storage',
+    evidence: 'No conflicting media jobs were active; verified asset migration has started.',
+    details: { actor: mediaStorageMoveRequested ? 'user' : 'system', destination,
+      activeDirectory: mediaDirectory, targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory } });
+  mediaStorageMigrationPromise = (async () => {
+    try {
+      const destinationMedia = destination === 'external' ? target.mediaDirectory : localMediaDirectory;
+      const destinationImages = destination === 'external' ? target.imageCacheDirectory : localImageCacheDirectory;
+      const destinationQuarantine = destination === 'external' ? target.quarantineDirectory : localQuarantineDirectory;
+      const destinationTranscriptions = destination === 'external' ? target.transcriptionAudioDirectory : localTranscriptionAudioDirectory;
+      const sourceMedia = destination === 'external' ? localMediaDirectory : target.mediaDirectory;
+      const sourceImages = destination === 'external' ? localImageCacheDirectory : target.imageCacheDirectory;
+      const sourceQuarantine = destination === 'external' ? localQuarantineDirectory : target.quarantineDirectory;
+      const sourceTranscriptions = destination === 'external' ? localTranscriptionAudioDirectory : target.transcriptionAudioDirectory;
+      await Promise.all([
+        mkdir(destinationMedia, { recursive: true }),
+        mkdir(destinationImages, { recursive: true }),
+        mkdir(destinationQuarantine, { recursive: true }),
+        destination === 'external' ? mkdir(target.torrentStagingDirectory, { recursive: true }) : Promise.resolve(),
+        keepTranscriptionAudio ? mkdir(destinationTranscriptions, { recursive: true }) : Promise.resolve()
+      ]);
+      const localTorrentStageEntries = await readdir(localTorrentStagingDirectory).catch(() => []);
+      const currentTorrentStageEntries = await readdir(torrentStagingDirectory).catch(() => []);
+      if (currentTorrentStageEntries.length) {
+        target.torrentStagingDirectory = torrentStagingDirectory;
+        console.log('[media-storage] Keeping the active torrent staging path so qBittorrent seeding paths stay intact.');
+      } else if (localTorrentStageEntries.length) {
+        target.torrentStagingDirectory = localTorrentStagingDirectory;
+        console.log('[media-storage] Keeping the existing local torrent staging path so qBittorrent seeding paths stay intact.');
+      } else if (destination === 'local') {
+        target.torrentStagingDirectory = localTorrentStagingDirectory;
+      }
+      const preservedTorrentStagingDirectory = target.torrentStagingDirectory;
+      console.log(`[media-storage] Moving library assets to ${destinationDirectory}; verifying files before removing each source.`);
+      const trees = [
+        [sourceMedia, destinationMedia, 'media'],
+        [sourceImages, destinationImages, 'images'],
+        [sourceQuarantine, destinationQuarantine, 'quarantine']
+      ];
+      if (keepTranscriptionAudio) trees.push([sourceTranscriptions, destinationTranscriptions, 'transcription']);
+      await assertMigrationStorageAvailable();
+      const files = await scanMediaStorageTrees(trees, assertMigrationStorageAvailable);
+      const keepLocalPaths = new Set(database.prepare(`SELECT k.local_path AS localPath
+        FROM kept_local_media k JOIN video_preferences p ON p.video_id = k.video_id AND p.kept = 1
+        WHERE k.status = 'ready' AND k.local_path <> ''`).all()
+        .map(row => path.resolve(row.localPath)));
+      const keepLocalVideoIds = new Set(database.prepare('SELECT video_id FROM video_preferences WHERE kept = 1').all()
+        .map(row => String(row.video_id)));
+      for (const file of files) {
+        if (destination !== 'external' || file.category !== 'media') continue;
+        const basename = path.basename(file.sourcePath);
+        const mediaId = basename.split('.')[0];
+        file.preserveSource = keepLocalPaths.has(path.resolve(file.sourcePath)) || keepLocalVideoIds.has(mediaId);
+      }
+      const keptLocalFiles = files.filter(file => file.preserveSource);
+      if (keptLocalFiles.length) {
+        console.log(`[media-storage] Preserving ${keptLocalFiles.length} kept media assets on this computer while copying them to the external library.`);
+      }
+      const isKeptVideo = database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1');
+      updateMediaStorageStatus({ state: 'copying', phase: 'copying', message: files.length
+        ? `Moving media, images, and related assets to ${destination === 'external' ? 'the external drive' : 'this computer'}${keptLocalFiles.length ? ` · keeping ${keptLocalFiles.length} kept media assets on this computer` : ''}.`
+        : `No assets need moving. Switching the library to ${destination === 'external' ? 'the external drive' : 'this computer'}.`,
+      totalFiles: files.length, totalBytes: files.reduce((total, file) => total + file.size, 0),
+      scannedFiles: files.length, scannedBytes: mediaStorageStatus.scannedBytes || 0,
+      completedFiles: 0, completedBytes: 0, currentFile: '', currentFileBytes: 0, currentFileSize: 0, keptLocal: 0 });
+      for (const file of files) {
+        await assertMigrationStorageAvailable();
+        if (destination === 'external' && file.category === 'media') {
+          const mediaId = path.basename(file.sourcePath).split('.')[0];
+          file.preserveSource = Boolean(file.preserveSource || isKeptVideo.get(mediaId));
+        }
+        const currentFile = path.basename(file.sourcePath);
+        let currentFileBytes = 0;
+        updateMediaStorageStatus({ currentFile, currentFileBytes: 0, currentFileSize: file.size,
+          message: `Moving ${currentFile}` });
+        const result = await moveStorageFile(file.sourcePath, file.destinationPath, (bytes, phase) => {
+          currentFileBytes = Math.min(file.size, currentFileBytes + bytes);
+          const now = Date.now();
+          if (phase !== 'verifying' && now - mediaStorageProgressUpdatedAt < 150) return;
+          mediaStorageProgressUpdatedAt = now;
+          updateMediaStorageStatus({ phase, currentFileBytes, currentFileSize: file.size,
+            message: phase === 'verifying' ? `Verifying ${currentFile}` : `Moving ${currentFile}` });
+        }, { assertAvailable: assertMigrationStorageAvailable, signal: migrationSignal, context: {
+          migrationId: transitionId, category: file.category, relativePath: file.relativePath,
+          sourcePath: file.sourcePath, destinationPath: file.destinationPath,
+          sourceLabel: destination === 'external' ? 'This computer' : 'External drive',
+          destinationLabel: destination === 'external' ? 'External drive' : 'This computer'
+        }, preserveSource: Boolean(file.preserveSource) });
+        const moved = mediaStorageStatus.moved + Number(['moved', 'reconciled-source'].includes(result));
+        const deduplicated = mediaStorageStatus.deduplicated + Number(['deduplicated', 'reconciled-destination'].includes(result));
+        const keptLocal = mediaStorageStatus.keptLocal + Number(result.startsWith('kept-local-copy-'));
+        const conflicts = mediaStorageStatus.conflicts + Number(result === 'conflict');
+        updateMediaStorageStatus({ moved, deduplicated, keptLocal, conflicts,
+          completedFiles: mediaStorageStatus.completedFiles + 1,
+          completedBytes: mediaStorageStatus.completedBytes + file.size,
+          currentFile: '', currentFileBytes: 0, currentFileSize: 0,
+          message: result === 'kept-local-copy-created' || result === 'kept-local-copy-reconciled'
+            ? `Copied ${currentFile} to the external library and kept its local copy.`
+            : result === 'kept-local-copy-preserved'
+              ? `Verified the external copy of ${currentFile}; its local copy remains in place.`
+              : file.preserveSource && result === 'conflict'
+                ? `Kept ${currentFile} on this computer; its external copy needs reconciliation.`
+                : `Processed ${mediaStorageStatus.completedFiles + 1} of ${files.length} assets.` });
+      }
+      updateMediaStorageStatus({ state: 'finalizing', phase: 'finalizing', message: 'Finishing the library switch and refreshing media indexes.' });
+      const requestedBy = mediaStorageStatus.requestedBy || 'system';
+      const userRequestedMove = Boolean(mediaStorageMoveRequested);
+      mediaStoragePreference = destination;
+      database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
+        .run('media_storage_preference', destination, new Date().toISOString());
+      database.prepare('DELETE FROM app_settings WHERE setting_key = ?').run('media_storage_move_requested');
+      mediaStorageMoveRequested = '';
+      configureMediaStorage(target, destination);
+      torrentStagingDirectory = preservedTorrentStagingDirectory;
+      await mediaStorageLocationCounts();
+      await requeueKeptLocalCopiesAfterStorageChange();
+      mediaFolderMissingCandidates.clear();
+      const moved = mediaStorageStatus.moved;
+      const deduplicated = mediaStorageStatus.deduplicated;
+      const keptLocal = mediaStorageStatus.keptLocal;
+      const conflicts = mediaStorageStatus.conflicts;
+      const totalBytes = mediaStorageStatus.totalBytes;
+      const completedAt = new Date().toISOString();
+      const keepSummary = keptLocal
+        ? ` ${keptLocal} kept media assets remain available on this computer.`
+        : '';
+      const successMessage = `Library is ready on ${destination === 'external' ? 'the external drive' : 'this computer'}. ${moved} moved, ${deduplicated} identical copies merged, ${conflicts} different files kept at their source.${keepSummary}`;
+      updateMediaStorageStatus({ state: destination === 'external' ? 'ready' : 'local', phase: 'ready', message: successMessage,
+        activeDirectory: mediaDirectory, targetDirectory: mediaDirectory, externalDirectory: target.mediaDirectory,
+        destination, requestedBy, waitingFor: [], currentFile: '', currentFileBytes: 0 });
+      const previousEvent = mediaStorageStatus.lastEvent;
+      const alreadyConfirmed = !userRequestedMove && moved === 0 && deduplicated === 0 && keptLocal === 0 && conflicts === 0
+        && previousEvent?.status === 'completed'
+        && path.resolve(previousEvent.targetDirectory || '') === path.resolve(mediaDirectory)
+        && previousEvent.destination === destination;
+      if (!alreadyConfirmed) {
+        persistMediaStorageEvent({ id: transitionId, status: 'completed', occurredAt: startedAt, completedAt,
+          message: successMessage, activeDirectory: mediaDirectory, targetDirectory: mediaDirectory,
+          externalDirectory: target.mediaDirectory, volumeRoot: target.volumeRoot || '', destination, actor: requestedBy,
+          moved, deduplicated, keptLocal, conflicts, totalFiles: mediaStorageStatus.totalFiles, totalBytes });
+        recordMediaStorageAction({ actor: requestedBy, action: 'media.storage_migration_completed', entityType: 'storage', entityId: transitionId,
+          outcome: conflicts ? 'completed-with-conflicts' : 'completed', reasonCode: userRequestedMove ? 'user-requested-location-change' : 'selected-library-location-active',
+          sourceComponent: 'media-storage', evidence: 'The chosen library location is active after each asset was moved or verified.',
+          details: { actor: requestedBy, destination, activeDirectory: mediaDirectory, externalDirectory: target.mediaDirectory,
+            volumeRoot: target.volumeRoot || '',
+            moved, deduplicated, keptLocal, conflicts, totalFiles: mediaStorageStatus.totalFiles, totalBytes } });
+      } else {
+        recordMediaStorageAction({ action: 'media.storage_migration_verified', entityType: 'storage', entityId: transitionId,
+          outcome: 'already-ready', reasonCode: 'external-library-unchanged', sourceComponent: 'media-storage',
+          evidence: 'The selected library location was already confirmed and no additional assets required moving.',
+          details: { destination, activeDirectory: mediaDirectory } });
+      }
+      console.log(`[media-storage] ${successMessage} Active path: ${mediaDirectory}`);
+      attachMediaFolderWatcher();
+      handleMediaFolderChange();
+      restartTorrentWorkerForStorageChange();
+    } catch (error) {
+      const requestedBy = mediaStorageStatus.requestedBy || (mediaStorageMoveRequested ? 'user' : 'system');
+      const volumeIsMounted = await externalStorageVolumeMounted(target);
+      if (serverShuttingDown) {
+        const message = 'Library move paused for server shutdown. It will resume after restart; source files remain safe.';
+        updateMediaStorageStatus({ state: 'waiting', phase: 'paused', message, currentFile: '', currentFileBytes: 0 });
+        recordMediaStorageAction({ actor: requestedBy, action: 'media.storage_migration_paused', entityType: 'storage', entityId: transitionId,
+          outcome: 'paused-for-restart', reasonCode: 'server-shutdown', sourceComponent: 'media-storage',
+          evidence: 'The active library move was interrupted by graceful shutdown; it will be reconciled on the next start.',
+          details: { destination, targetDirectory: destinationDirectory, completedFiles: mediaStorageStatus.completedFiles,
+            totalFiles: mediaStorageStatus.totalFiles, keptLocal: mediaStorageStatus.keptLocal,
+            error: error.message || String(error) } });
+      } else if (!volumeIsMounted || error.code === 'EXTERNAL_MEDIA_UNAVAILABLE') {
+        externalMediaTargetUnavailable = true;
+        configureMediaStorage(null, 'local');
+        attachMediaFolderWatcher();
+        handleMediaFolderChange();
+        restartTorrentWorkerForStorageChange();
+        const message = 'The external drive disconnected during the move. Progress is paused, source files are retained, and the move will resume when the drive reconnects.';
+        updateMediaStorageStatus({ state: 'unavailable', phase: 'waiting-for-drive', message, activeDirectory: mediaDirectory,
+          targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory, destination,
+          requestedBy, waitingFor: ['external drive'], currentFile: '', currentFileBytes: 0 });
+        persistMediaStorageEvent({ id: transitionId, status: 'unavailable', occurredAt: startedAt, completedAt: '', message,
+          activeDirectory: mediaDirectory, targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory,
+          volumeRoot: target.volumeRoot || '', destination, actor: requestedBy,
+          moved: mediaStorageStatus.moved, deduplicated: mediaStorageStatus.deduplicated,
+          keptLocal: mediaStorageStatus.keptLocal, conflicts: mediaStorageStatus.conflicts, totalFiles: mediaStorageStatus.totalFiles,
+          completedFiles: mediaStorageStatus.completedFiles, totalBytes: mediaStorageStatus.totalBytes,
+          completedBytes: mediaStorageStatus.completedBytes });
+        recordMediaStorageAction({ actor: requestedBy, action: 'media.storage_migration_paused', entityType: 'storage', entityId: transitionId,
+          outcome: 'paused-drive-removed', reasonCode: 'external-volume-removed-during-move', sourceComponent: 'media-storage',
+          evidence: 'The external drive disappeared during migration; source files were retained and the move remains resumable.',
+          details: { destination, activeDirectory: mediaDirectory, targetDirectory: destinationDirectory,
+            externalDirectory: target.mediaDirectory, completedFiles: mediaStorageStatus.completedFiles,
+            totalFiles: mediaStorageStatus.totalFiles, moved: mediaStorageStatus.moved,
+            deduplicated: mediaStorageStatus.deduplicated, keptLocal: mediaStorageStatus.keptLocal,
+            conflicts: mediaStorageStatus.conflicts } });
+        console.warn('[media-storage] External drive disconnected during migration; move paused and will resume when it reconnects.');
+      } else {
+        externalMediaTargetUnavailable = false;
+        mediaStorageRetryAt = Date.now() + 30_000;
+        const message = `The library move did not finish. YourTube kept the current location active and retained any source files that did not transfer. ${error.message || error}`;
+        updateMediaStorageStatus({ state: 'error', phase: 'error', message, activeDirectory: mediaDirectory,
+          targetDirectory: destinationDirectory, externalDirectory: target.mediaDirectory, destination,
+          requestedBy, waitingFor: [], currentFile: '', currentFileBytes: 0 });
+        persistMediaStorageEvent({ id: transitionId, status: 'error', occurredAt: startedAt, completedAt: new Date().toISOString(),
+          message, activeDirectory: mediaDirectory, targetDirectory: destinationDirectory,
+          externalDirectory: target.mediaDirectory, destination,
+          moved: mediaStorageStatus.moved, deduplicated: mediaStorageStatus.deduplicated,
+          keptLocal: mediaStorageStatus.keptLocal, conflicts: mediaStorageStatus.conflicts, totalFiles: mediaStorageStatus.totalFiles,
+          completedFiles: mediaStorageStatus.completedFiles, totalBytes: mediaStorageStatus.totalBytes,
+          completedBytes: mediaStorageStatus.completedBytes });
+        recordMediaStorageAction({ actor: requestedBy, action: 'media.storage_migration_failed', entityType: 'storage', entityId: transitionId,
+          outcome: 'failed-source-retained', reasonCode: 'migration-error', sourceComponent: 'media-storage',
+          evidence: 'The move failed; the active location remains in use and unfinished source files were retained.',
+          details: { destination, activeDirectory: mediaDirectory, targetDirectory: destinationDirectory,
+            externalDirectory: target.mediaDirectory, error: error.message || String(error),
+            moved: mediaStorageStatus.moved, deduplicated: mediaStorageStatus.deduplicated,
+            keptLocal: mediaStorageStatus.keptLocal, conflicts: mediaStorageStatus.conflicts, completedFiles: mediaStorageStatus.completedFiles,
+            totalFiles: mediaStorageStatus.totalFiles } });
+        console.error('[media-storage] Could not finish moving the library; current storage remains active and unfinished source files were retained:', error.message || error);
+      }
+    } finally {
+      mediaStorageMigrationPromise = null;
+      mediaStorageMigrationTarget = null;
+      mediaStorageMigrationAbortController = null;
+      mediaStorageTransitionPending = false;
+    }
+  })();
+  await mediaStorageMigrationPromise;
+}
+
+async function refreshExternalStorageAvailability() {
+  if (!externalMediaTargetUnavailable || mediaStorageMigrationPromise || serverShuttingDown
+    || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return false;
+  const target = await discoverExternalStorageTarget().catch(() => null);
+  if (!target || !externalMediaTargetUnavailable) return false;
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return false;
+  // Make the reconnected volume visible to reads immediately while preserving
+  // whichever root is currently active. Reconciliation can then resume a
+  // requested move without making the status endpoint wait for the full copy.
+  configureMediaStorage(target, mediaDirectoryIsExternal ? 'external' : 'local');
+  externalMediaTargetUnavailable = false;
+  reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Reconnected-drive reconciliation failed:', error.message || error));
+  return true;
+}
+
 function getStoredMediaPath(id, knownKind = '') {
   const kind = knownKind || database.prepare('SELECT kind FROM videos WHERE video_id = ?').get(id)?.kind;
   const torrentSource = kind !== 'short' && database.prepare('SELECT 1 FROM torrent_media_sources WHERE video_id = ?').get(id);
-  const directories = kind === 'short'
-    ? [shortsMediaDirectory, mediaDirectory]
-    : torrentSource ? [torrentMediaDirectory, mediaDirectory, shortsMediaDirectory] : [mediaDirectory, torrentMediaDirectory, shortsMediaDirectory];
+  const orderedRoots = mediaStorageConflicts.has(id)
+    ? [...mediaStorageRoots].sort((a, b) => Number(b.directory === mediaDirectory) - Number(a.directory === mediaDirectory))
+    : mediaStorageRoots;
+  // A stale path under /Volumes can still exist on the laptop after eject.
+  // Never treat files on that underlying mount-point directory as library media.
+  const mountedRoots = orderedRoots.filter(root => mediaStorageRootIsMountedSync(root.directory));
+  const directories = mountedRoots.flatMap(root => kind === 'short'
+    ? [root.shorts, root.directory]
+    : torrentSource ? [root.torrents, root.directory, root.shorts] : [root.directory, root.torrents, root.shorts]);
+  const candidates = [];
   for (const directory of directories) {
     for (const extension of Object.keys(mediaContentTypes)) {
       const candidate = path.join(directory, `${id}.${extension}`);
-      if (existsSync(candidate)) return candidate;
+      try {
+        const info = statSync(candidate);
+        if (info.isFile()) candidates.push(candidate);
+      } catch {}
     }
   }
-  return '';
+  if (!candidates.length) return '';
+
+  // When a move finds two different files with the same media ID, preserve
+  // both copies but serve the exact file identity previously integrity-checked.
+  // The active storage root alone is not sufficient to choose between them.
+  const integrity = database.prepare(`SELECT integrity_status AS status, integrity_file_size AS fileSize,
+    integrity_file_mtime_ms AS fileMtimeMs, integrity_file_identity AS fileIdentity
+    FROM downloads WHERE video_id = ?`).get(id);
+  if (integrity?.fileIdentity && ['verified', 'container-checked', 'torrent-verified'].includes(integrity.status)) {
+    for (const candidate of candidates) {
+      try {
+        const info = statSync(candidate);
+        if (info.isFile() && mediaIntegrityFileIdentity(info) === integrity.fileIdentity) return candidate;
+      } catch {}
+    }
+    const expectedSize = Number(integrity.fileSize);
+    const expectedMtime = Number(integrity.fileMtimeMs);
+    if (expectedSize > 0 && expectedMtime > 0) {
+      for (const candidate of candidates) {
+        try {
+          const info = statSync(candidate);
+          if (info.isFile() && info.size === expectedSize && Math.abs(info.mtimeMs - expectedMtime) < 1) return candidate;
+        } catch {}
+      }
+    }
+  }
+  return candidates[0];
 }
 
 function getVideoMediaDirectory(id) {
   if (database.prepare("SELECT 1 FROM videos WHERE video_id = ? AND kind = 'short'").get(id)) return shortsMediaDirectory;
   if (database.prepare('SELECT 1 FROM torrent_media_sources WHERE video_id = ?').get(id)) return torrentMediaDirectory;
   return mediaDirectory;
+}
+
+function localVideoMediaDirectory(id) {
+  if (database.prepare("SELECT 1 FROM videos WHERE video_id = ? AND kind = 'short'").get(id)) return path.join(localMediaDirectory, 'shorts');
+  if (database.prepare('SELECT 1 FROM torrent_media_sources WHERE video_id = ?').get(id)) return path.join(localMediaDirectory, 'torrents');
+  return localMediaDirectory;
+}
+
+function pathIsWithin(parent, candidate) {
+  const relative = path.relative(path.resolve(parent), path.resolve(candidate));
+  return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function keptLocalMediaState(id) {
+  return database.prepare(`SELECT status, local_path AS localPath, source_path AS sourcePath,
+    checksum, size_bytes AS sizeBytes, copied_bytes AS copiedBytes, managed_local_copy AS managedLocalCopy,
+    message, updated_at AS updatedAt, completed_at AS completedAt
+    FROM kept_local_media WHERE video_id = ?`).get(id) || {
+    status: 'not-kept', localPath: '', sourcePath: '', checksum: '', sizeBytes: 0,
+    copiedBytes: 0, managedLocalCopy: 0, message: '', updatedAt: '', completedAt: ''
+  };
+}
+
+function updateKeptLocalMedia(id, fields = {}) {
+  const now = new Date().toISOString();
+  const current = database.prepare('SELECT created_at AS createdAt FROM kept_local_media WHERE video_id = ?').get(id);
+  const values = {
+    status: fields.status || 'queued', localPath: fields.localPath || '', sourcePath: fields.sourcePath || '',
+    checksum: fields.checksum || '', sizeBytes: Math.max(0, Number(fields.sizeBytes) || 0),
+    copiedBytes: Math.max(0, Number(fields.copiedBytes) || 0), managedLocalCopy: fields.managedLocalCopy ? 1 : 0,
+    attempts: Math.max(0, Number(fields.attempts) || 0), message: String(fields.message || '').slice(0, 1000),
+    nextAttemptAt: fields.nextAttemptAt || '', completedAt: fields.completedAt || '', createdAt: current?.createdAt || now
+  };
+  database.prepare(`INSERT INTO kept_local_media
+    (video_id, status, local_path, source_path, checksum, size_bytes, copied_bytes, managed_local_copy,
+      attempts, message, next_attempt_at, created_at, updated_at, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(video_id) DO UPDATE SET status = excluded.status, local_path = excluded.local_path,
+      source_path = excluded.source_path, checksum = excluded.checksum, size_bytes = excluded.size_bytes,
+      copied_bytes = excluded.copied_bytes, managed_local_copy = excluded.managed_local_copy,
+      attempts = excluded.attempts, message = excluded.message, next_attempt_at = excluded.next_attempt_at,
+      updated_at = excluded.updated_at, completed_at = excluded.completed_at`)
+    .run(id, values.status, values.localPath, values.sourcePath, values.checksum, values.sizeBytes,
+      values.copiedBytes, values.managedLocalCopy, values.attempts, values.message,
+      values.nextAttemptAt, values.createdAt, now, values.completedAt);
+  return keptLocalMediaState(id);
+}
+
+async function requeueKeptLocalCopiesAfterStorageChange() {
+  const now = new Date().toISOString();
+  database.prepare(`INSERT OR IGNORE INTO kept_local_media (video_id, status, message, created_at, updated_at)
+    SELECT video_id, 'queued', 'Checking the local Keep copy after a library move.', ?, ?
+    FROM video_preferences WHERE kept = 1`).run(now, now);
+  const rows = database.prepare(`SELECT k.video_id AS id, k.status, k.local_path AS localPath,
+      k.size_bytes AS sizeBytes, k.next_attempt_at AS nextAttemptAt
+    FROM kept_local_media k JOIN video_preferences p ON p.video_id = k.video_id AND p.kept = 1`).all();
+  const update = database.prepare(`UPDATE kept_local_media SET status = 'queued', copied_bytes = 0,
+    message = 'Checking the local Keep copy after a library move.', next_attempt_at = '', updated_at = ?
+    WHERE video_id = ? AND status <> 'conflict'`);
+  let changed = 0;
+  for (const row of rows) {
+    if (row.status === 'conflict') continue;
+    if (row.status === 'ready' && row.localPath && pathIsWithin(localMediaDirectory, row.localPath)) {
+      const info = await lstat(row.localPath).catch(() => null);
+      if (info?.isFile() && !info.isSymbolicLink() && info.size === Number(row.sizeBytes)) continue;
+    }
+    if (row.status === 'queued' && !row.nextAttemptAt) continue;
+    changed += update.run(now, row.id).changes;
+  }
+  if (changed) {
+    recordMediaStorageAction({ actor: 'system', action: 'media.keep_local_reconcile_scheduled', entityType: 'storage',
+      entityId: randomUUID(), outcome: 'queued', reasonCode: 'library-location-changed',
+      sourceComponent: 'kept-local-media', ruleId: 'verified-local-pin-v1',
+      evidence: 'Kept media was queued for reconciliation so every Keep remains available on this computer after the library location changes.',
+      details: { itemCount: changed, activeMediaDirectory: mediaDirectory } });
+  }
+  setTimeout(() => { void processKeptLocalMediaQueue(); }, 250).unref?.();
+}
+
+let keptLocalMediaWorkerRunning = false;
+const keptLocalMediaAbortControllers = new Map();
+async function enqueueKeptLocalCopy(id, { actor = 'user', reason = 'keep-enabled' } = {}) {
+  if (!database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(id)) return keptLocalMediaState(id);
+  const now = new Date().toISOString();
+  const previous = keptLocalMediaState(id);
+  const state = updateKeptLocalMedia(id, {
+    ...previous,
+    status: previous.status === 'ready' || previous.status === 'conflict' ? previous.status : 'queued',
+    message: previous.status === 'ready' ? 'A local copy is available on this computer.' : 'Waiting for the local-copy worker.',
+    nextAttemptAt: '', completedAt: previous.status === 'ready' ? previous.completedAt : ''
+  });
+  recordMediaStorageAction({ actor, action: 'media.keep_local_requested', entityType: 'video', entityId: id,
+    outcome: state.status, reasonCode: reason, sourceComponent: 'kept-local-media', ruleId: 'verified-local-pin-v1',
+    evidence: 'Keep is enabled; YourTube will preserve a playable local copy on this computer.',
+    details: { status: state.status, existingLocalCopy: state.status === 'ready' } });
+  void processKeptLocalMediaQueue();
+  return state;
+}
+
+async function releaseKeptLocalCopy(id, { actor = 'user' } = {}) {
+  const state = keptLocalMediaState(id);
+  keptLocalMediaAbortControllers.get(id)?.abort(Object.assign(new Error('Keep was removed while the local copy was being prepared.'), {
+    code: 'KEEP_CANCELLED'
+  }));
+  let outcome = 'released';
+  let reasonCode = 'keep-disabled';
+  if (Number(state.managedLocalCopy) === 1 && state.localPath && pathIsWithin(localMediaDirectory, state.localPath)) {
+    const info = await lstat(state.localPath).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (info?.isFile() && !info.isSymbolicLink() && state.checksum && await hashFileSha256(state.localPath) === state.checksum) {
+      await unlink(state.localPath);
+      outcome = 'managed-local-copy-removed';
+      reasonCode = 'keep-disabled-verified-copy-removed';
+    } else if (info) {
+      outcome = 'modified-local-copy-retained';
+      reasonCode = 'local-copy-changed-after-keep';
+    } else {
+      outcome = 'managed-local-copy-already-missing';
+      reasonCode = 'local-copy-missing';
+    }
+  }
+  updateKeptLocalMedia(id, { ...state, status: 'released', managedLocalCopy: 0, copiedBytes: 0,
+    message: outcome === 'modified-local-copy-retained'
+      ? 'Keep was removed. The local file was changed after YourTube copied it, so it was left in place.'
+      : 'Keep was removed.', nextAttemptAt: '', completedAt: '' });
+  recordMediaStorageAction({ actor, action: 'media.keep_local_released', entityType: 'video', entityId: id,
+    outcome, reasonCode, sourceComponent: 'kept-local-media', ruleId: 'managed-copy-safe-release-v1',
+    evidence: outcome === 'managed-local-copy-removed'
+      ? 'YourTube removed only the local copy it created after confirming its checksum still matched.'
+      : 'YourTube released the Keep pin and preserved any file it could not safely identify as its own copy.',
+    details: { localPath: state.localPath, checksum: state.checksum } });
+  return keptLocalMediaState(id);
+}
+
+async function processKeptLocalMediaQueue() {
+  if (keptLocalMediaWorkerRunning || serverShuttingDown || mediaStorageMigrationPromise
+    || mediaStorageTransitionPending || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return;
+  keptLocalMediaWorkerRunning = true;
+  try {
+    while (!serverShuttingDown) {
+      const now = new Date().toISOString();
+      const item = database.prepare(`SELECT k.video_id AS id, k.attempts AS attempts
+        FROM kept_local_media k JOIN video_preferences p ON p.video_id = k.video_id AND p.kept = 1
+        WHERE k.status IN ('queued', 'waiting-drive', 'waiting-media', 'retry')
+          AND (k.next_attempt_at = '' OR k.next_attempt_at <= ?)
+        ORDER BY CASE WHEN k.status = 'queued' THEN 0 ELSE 1 END, k.updated_at, k.video_id LIMIT 1`).get(now);
+      if (!item) break;
+      const id = item.id;
+      const localDirectory = localVideoMediaDirectory(id);
+      const localEntries = [...new Set([localDirectory, localMediaDirectory, path.join(localMediaDirectory, 'shorts'), path.join(localMediaDirectory, 'torrents')])];
+      const localCandidates = [];
+      for (const directory of localEntries) {
+        for (const extension of Object.keys(mediaContentTypes)) {
+          const candidate = path.join(directory, `${id}.${extension}`);
+          const info = await lstat(candidate).catch(() => null);
+          if (info?.isFile() && !info.isSymbolicLink()) localCandidates.push({ path: candidate, info });
+        }
+      }
+      const sourcePath = getStoredMediaPath(id);
+      if (localCandidates.length) {
+        const sourceIsLocal = sourcePath && pathIsWithin(localMediaDirectory, sourcePath);
+        if (sourceIsLocal || !sourcePath) {
+          const local = localCandidates[0];
+          const checksum = database.prepare('SELECT integrity_checksum FROM downloads WHERE video_id = ?').get(id)?.integrity_checksum || '';
+          const completedAt = new Date().toISOString();
+          updateKeptLocalMedia(id, { status: 'ready', localPath: local.path, sourcePath: sourcePath || local.path,
+            checksum, sizeBytes: local.info.size, copiedBytes: local.info.size, managedLocalCopy: 0,
+            attempts: item.attempts, message: 'A local copy is available on this computer.', completedAt });
+          recordMediaStorageAction({ action: 'media.keep_local_ready', entityType: 'video', entityId: id,
+            outcome: 'already-local', reasonCode: sourceIsLocal ? 'media-already-on-this-computer' : 'local-copy-found',
+            sourceComponent: 'kept-local-media', ruleId: 'verified-local-pin-v1',
+            evidence: 'Keep is satisfied by media already present in the local library.',
+            details: { localPath: local.path, sizeBytes: local.info.size, checksum } });
+          continue;
+        }
+        const [localChecksum, sourceChecksum] = await Promise.all([
+          hashFileSha256(localCandidates[0].path), hashFileSha256(sourcePath)
+        ]);
+        if (!database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id)) continue;
+        if (localChecksum === sourceChecksum) {
+          const local = localCandidates[0];
+          const completedAt = new Date().toISOString();
+          updateKeptLocalMedia(id, { status: 'ready', localPath: local.path, sourcePath,
+            checksum: localChecksum, sizeBytes: local.info.size, copiedBytes: local.info.size,
+            managedLocalCopy: Number(keptLocalMediaState(id).managedLocalCopy) === 1,
+            attempts: item.attempts, message: 'A matching local copy is available on this computer.', completedAt });
+          recordMediaStorageAction({ action: 'media.keep_local_ready', entityType: 'video', entityId: id,
+            outcome: 'identical-local-copy-found', reasonCode: 'sha256-match', sourceComponent: 'kept-local-media',
+            ruleId: 'verified-local-pin-v1', evidence: 'The local copy matches the available source by SHA-256.',
+            details: { localPath: local.path, sourcePath, sizeBytes: local.info.size, checksum: localChecksum } });
+          continue;
+        }
+        const current = keptLocalMediaState(id);
+        updateKeptLocalMedia(id, { ...current, status: 'conflict', localPath: localCandidates[0].path, sourcePath,
+          checksum: localChecksum, sizeBytes: localCandidates[0].info.size, copiedBytes: 0, managedLocalCopy: 0,
+          attempts: item.attempts, message: 'A different file with this media ID is already on this computer. YourTube preserved both copies.' });
+        recordMediaStorageAction({ action: 'media.keep_local_conflict', entityType: 'video', entityId: id,
+          outcome: 'preserved-both', reasonCode: 'local-source-checksum-mismatch', sourceComponent: 'kept-local-media',
+          ruleId: 'verified-local-pin-v1', evidence: 'YourTube did not overwrite a differing local file.',
+          details: { localPath: localCandidates[0].path, sourcePath, localChecksum, sourceChecksum } });
+        continue;
+      }
+      if (!sourcePath) {
+        const hasExternalLocation = externalMediaTargetUnavailable || Boolean(configuredExternalMediaDirectory)
+          || Number(database.prepare("SELECT status = 'ready' AS ready FROM downloads WHERE video_id = ?").get(id)?.ready) === 1;
+        const waitingStatus = hasExternalLocation ? 'waiting-drive' : 'waiting-media';
+        const message = waitingStatus === 'waiting-drive'
+          ? 'Waiting for the external drive to reconnect before making a local copy.'
+          : 'Waiting for this media to become available before making a local copy.';
+        updateKeptLocalMedia(id, { ...keptLocalMediaState(id), status: waitingStatus, message,
+          nextAttemptAt: new Date(Date.now() + 30_000).toISOString(), attempts: item.attempts });
+        continue;
+      }
+
+      if (!database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id)) continue;
+
+      const destination = path.join(localDirectory, path.basename(sourcePath));
+      const sourceLinkInfo = await lstat(sourcePath).catch(() => null);
+      if (!sourceLinkInfo?.isFile() || sourceLinkInfo.isSymbolicLink()) {
+        updateKeptLocalMedia(id, { ...keptLocalMediaState(id), status: 'failed', sourcePath,
+          message: 'YourTube could not safely copy this media path because it is not a regular file.' });
+        continue;
+      }
+      const sourceBefore = await stat(sourcePath);
+      const current = keptLocalMediaState(id);
+      const attempt = Number(item.attempts) + 1;
+      updateKeptLocalMedia(id, { ...current, status: 'copying', localPath: destination, sourcePath,
+        sizeBytes: sourceBefore.size, copiedBytes: 0, managedLocalCopy: 0, attempts: attempt,
+        message: 'Copying and verifying a local playback copy.', nextAttemptAt: '' });
+      recordMediaStorageAction({ action: 'media.keep_local_copy_started', entityType: 'video', entityId: id,
+        outcome: 'copying', reasonCode: 'local-replica-required', sourceComponent: 'kept-local-media',
+        ruleId: 'verified-local-pin-v1', evidence: 'YourTube is copying media to the local library without moving or modifying the source.',
+        details: { sourcePath, destination, sizeBytes: sourceBefore.size, attempt } });
+      const temporaryPath = `${destination}.${randomUUID()}.keeping`;
+      const copyAbortController = new AbortController();
+      keptLocalMediaAbortControllers.set(id, copyAbortController);
+      let sourceChecksum = '';
+      let lastProgressUpdate = 0;
+      try {
+        await mkdir(localDirectory, { recursive: true });
+        const sourceHash = createHash('sha256');
+        let copiedProgress = 0;
+        const stream = createReadStream(sourcePath);
+        stream.on('data', chunk => {
+          sourceHash.update(chunk);
+          copiedProgress += chunk.length;
+          const currentTime = Date.now();
+          if (currentTime - lastProgressUpdate > 500) {
+            lastProgressUpdate = currentTime;
+            database.prepare(`UPDATE kept_local_media SET copied_bytes = ?, updated_at = ? WHERE video_id = ? AND status = 'copying'`)
+              .run(copiedProgress, new Date().toISOString(), id);
+          }
+        });
+        await pipeline(stream, createWriteStream(temporaryPath, { flags: 'wx' }), { signal: copyAbortController.signal });
+        if (serverShuttingDown || !database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id)) {
+          throw Object.assign(new Error('Keep was removed before the local copy completed.'), { code: 'KEEP_CANCELLED' });
+        }
+        sourceChecksum = sourceHash.digest('hex');
+        const [sourceAfter, temporaryInfo, temporaryChecksum] = await Promise.all([
+          stat(sourcePath), stat(temporaryPath), hashFileSha256(temporaryPath, { signal: copyAbortController.signal })
+        ]);
+        if (sourceAfter.size !== sourceBefore.size || sourceAfter.mtimeMs !== sourceBefore.mtimeMs
+          || temporaryInfo.size !== sourceBefore.size || temporaryChecksum !== sourceChecksum) {
+          throw new Error('The source changed during copying or the local copy failed checksum verification.');
+        }
+        if (serverShuttingDown || !database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id)) {
+          throw Object.assign(new Error('Keep was removed before the local copy completed.'), { code: 'KEEP_CANCELLED' });
+        }
+        const destinationInfo = await lstat(destination).catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
+        if (destinationInfo) {
+          const existingChecksum = destinationInfo.isFile() && !destinationInfo.isSymbolicLink() ? await hashFileSha256(destination) : '';
+          if (existingChecksum !== sourceChecksum) {
+            throw Object.assign(new Error('A different file appeared at the local destination; YourTube left it untouched.'), { code: 'KEEP_CONFLICT' });
+          }
+          await unlink(temporaryPath);
+          updateKeptLocalMedia(id, { status: 'ready', localPath: destination, sourcePath, checksum: sourceChecksum,
+            sizeBytes: sourceBefore.size, copiedBytes: sourceBefore.size, managedLocalCopy: 0, attempts: attempt,
+            message: 'A matching local copy is available on this computer.', completedAt: new Date().toISOString() });
+          continue;
+        }
+        await link(temporaryPath, destination);
+        await unlink(temporaryPath);
+        const installedInfo = await stat(destination);
+        const completedAt = new Date().toISOString();
+        updateKeptLocalMedia(id, { status: 'ready', localPath: destination, sourcePath, checksum: sourceChecksum,
+          sizeBytes: installedInfo.size, copiedBytes: installedInfo.size, managedLocalCopy: 1, attempts: attempt,
+          message: 'A verified local copy is ready on this computer.', completedAt });
+        const downloadIntegrity = database.prepare(`SELECT integrity_status AS status FROM downloads WHERE video_id = ?`).get(id);
+        if (['verified', 'container-checked', 'torrent-verified'].includes(downloadIntegrity?.status)) {
+          database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?, integrity_file_mtime_ms = ?,
+            integrity_file_identity = ? WHERE video_id = ?`).run(sourceChecksum, installedInfo.size, installedInfo.mtimeMs,
+            mediaIntegrityFileIdentity(installedInfo), id);
+        }
+        recordMediaStorageAction({ action: 'media.keep_local_copy_completed', entityType: 'video', entityId: id,
+          outcome: 'verified-local-copy', reasonCode: 'sha256-match', sourceComponent: 'kept-local-media',
+          ruleId: 'verified-local-pin-v1', evidence: 'The local copy was atomically installed after matching the source SHA-256; the source remains in place.',
+          details: { sourcePath, localPath: destination, checksum: sourceChecksum, sizeBytes: installedInfo.size } });
+      } catch (error) {
+        await unlink(temporaryPath).catch(() => {});
+        const keepStillEnabled = Boolean(database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id));
+        if (error.code === 'KEEP_CANCELLED' || !keepStillEnabled) {
+          updateKeptLocalMedia(id, { ...keptLocalMediaState(id), status: keepStillEnabled && !serverShuttingDown ? 'queued' : 'released', copiedBytes: 0,
+            message: keepStillEnabled && !serverShuttingDown
+              ? 'Keep was re-enabled; the local copy will resume.'
+              : 'Keep was removed before copying finished.', nextAttemptAt: '' });
+          continue;
+        }
+        const conflict = error.code === 'KEEP_CONFLICT';
+        const retry = !serverShuttingDown && !conflict && attempt < 5;
+        updateKeptLocalMedia(id, { ...keptLocalMediaState(id), status: conflict ? 'conflict' : retry ? 'retry' : 'failed',
+          copiedBytes: 0, managedLocalCopy: 0, message: error.message || 'The local copy could not be completed.',
+          nextAttemptAt: retry ? new Date(Date.now() + 30_000).toISOString() : '' });
+        recordMediaStorageAction({ action: conflict ? 'media.keep_local_conflict' : 'media.keep_local_copy_failed', entityType: 'video', entityId: id,
+          outcome: conflict ? 'preserved-both' : retry ? 'retry-scheduled' : serverShuttingDown ? 'paused-for-restart' : 'failed',
+          reasonCode: conflict ? 'destination-changed-during-copy' : error.code || 'copy-failed',
+          sourceComponent: 'kept-local-media', ruleId: 'verified-local-pin-v1',
+          evidence: 'The source was retained; an unverified partial copy was removed.',
+          details: { sourcePath, destination, attempt, error: error.message || String(error) } });
+        if (serverShuttingDown) {
+          updateKeptLocalMedia(id, { ...keptLocalMediaState(id), status: 'queued', copiedBytes: 0,
+            message: 'Copy paused for server restart; it will resume when YourTube starts again.', nextAttemptAt: '' });
+        }
+      } finally {
+        if (keptLocalMediaAbortControllers.get(id) === copyAbortController) keptLocalMediaAbortControllers.delete(id);
+      }
+    }
+  } catch (error) {
+    console.error('[kept-local-media] Queue worker failed:', error.message || error);
+  } finally {
+    keptLocalMediaWorkerRunning = false;
+  }
 }
 
 async function ensureVideoMediaDirectory(id) {
@@ -185,6 +1504,92 @@ async function migrateLegacyShortsMedia() {
   }
 }
 
+async function listLocalMediaFiles() {
+  const ids = new Map();
+  for (const root of mediaStorageRoots.filter(item => mediaStorageRootIsMountedSync(item.directory))) {
+    for (const source of [
+      { directory: root.directory, kind: 'video' },
+      { directory: root.shorts, kind: 'short' },
+      { directory: root.torrents, kind: 'video' }
+    ]) {
+      const entries = await readdir(source.directory, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^[A-Za-z0-9_-]{11}\.(?:webm|mp4)$/i.test(entry.name)) continue;
+        const id = path.basename(entry.name, path.extname(entry.name));
+        if (!ids.has(id)) ids.set(id, source.kind);
+      }
+    }
+  }
+  return [...ids].flatMap(([id, discoveredKind]) => {
+    const kind = database.prepare('SELECT kind FROM videos WHERE video_id = ?').get(id)?.kind || discoveredKind;
+    const filePath = getStoredMediaPath(id, kind);
+    return filePath ? [{ id, kind: kind === 'short' ? 'short' : 'video', filePath }] : [];
+  });
+}
+
+async function mediaStorageLocationCounts() {
+  const locations = new Map([
+    ['local', { key: 'local', label: 'This computer', path: localMediaDirectory, files: 0, bytes: 0 }]
+  ]);
+  const externalRoot = externalStorageTarget?.mediaDirectory || configuredExternalMediaDirectory
+    || lastKnownExternalStorageDistribution?.path
+    || mediaStorageRoots.find(root => root.directory !== localMediaDirectory && configuredVolumeRoot(root.directory))?.directory || '';
+  let scannedExternal = false;
+  if (externalRoot) locations.set('external', {
+    key: 'external', label: 'External drive', path: externalRoot, files: 0, bytes: 0
+  });
+
+  const seenDirectories = new Set();
+  for (const root of mediaStorageRoots) {
+    if (!await mediaStorageRootIsMounted(root.directory)) continue;
+    const isLocal = path.resolve(root.directory) === path.resolve(localMediaDirectory);
+    const isExternal = !isLocal && (path.resolve(root.directory) === path.resolve(externalRoot)
+      || Boolean(volumeRoot));
+    if (isExternal) scannedExternal = true;
+    const key = isLocal ? 'local' : isExternal ? 'external' : 'other';
+    if (!locations.has(key)) locations.set(key, {
+      key, label: key === 'external' ? 'External drive' : 'Additional folder',
+      path: root.directory, files: 0, bytes: 0
+    });
+    const bucket = locations.get(key);
+    for (const directory of [root.directory, root.shorts, root.torrents]) {
+      const resolvedDirectory = path.resolve(directory);
+      if (seenDirectories.has(resolvedDirectory)) continue;
+      seenDirectories.add(resolvedDirectory);
+      const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^[A-Za-z0-9_-]{11}\.(?:webm|mp4)$/i.test(entry.name)) continue;
+        const info = await stat(path.join(directory, entry.name)).catch(() => null);
+        if (!info?.isFile()) continue;
+        bucket.files += 1;
+        bucket.bytes += info.size;
+      }
+    }
+  }
+
+  const actualExternalBucket = locations.get('external');
+  if (scannedExternal && actualExternalBucket) {
+    const nextSnapshot = {
+      files: actualExternalBucket.files, bytes: actualExternalBucket.bytes,
+      path: externalStorageTarget?.mediaDirectory || externalRoot,
+      volumeRoot: externalStorageTarget?.volumeRoot || configuredVolumeRoot(externalRoot),
+      recordedAt: new Date().toISOString()
+    };
+    if (!lastKnownExternalStorageDistribution
+      || lastKnownExternalStorageDistribution.files !== nextSnapshot.files
+      || lastKnownExternalStorageDistribution.bytes !== nextSnapshot.bytes
+      || lastKnownExternalStorageDistribution.path !== nextSnapshot.path
+      || lastKnownExternalStorageDistribution.volumeRoot !== nextSnapshot.volumeRoot) {
+      persistExternalStorageDistributionSnapshot(nextSnapshot);
+    }
+  } else if (actualExternalBucket && lastKnownExternalStorageDistribution) {
+    actualExternalBucket.files = Math.max(0, Number(lastKnownExternalStorageDistribution.files) || 0);
+    actualExternalBucket.bytes = Math.max(0, Number(lastKnownExternalStorageDistribution.bytes) || 0);
+  }
+
+  return [...locations.values()];
+}
+
 function getStoredMediaExtension(id) {
   const storedPath = getStoredMediaPath(id);
   return storedPath ? path.extname(storedPath).slice(1).toLowerCase() : '';
@@ -201,8 +1606,25 @@ async function markCompletedDownloadPlayableDuringIntegrity(id, downloadJob) {
 }
 
 const integrityVerificationJobs = new Map();
+const integrityVerificationQueue = [];
+const integrityVerificationConcurrency = 2;
+let integrityVerificationActive = 0;
 const integrityCheckProcesses = new Set();
-let integrityVerificationTail = Promise.resolve();
+const mediaIntegrityFailureJobs = new Map();
+const recentMediaIntegrityFailures = new Map();
+
+function formatIntegrityBytes(value) {
+  const bytes = Math.max(0, Number(value) || 0);
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let scaled = bytes / 1024;
+  let unit = units[0];
+  for (let index = 1; index < units.length && scaled >= 1024; index += 1) {
+    scaled /= 1024;
+    unit = units[index];
+  }
+  return `${scaled.toFixed(scaled >= 10 ? 0 : 1)} ${unit}`;
+}
 
 function integrityPauseError() {
   return Object.assign(new Error('The local integrity check was paused.'), { code: 'INTEGRITY_PAUSED' });
@@ -403,9 +1825,43 @@ function runFfmpegAudioExtract(filePath, outputPath, timeoutMs, onProgress = nul
 }
 
 function hasSavedIntegrityChecksum(id) {
-  const integrity = database.prepare(`SELECT integrity_status AS status, integrity_checksum AS checksum
+  const integrity = database.prepare(`SELECT integrity_status AS status, integrity_checksum AS checksum,
+    integrity_file_size AS fileSize, integrity_file_mtime_ms AS fileMtimeMs,
+    integrity_file_identity AS fileIdentity
     FROM downloads WHERE video_id = ?`).get(id);
-  return ['verified', 'container-checked'].includes(integrity?.status) && /^[a-f0-9]{64}$/i.test(String(integrity?.checksum || ''));
+  if (['verified', 'container-checked'].includes(integrity?.status)
+    && /^[a-f0-9]{64}$/i.test(String(integrity?.checksum || ''))) {
+    if (!integrity.fileIdentity) return true;
+    const filePath = getStoredMediaPath(id);
+    if (!filePath) return false;
+    try {
+      const file = statSync(filePath);
+      return file.isFile() && file.size === Number(integrity.fileSize)
+        && Math.abs(file.mtimeMs - Number(integrity.fileMtimeMs)) < 1
+        && mediaIntegrityFileIdentity(file) === integrity.fileIdentity;
+    } catch { return false; }
+  }
+  if (integrity?.status !== 'torrent-verified' || keepTranscriptionAudio
+    || !database.prepare('SELECT 1 FROM torrent_media_sources WHERE video_id = ?').get(id)
+    || !integrity.fileIdentity) return false;
+  const filePath = getStoredMediaPath(id);
+  if (!filePath) return false;
+  try {
+    const file = statSync(filePath);
+    return file.isFile() && file.size === Number(integrity.fileSize)
+      && Math.abs(file.mtimeMs - Number(integrity.fileMtimeMs)) < 1
+      && mediaIntegrityFileIdentity(file) === integrity.fileIdentity;
+  } catch { return false; }
+}
+
+function mediaIntegrityFileIdentity(file) {
+  return JSON.stringify([
+    Number(file?.dev) || 0,
+    Number(file?.ino) || 0,
+    Number(file?.size) || 0,
+    Number(file?.mtimeMs || 0).toFixed(3),
+    Number(file?.ctimeMs || 0).toFixed(3)
+  ]);
 }
 
 function runFfmpegIntegrityDecode(filePath, timeoutMs, { durationSeconds = 0, onProgress = null, audioOutputPath = '', downloadJob = null } = {}) {
@@ -606,9 +2062,17 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
   database.prepare(`INSERT OR IGNORE INTO downloads (video_id, status, message, progress, stage, updated_at, origin)
     VALUES (?, 'importing', 'Checking a local media file before saving it to the library.', 0, 'Checking file integrity', ?, 'media-folder')`).run(id, now);
   const previous = database.prepare(`SELECT integrity_status AS integrityStatus,
-    integrity_checked_at AS checkedAt, integrity_checksum AS checksum
+    integrity_checked_at AS checkedAt, integrity_checksum AS checksum, origin
     FROM downloads WHERE video_id = ?`).get(id);
   const priorCheckValid = ['verified', 'container-checked'].includes(previous?.integrityStatus);
+  const title = database.prepare('SELECT title FROM videos WHERE video_id = ?').get(id)?.title || '';
+  const source = downloadJob?.mediaFolderImport ? 'media-folder import'
+    : String(downloadJob?.origin || previous?.origin || 'library recheck');
+  console.info([
+    `[integrity] Started ${id}${title ? ` · ${String(title).slice(0, 120)}` : ''}`,
+    formatIntegrityBytes(before.size), path.basename(filePath), `source ${source}`,
+    priorCheckValid ? 'saved-checksum verification' : 'full media decode + SHA-256'
+  ].join(' · '));
   if (downloadJob) {
     downloadJob.integrityChecking = true;
     downloadJob.integrityProgress = null;
@@ -618,7 +2082,12 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
       : 'Verifying media integrity…';
     saveDownload(id, downloadJob.mediaFolderImport ? 'importing' : 'downloading', '', downloadJob.progress, downloadJob.stage);
   }
+  let lastLoggedIntegrityPhase = '';
   const reportIntegrityProgress = (progress, phase) => {
+    if (phase && phase !== lastLoggedIntegrityPhase) {
+      lastLoggedIntegrityPhase = phase;
+      console.info(`[integrity] ${id} · ${phase}`);
+    }
     if (!downloadJob) return;
     downloadJob.integrityPhase = phase;
     downloadJob.integrityProgress = Number.isFinite(progress) ? Math.max(0, Math.min(100, progress)) : null;
@@ -639,8 +2108,8 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
       ? previous.checksum === checksum
       : false;
     if (sameSavedContent) {
-      database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?, integrity_file_mtime_ms = ?
-        WHERE video_id = ?`).run(checksum, afterChecksum.size, afterChecksum.mtimeMs, id);
+      database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?
+        WHERE video_id = ?`).run(checksum, afterChecksum.size, afterChecksum.mtimeMs, mediaIntegrityFileIdentity(afterChecksum), id);
       await ensureTranscriptionAudio(id, filePath, checksum,
         Math.min(2 * 60 * 60_000, Math.max(10 * 60_000, before.size / (1024 * 1024) * 1000)),
         durationLabelSeconds(database.prepare('SELECT duration FROM videos WHERE video_id = ?').get(id)?.duration), downloadJob);
@@ -659,6 +2128,7 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
   const timeoutMs = Math.min(2 * 60 * 60_000, Math.max(10 * 60_000, before.size / (1024 * 1024) * 1000));
   const videoDurationSeconds = durationLabelSeconds(database.prepare('SELECT duration FROM videos WHERE video_id = ?').get(id)?.duration);
   let audioTrackPresent = null;
+  reportIntegrityProgress(null, 'Inspecting media streams…');
   try { audioTrackPresent = await runFfprobeHasAudio(filePath, downloadJob); }
   catch (error) { if (error.code === 'INTEGRITY_PAUSED') throw error; }
   throwIfIntegrityPaused(downloadJob);
@@ -722,8 +2192,8 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
   const checkedAt = new Date().toISOString();
   try {
     database.prepare(`UPDATE downloads SET integrity_status = ?, integrity_checked_at = ?,
-      integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_checksum = ? WHERE video_id = ?`)
-      .run(result.status, checkedAt, after.size, after.mtimeMs, checksum, id);
+      integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = ? WHERE video_id = ?`)
+      .run(result.status, checkedAt, after.size, after.mtimeMs, mediaIntegrityFileIdentity(after), checksum, id);
   } catch (error) {
     if (tempAudioPath) await unlink(tempAudioPath).catch(() => {});
     throw error;
@@ -751,37 +2221,66 @@ function verifyLocalMediaIntegrity(id, options = {}) {
   if (active) return active;
   const { downloadJob = null } = options;
   if (downloadJob) {
-    downloadJob.integrityQueued = integrityVerificationJobs.size > 0;
+    downloadJob.integrityQueued = integrityVerificationActive >= integrityVerificationConcurrency || integrityVerificationQueue.length > 0;
     downloadJob.integrityChecking = false;
   }
-  const verification = integrityVerificationTail.catch(() => {}).then(async () => {
-    throwIfIntegrityPaused(downloadJob);
-    if (downloadJob) {
-      downloadJob.integrityQueued = false;
-      downloadJob.integrityChecking = true;
-    }
-    return verifyLocalMediaIntegrityOnce(id, options);
-  })
-    .then(result => {
-      if (downloadJob) {
-        downloadJob.integrityProgress = 100;
-        downloadJob.integrityPhase = 'Integrity check complete';
-      }
-      return result;
-    })
-    .finally(() => {
-      if (downloadJob) downloadJob.integrityChecking = false;
-      if (integrityVerificationJobs.get(id) === verification) integrityVerificationJobs.delete(id);
-    });
+  let resolveVerification;
+  let rejectVerification;
+  const verification = new Promise((resolve, reject) => {
+    resolveVerification = resolve;
+    rejectVerification = reject;
+  });
   integrityVerificationJobs.set(id, verification);
-  integrityVerificationTail = verification.catch(() => {});
+  integrityVerificationQueue.push({ id, options, downloadJob, verification, resolveVerification, rejectVerification });
+  if (downloadJob?.integrityQueued) {
+    console.info(`[integrity] Queued ${id} · waiting for one of ${integrityVerificationConcurrency} integrity slots.`);
+  }
+  runNextIntegrityVerifications();
   return verification;
+}
+
+function runNextIntegrityVerifications() {
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return;
+  while (integrityVerificationActive < integrityVerificationConcurrency && integrityVerificationQueue.length) {
+    const task = integrityVerificationQueue.shift();
+    integrityVerificationActive += 1;
+    if (task.downloadJob) task.downloadJob.integrityQueued = false;
+    const startedAt = Date.now();
+    Promise.resolve()
+      .then(() => {
+        throwIfIntegrityPaused(task.downloadJob);
+        return verifyLocalMediaIntegrityOnce(task.id, task.options);
+      })
+      .then(result => {
+        console.info([
+          `[integrity] Completed ${task.id} · ${result.status}`,
+          result.cached ? 'saved checksum matched' : 'full check passed',
+          `SHA-256 ${String(result.checksum || '').slice(0, 16)}`,
+          `${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+        ].join(' · '));
+        if (task.downloadJob) {
+          task.downloadJob.integrityProgress = 100;
+          task.downloadJob.integrityPhase = 'Integrity check complete';
+        }
+        task.resolveVerification(result);
+      }, error => {
+        const detail = String(error?.message || error || 'Unknown integrity check error').replace(/\s+/g, ' ').slice(0, 500);
+        if (error?.code === 'INTEGRITY_PAUSED') console.info(`[integrity] Paused ${task.id} · ${detail}`);
+        else console.warn(`[integrity] Failed ${task.id} · ${error?.code || 'error'} · ${detail}`);
+        task.rejectVerification(error);
+      })
+      .finally(() => {
+        if (task.downloadJob) task.downloadJob.integrityChecking = false;
+        if (integrityVerificationJobs.get(task.id) === task.verification) integrityVerificationJobs.delete(task.id);
+        integrityVerificationActive = Math.max(0, integrityVerificationActive - 1);
+        runNextIntegrityVerifications();
+      });
+  }
 }
 
 async function quarantineMediaFile(id) {
   const filePath = getStoredMediaPath(id);
   if (!filePath) return '';
-  const quarantineDirectory = path.join(dataDirectory, 'quarantine');
   await mkdir(quarantineDirectory, { recursive: true });
   const names = await readdir(quarantineDirectory);
   await Promise.all(names.filter(name => name.startsWith(`${id}-`)).map(name => unlink(path.join(quarantineDirectory, name)).catch(() => {})));
@@ -798,7 +2297,7 @@ async function quarantineMediaFile(id) {
     await unlink(filePath);
   }
   database.prepare(`UPDATE downloads SET integrity_status = 'failed', integrity_checked_at = ?,
-    integrity_file_size = 0, integrity_file_mtime_ms = 0, integrity_checksum = '' WHERE video_id = ?`)
+    integrity_file_size = 0, integrity_file_mtime_ms = 0, integrity_file_identity = '', integrity_checksum = '' WHERE video_id = ?`)
     .run(new Date().toISOString(), id);
   return target;
 }
@@ -807,461 +2306,24 @@ function hasFiniteVideoDuration(duration) {
   return /^\d{1,3}:\d{2}(?::\d{2})?$/.test(String(duration || '').trim());
 }
 
-database.exec(`
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS videos (
-    video_id TEXT PRIMARY KEY,
-    url TEXT NOT NULL,
-    title TEXT NOT NULL,
-    channel TEXT NOT NULL,
-    channel_key TEXT NOT NULL DEFAULT '',
-    channel_url TEXT NOT NULL DEFAULT '',
-    thumbnail TEXT NOT NULL,
-    avatar TEXT NOT NULL,
-    duration TEXT NOT NULL,
-    meta TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    section TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    published_at TEXT NOT NULL DEFAULT '',
-    published_at_precision TEXT NOT NULL DEFAULT '',
-    published_age TEXT NOT NULL DEFAULT ''
-  );
-  CREATE TABLE IF NOT EXISTS subscriptions (
-    channel_key TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    avatar TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    last_seen TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS channels (
-    channel_key TEXT PRIMARY KEY,
-    channel_url TEXT NOT NULL,
-    name TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    avatar TEXT NOT NULL DEFAULT '',
-    banner TEXT NOT NULL DEFAULT '',
-    subscriber_count TEXT NOT NULL DEFAULT '',
-    video_count TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS channel_items (
-    channel_key TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    tab_key TEXT NOT NULL DEFAULT 'videos',
-    position INTEGER NOT NULL,
-    added_at TEXT NOT NULL,
-    PRIMARY KEY (channel_key, video_id, tab_key)
-  );
-  CREATE INDEX IF NOT EXISTS channel_items_order ON channel_items (channel_key, tab_key, position);
-  CREATE TABLE IF NOT EXISTS channel_captures (
-    capture_id TEXT PRIMARY KEY,
-    channel_key TEXT NOT NULL,
-    tab_key TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'opening',
-    phase TEXT NOT NULL DEFAULT 'opening',
-    video_count INTEGER NOT NULL DEFAULT 0,
-    message TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS playlists (
-    playlist_id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'local',
-    kind TEXT NOT NULL DEFAULT 'playlist',
-    source_url TEXT NOT NULL DEFAULT '',
-    channel TEXT NOT NULL DEFAULT '',
-    thumbnail TEXT NOT NULL DEFAULT '',
-    rules_json TEXT NOT NULL DEFAULT '{}',
-    declared_item_count INTEGER NOT NULL DEFAULT 0,
-    is_complete INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS playlist_items (
-    item_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    playlist_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    source_key TEXT NOT NULL,
-    added_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS playback_queue (
-    item_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    added_at TEXT NOT NULL,
-    source_playlist_id TEXT NOT NULL DEFAULT '',
-    source_playlist_position INTEGER NOT NULL DEFAULT -1
-  );
-  CREATE TABLE IF NOT EXISTS video_preferences (
-    video_id TEXT PRIMARY KEY,
-    not_interested INTEGER NOT NULL DEFAULT 0,
-    liked INTEGER NOT NULL DEFAULT 0,
-    liked_at TEXT NOT NULL DEFAULT '',
-    kept INTEGER NOT NULL DEFAULT 0,
-    kept_at TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS blocked_channels (
-    channel_key TEXT PRIMARY KEY,
-    channel_name TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS downloads (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT '',
-    progress REAL NOT NULL DEFAULT 0,
-    stage TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL,
-    acquired_at TEXT NOT NULL DEFAULT '',
-    started_at TEXT NOT NULL DEFAULT '',
-    expiry_paused_ms INTEGER,
-    integrity_status TEXT NOT NULL DEFAULT 'unchecked',
-    integrity_checked_at TEXT NOT NULL DEFAULT '',
-    integrity_file_size INTEGER NOT NULL DEFAULT 0,
-    integrity_file_mtime_ms REAL NOT NULL DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS media_acquisition_events (
-    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT 'youtube',
-    kind TEXT NOT NULL DEFAULT 'video',
-    file_size_bytes INTEGER NOT NULL DEFAULT 0,
-    file_checksum TEXT NOT NULL DEFAULT '',
-    file_mtime_ms REAL NOT NULL DEFAULT 0,
-    file_identity TEXT NOT NULL UNIQUE,
-    is_redownload INTEGER NOT NULL DEFAULT 0,
-    acquired_at TEXT NOT NULL,
-    method TEXT NOT NULL DEFAULT 'yt-dlp'
-  );
-  CREATE INDEX IF NOT EXISTS media_acquisition_events_video_time ON media_acquisition_events (video_id, acquired_at);
-  CREATE INDEX IF NOT EXISTS media_acquisition_events_time ON media_acquisition_events (acquired_at);
-  CREATE TABLE IF NOT EXISTS transcription_assets (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL DEFAULT 'pending_audio',
-    audio_relative_path TEXT NOT NULL DEFAULT '',
-    audio_format TEXT NOT NULL DEFAULT '',
-    audio_sample_rate INTEGER NOT NULL DEFAULT 0,
-    audio_channels INTEGER NOT NULL DEFAULT 0,
-    audio_size INTEGER NOT NULL DEFAULT 0,
-    audio_checksum TEXT NOT NULL DEFAULT '',
-    source_checksum TEXT NOT NULL DEFAULT '',
-    transcript_text TEXT NOT NULL DEFAULT '',
-    transcript_segments_json TEXT NOT NULL DEFAULT '[]',
-    transcription_model TEXT NOT NULL DEFAULT '',
-    language TEXT NOT NULL DEFAULT '',
-    transcribed_at TEXT NOT NULL DEFAULT '',
-    error TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS transcription_assets_status ON transcription_assets (status, updated_at);
-  CREATE TABLE IF NOT EXISTS download_retry_queue (
-    video_id TEXT PRIMARY KEY,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'pending',
-    next_retry_at TEXT NOT NULL,
-    last_error TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS playlist_download_queue (
-    queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id TEXT NOT NULL UNIQUE,
-    playlist_id TEXT NOT NULL,
-    queued_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS video_comments (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    comments_json TEXT NOT NULL DEFAULT '[]',
-    message TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS comment_backfill_queue (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL DEFAULT 'queued',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT NOT NULL DEFAULT '',
-    message TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS comment_backfill_queue_due ON comment_backfill_queue (status, next_attempt_at, created_at);
-  CREATE TABLE IF NOT EXISTS download_metadata (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL DEFAULT 'pending',
-    phase TEXT NOT NULL DEFAULT 'queued',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT NOT NULL DEFAULT '',
-    message TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS video_metadata (
-    video_id TEXT PRIMARY KEY,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    local_assets_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS external_media_sources (
-    video_id TEXT PRIMARY KEY,
-    provider TEXT NOT NULL,
-    source_id TEXT NOT NULL,
-    source_url TEXT NOT NULL,
-    extractor_id TEXT NOT NULL DEFAULT '',
-    issues_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    UNIQUE (provider, source_id)
-  );
-  CREATE INDEX IF NOT EXISTS external_media_sources_provider_id ON external_media_sources (provider, source_id);
-  CREATE TABLE IF NOT EXISTS torrent_media_sources (
-    video_id TEXT PRIMARY KEY,
-    info_hash TEXT NOT NULL,
-    torrent_path TEXT NOT NULL DEFAULT '',
-    torrent_name TEXT NOT NULL,
-    file_extension TEXT NOT NULL,
-    file_size_bytes INTEGER NOT NULL,
-    piece_length INTEGER NOT NULL,
-    piece_count INTEGER NOT NULL,
-    payload_checksum TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    UNIQUE (info_hash, torrent_path)
-  );
-  CREATE TABLE IF NOT EXISTS cached_images (
-    image_key TEXT PRIMARY KEY,
-    source_url TEXT NOT NULL UNIQUE,
-    content_type TEXT NOT NULL,
-    cached_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS remote_image_failures (
-    source_url TEXT PRIMARY KEY,
-    status INTEGER NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    failed_at TEXT NOT NULL,
-    retry_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS video_source_availability (
-    video_id TEXT PRIMARY KEY,
-    provider TEXT NOT NULL DEFAULT 'youtube',
-    status TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    first_available_at TEXT NOT NULL DEFAULT '',
-    last_available_at TEXT NOT NULL DEFAULT '',
-    first_unavailable_at TEXT NOT NULL DEFAULT '',
-    last_checked_at TEXT NOT NULL,
-    confidence TEXT NOT NULL DEFAULT '',
-    access_method TEXT NOT NULL DEFAULT 'public-server',
-    next_check_at TEXT NOT NULL DEFAULT '',
-    browser_status TEXT NOT NULL DEFAULT 'unknown',
-    browser_reason TEXT NOT NULL DEFAULT '',
-    browser_checked_at TEXT NOT NULL DEFAULT '',
-    browser_attempts INTEGER NOT NULL DEFAULT 0
-  );
-  CREATE TABLE IF NOT EXISTS video_source_availability_events (
-    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id TEXT NOT NULL,
-    provider TEXT NOT NULL DEFAULT 'youtube',
-    status TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT '',
-    observed_at TEXT NOT NULL,
-    access_method TEXT NOT NULL DEFAULT 'public-server',
-    confidence TEXT NOT NULL DEFAULT ''
-  );
-  CREATE INDEX IF NOT EXISTS video_source_availability_events_video ON video_source_availability_events (video_id, observed_at DESC);
-  CREATE TABLE IF NOT EXISTS video_source_rechecks (
-    video_id TEXT PRIMARY KEY,
-    method TEXT NOT NULL DEFAULT 'public-server',
-    status TEXT NOT NULL DEFAULT 'queued',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    requested_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT ''
-  );
-  -- First successfully cached video thumbnail is the video's permanent local thumbnail.
-  CREATE TABLE IF NOT EXISTS video_thumbnail_assets (
-    video_id TEXT PRIMARY KEY,
-    source_url TEXT NOT NULL,
-    image_key TEXT NOT NULL,
-    stored_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS app_settings (
-    setting_key TEXT PRIMARY KEY,
-    setting_value TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS video_views (
-    video_id TEXT PRIMARY KEY,
-    view_count INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS video_progress (
-    video_id TEXT PRIMARY KEY,
-    current_time REAL NOT NULL DEFAULT 0,
-    duration REAL NOT NULL DEFAULT 0,
-    completed INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS playback_sessions (
-    session_id TEXT PRIMARY KEY,
-    video_id TEXT NOT NULL,
-    sequence INTEGER NOT NULL DEFAULT 0,
-    playback_ms INTEGER NOT NULL DEFAULT 0,
-    content_ms INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS playback_sessions_video ON playback_sessions (video_id, updated_at);
-  CREATE TABLE IF NOT EXISTS video_duration_lookups (
-    video_id TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL,
-    extension_attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT NOT NULL DEFAULT ''
-  );
-  CREATE TABLE IF NOT EXISTS video_provisions (
-    video_id TEXT NOT NULL,
-    category TEXT NOT NULL,
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    PRIMARY KEY (video_id, category)
-  );
-  CREATE TABLE IF NOT EXISTS video_provenance (
-    video_id TEXT NOT NULL,
-    source_type TEXT NOT NULL,
-    source_key TEXT NOT NULL DEFAULT '',
-    source_label TEXT NOT NULL DEFAULT '',
-    source_url TEXT NOT NULL DEFAULT '',
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    observations INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (video_id, source_type, source_key)
-  );
-  CREATE INDEX IF NOT EXISTS video_provenance_latest ON video_provenance (video_id, last_seen DESC);
-  CREATE TABLE IF NOT EXISTS homepage_captures (
-    capture_id TEXT PRIMARY KEY,
-    captured_at TEXT NOT NULL,
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS homepage_sections (
-    capture_id TEXT NOT NULL,
-    section_key TEXT NOT NULL,
-    title TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    topic TEXT NOT NULL DEFAULT '',
-    section_position INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (capture_id, section_key)
-  );
-  CREATE TABLE IF NOT EXISTS homepage_placements (
-    capture_id TEXT NOT NULL,
-    section_key TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL DEFAULT 0,
-    mix_id TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (capture_id, section_key, video_id)
-  );
-  CREATE TABLE IF NOT EXISTS homepage_categories (
-    category_key TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    sort_position INTEGER NOT NULL DEFAULT 0,
-    discovered_at TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    last_captured_at TEXT NOT NULL DEFAULT ''
-  );
-  CREATE TABLE IF NOT EXISTS homepage_category_videos (
-    category_key TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL DEFAULT 0,
-    first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL,
-    PRIMARY KEY (category_key, video_id)
-  );
-  CREATE INDEX IF NOT EXISTS homepage_captures_latest ON homepage_captures (last_seen DESC);
-  CREATE INDEX IF NOT EXISTS homepage_placements_order ON homepage_placements (capture_id, section_key, position);
-  CREATE INDEX IF NOT EXISTS homepage_category_videos_order ON homepage_category_videos (category_key, last_seen DESC, position);
-  CREATE TABLE IF NOT EXISTS acquisition_exclusions (
-    video_id TEXT PRIMARY KEY,
-    reason TEXT NOT NULL,
-    excluded_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS excluded_acquisition_metadata (
-    video_id TEXT PRIMARY KEY,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    saved_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS system_action_ledger (
-    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    occurred_at TEXT NOT NULL,
-    actor TEXT NOT NULL DEFAULT 'system',
-    action TEXT NOT NULL,
-    entity_type TEXT NOT NULL DEFAULT '',
-    entity_id TEXT NOT NULL DEFAULT '',
-    outcome TEXT NOT NULL DEFAULT '',
-    reason_code TEXT NOT NULL DEFAULT '',
-    source_component TEXT NOT NULL DEFAULT '',
-    rule_id TEXT NOT NULL DEFAULT '',
-    evidence TEXT NOT NULL DEFAULT '',
-    details_json TEXT NOT NULL DEFAULT '{}'
-  );
-  CREATE INDEX IF NOT EXISTS system_action_ledger_entity_time ON system_action_ledger (entity_type, entity_id, occurred_at DESC);
-  CREATE INDEX IF NOT EXISTS system_action_ledger_action_time ON system_action_ledger (action, occurred_at DESC);
-  CREATE TRIGGER IF NOT EXISTS system_action_ledger_no_update
-    BEFORE UPDATE ON system_action_ledger BEGIN SELECT RAISE(ABORT, 'system_action_ledger is append-only'); END;
-  CREATE TRIGGER IF NOT EXISTS system_action_ledger_no_delete
-    BEFORE DELETE ON system_action_ledger BEGIN SELECT RAISE(ABORT, 'system_action_ledger is append-only'); END;
-  CREATE TABLE IF NOT EXISTS extension_duration_baseline (
-    extension_version TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    category TEXT NOT NULL,
-    first_seen_at TEXT NOT NULL,
-    first_has_duration INTEGER NOT NULL,
-    last_seen_at TEXT NOT NULL,
-    last_has_duration INTEGER NOT NULL,
-    last_duration TEXT NOT NULL DEFAULT '',
-    observations INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (extension_version, video_id)
-  );
-  CREATE TABLE IF NOT EXISTS search_history (
-    search_id TEXT PRIMARY KEY,
-    query TEXT NOT NULL,
-    normalized_query TEXT NOT NULL,
-    searched_at TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'youtube'
-  );
-  CREATE TABLE IF NOT EXISTS search_history_results (
-    search_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    PRIMARY KEY (search_id, video_id)
-  );
-  CREATE TABLE IF NOT EXISTS search_history_clicks (
-    search_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    clicked_at TEXT NOT NULL,
-    PRIMARY KEY (search_id, video_id)
-  );
-  CREATE TABLE IF NOT EXISTS search_sessions (
-    search_id TEXT PRIMARY KEY,
-    query TEXT NOT NULL,
-    status TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS search_results (
-    search_id TEXT NOT NULL,
-    video_id TEXT NOT NULL,
-    position INTEGER NOT NULL,
-    PRIMARY KEY (search_id, video_id)
-  );
-`);
+ensureCoreDatabaseSchema(database);
+try { database.exec("ALTER TABLE cached_images ADD COLUMN payload_checksum TEXT NOT NULL DEFAULT ''"); }
+catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
+try {
+  const savedPreference = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get('media_storage_preference')?.value;
+  mediaStoragePreference = savedPreference === 'local' ? 'local' : 'external';
+  const savedMove = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get('media_storage_move_requested')?.value;
+  mediaStorageMoveRequested = savedMove === 'local' || savedMove === 'external' ? savedMove : '';
+  const savedDistribution = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get('media_storage_distribution_snapshot')?.value;
+  if (savedDistribution) lastKnownExternalStorageDistribution = JSON.parse(savedDistribution);
+  const savedLastMove = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get('media_storage_last_move')?.value;
+  if (savedLastMove) lastMediaStorageMove = JSON.parse(savedLastMove);
+  const savedStorageEvent = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get('media_storage_last_event')?.value;
+  if (savedStorageEvent) mediaStorageStatus.lastEvent = JSON.parse(savedStorageEvent);
+} catch (error) {
+  console.warn('[media-storage] Could not restore the last storage status event:', error.message || error);
+}
+
 function sanitizeLedgerText(value, limit = 2000) {
   return String(value || '')
     .replace(/https?:\/\/\S+/gi, '[url omitted]')
@@ -1301,6 +2363,61 @@ function recordSystemAction({
   return Number(result.lastInsertRowid);
 }
 
+function persistMediaStorageEvent(event) {
+  mediaStorageStatus = { ...mediaStorageStatus, lastEvent: event };
+  const now = new Date().toISOString();
+  try {
+    database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
+      .run('media_storage_last_event', JSON.stringify(event), now);
+    if (event.status === 'completed' && event.destination) {
+      lastMediaStorageMove = event;
+      database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
+        .run('media_storage_last_move', JSON.stringify(event), now);
+    }
+  } catch (error) {
+    console.warn('[media-storage] Could not persist the latest storage notice:', error.message || error);
+  }
+}
+
+function persistExternalStorageDistributionSnapshot(snapshot) {
+  if (!snapshot?.path) return;
+  const nextSnapshot = {
+    files: Math.max(0, Number(snapshot.files) || 0),
+    bytes: Math.max(0, Number(snapshot.bytes) || 0),
+    path: path.resolve(snapshot.path),
+    volumeRoot: snapshot.volumeRoot || '',
+    recordedAt: snapshot.recordedAt || new Date().toISOString()
+  };
+  lastKnownExternalStorageDistribution = nextSnapshot;
+  try {
+    database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
+      .run('media_storage_distribution_snapshot', JSON.stringify(nextSnapshot), nextSnapshot.recordedAt);
+  } catch (error) {
+    console.warn('[media-storage] Could not persist the last external library distribution:', error.message || error);
+  }
+}
+
+function recordMediaStorageAction(action) {
+  try { recordSystemAction(action); }
+  catch (error) { console.warn('[media-storage] Could not write the storage action to the system ledger:', error.message || error); }
+}
+
+const browserCaptureRestartAt = new Date().toISOString();
+const interruptedBrowserCaptures = database.prepare(`SELECT video_id AS videoId, provider, objective, capture_id AS captureId
+  FROM browser_metadata_capture_queue WHERE status = 'capturing'`).all();
+database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'retry', capture_id = '',
+  next_attempt_at = '', message = 'Browser metadata capture resumed after a server restart.', updated_at = ?
+  WHERE status = 'capturing'`).run(browserCaptureRestartAt);
+for (const capture of interruptedBrowserCaptures) {
+  recordSystemAction({ actor: 'system', action: 'metadata.capture_retry_scheduled', entityType: 'video',
+    entityId: capture.videoId, outcome: 'retry', reasonCode: 'server-restart',
+    sourceComponent: `metadata-adapter.${capture.provider}`, ruleId: 'browser-metadata-recovery-v1',
+    evidence: 'An active browser metadata capture was requeued after a server restart.',
+    details: { provider: capture.provider, objective: capture.objective } });
+}
 migrateYouTubeSourceAvailability(database);
 ensureTorrentMediaSchema(database);
 const torrentMetadataStartupTime = new Date().toISOString();
@@ -1323,6 +2440,13 @@ database.prepare("UPDATE video_preferences SET kept_at = updated_at WHERE kept =
 database.exec('CREATE INDEX IF NOT EXISTS video_preferences_liked_updated ON video_preferences (liked, updated_at DESC)');
 database.exec('CREATE INDEX IF NOT EXISTS video_preferences_liked_at ON video_preferences (liked, liked_at DESC)');
 database.exec('CREATE INDEX IF NOT EXISTS video_preferences_kept_updated ON video_preferences (kept, kept_at DESC)');
+const keptMediaRestartedAt = new Date().toISOString();
+database.prepare(`UPDATE kept_local_media SET status = 'queued', copied_bytes = 0,
+  message = 'Copy paused for server restart; it will resume when YourTube starts again.', next_attempt_at = '', updated_at = ?
+  WHERE status = 'copying'`).run(keptMediaRestartedAt);
+database.prepare(`INSERT OR IGNORE INTO kept_local_media (video_id, status, message, created_at, updated_at)
+  SELECT video_id, 'queued', 'A local copy is being prepared for previously kept media.', ?, ?
+  FROM video_preferences WHERE kept = 1`).run(keptMediaRestartedAt, keptMediaRestartedAt);
 await migrateLegacyShortsMedia();
 if (keepTranscriptionAudio) {
   database.prepare(`INSERT OR IGNORE INTO transcription_assets (video_id, status, created_at, updated_at)
@@ -1439,11 +2563,14 @@ try { database.exec('ALTER TABLE video_duration_lookups ADD COLUMN extension_att
 catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
 try { database.exec("ALTER TABLE video_duration_lookups ADD COLUMN next_attempt_at TEXT NOT NULL DEFAULT ''"); }
 catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
-for (const [column, definition] of [['progress', "REAL NOT NULL DEFAULT 0"], ['stage', "TEXT NOT NULL DEFAULT ''"], ['acquired_at', "TEXT NOT NULL DEFAULT ''"], ['started_at', "TEXT NOT NULL DEFAULT ''"], ['expires_at', "TEXT NOT NULL DEFAULT ''"], ['expiry_paused_ms', 'INTEGER'], ['integrity_status', "TEXT NOT NULL DEFAULT 'unchecked'"], ['integrity_checked_at', "TEXT NOT NULL DEFAULT ''"], ['integrity_file_size', 'INTEGER NOT NULL DEFAULT 0'], ['integrity_file_mtime_ms', 'REAL NOT NULL DEFAULT 0'], ['integrity_checksum', "TEXT NOT NULL DEFAULT ''"], ['origin', "TEXT NOT NULL DEFAULT 'yourtube'"]]) {
+for (const [column, definition] of [['progress', "REAL NOT NULL DEFAULT 0"], ['stage', "TEXT NOT NULL DEFAULT ''"], ['acquired_at', "TEXT NOT NULL DEFAULT ''"], ['previously_downloaded', 'INTEGER NOT NULL DEFAULT 0'], ['started_at', "TEXT NOT NULL DEFAULT ''"], ['expires_at', "TEXT NOT NULL DEFAULT ''"], ['expiry_paused_ms', 'INTEGER'], ['integrity_status', "TEXT NOT NULL DEFAULT 'unchecked'"], ['integrity_checked_at', "TEXT NOT NULL DEFAULT ''"], ['integrity_file_size', 'INTEGER NOT NULL DEFAULT 0'], ['integrity_file_mtime_ms', 'REAL NOT NULL DEFAULT 0'], ['integrity_file_identity', "TEXT NOT NULL DEFAULT ''"], ['integrity_checksum', "TEXT NOT NULL DEFAULT ''"], ['origin', "TEXT NOT NULL DEFAULT 'yourtube'"]]) {
   try { database.exec(`ALTER TABLE downloads ADD COLUMN ${column} ${definition}`); } catch (error) {
     if (!String(error.message).includes('duplicate column name')) throw error;
   }
 }
+database.prepare(`UPDATE downloads SET previously_downloaded = 1
+  WHERE previously_downloaded <> 1
+    AND (status IN ('ready', 'deleted', 'expired') OR acquired_at <> '' OR integrity_checksum <> '')`).run();
 const legacyReadyDownloads = database.prepare("SELECT video_id AS id, updated_at AS updatedAt FROM downloads WHERE status = 'ready' AND acquired_at = ''").all();
 const setAcquiredAt = database.prepare('UPDATE downloads SET acquired_at = ? WHERE video_id = ? AND acquired_at = \'\'');
 await Promise.all(legacyReadyDownloads.map(async row => {
@@ -1466,7 +2593,7 @@ await Promise.all(legacyActiveDownloads.map(async row => {
   const times = [Date.parse(row.updatedAt)];
   if (row.retryStatus === 'running' && row.retryUpdatedAt) times.push(Date.parse(row.retryUpdatedAt));
   try {
-    const mediaDirs = [mediaDirectory, shortsMediaDirectory, torrentMediaDirectory];
+    const mediaDirs = mediaStorageRoots.flatMap(root => [root.directory, root.shorts, root.torrents]);
     const mediaStats = (await Promise.all(mediaDirs.map(async directory => {
       const names = (await readdir(directory).catch(() => [])).filter(name => name.startsWith(`${row.id}.`) && !name.includes('.finalizing.'));
       return Promise.all(names.map(name => stat(path.join(directory, name)).catch(() => null)));
@@ -1811,25 +2938,6 @@ function knownChannelName(channelKey) {
   return cleanChannelName(row?.name);
 }
 
-function channelAvatarSelect(videoAlias = 'v') {
-  return `COALESCE(
-    NULLIF(trim(${videoAlias}.avatar), ''),
-    (SELECT NULLIF(trim(c.avatar), '') FROM channels c
-      WHERE trim(${videoAlias}.channel_key) <> ''
-        AND lower(trim(c.channel_key, '/')) = lower(trim(${videoAlias}.channel_key, '/'))
-        AND trim(c.avatar) <> '' LIMIT 1),
-    (SELECT NULLIF(trim(s.avatar), '') FROM subscriptions s
-      WHERE trim(${videoAlias}.channel_key) <> ''
-        AND lower(trim(s.channel_key, '/')) = lower(trim(${videoAlias}.channel_key, '/'))
-        AND trim(s.avatar) <> '' LIMIT 1),
-    (SELECT NULLIF(trim(other.avatar), '') FROM videos other
-      WHERE trim(${videoAlias}.channel_key) <> '' AND other.video_id <> ${videoAlias}.video_id
-        AND lower(trim(other.channel_key, '/')) = lower(trim(${videoAlias}.channel_key, '/'))
-        AND trim(other.avatar) <> '' ORDER BY other.last_seen DESC LIMIT 1),
-    ''
-  )`;
-}
-
 function channelUrlForKey(channelKey, tab = 'videos') {
   const key = cleanChannelKey(channelKey);
   if (!key) return '';
@@ -1891,6 +2999,103 @@ function externalMediaSource(id) {
   return externalMediaPublicById.get(id) || null;
 }
 
+const yahooFinanceLiveSourceIds = new Set(['5a59a610-41d0-315f-925d-1491376872b9']);
+const yahooFinanceLiveSourcePath = '/video/yahoo-finance-real-time-market-news--expert-analysis-132707385.html';
+const yahooFinanceLiveManifestUrl = 'https://d1ewctnvcwvvvu.cloudfront.net/playlist.m3u8';
+
+function isYahooFinanceLiveFeed(source) {
+  if (source?.provider !== 'yahoo') return false;
+  if (yahooFinanceLiveSourceIds.has(String(source.sourceId || '').toLowerCase())) return true;
+  try {
+    const url = new URL(String(source.sourceUrl || ''));
+    return url.protocol === 'https:' && url.hostname === 'finance.yahoo.com'
+      && url.pathname.toLowerCase() === yahooFinanceLiveSourcePath;
+  } catch { return false; }
+}
+
+const yahooStreamHostSuffixes = ['brightcove.com', 'brightcovecdn.com', 'yahoo.com', 'yimg.com', 'cloudfront.net'];
+
+async function resolveYahooDownloadStream(id, source) {
+  const sourceId = String(source?.sourceId || '').trim();
+  if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(sourceId)) {
+    throw new Error('Yahoo video is missing its provider media ID; reopen its Yahoo page to refresh the source.');
+  }
+  const endpoint = new URL(`https://video-api.yql.yahoo.com/v1/video/sapi/streams/${sourceId}`);
+  endpoint.searchParams.set('format', 'mp4');
+  endpoint.searchParams.set('region', 'US');
+
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(20_000)
+    });
+  } catch (error) {
+    const message = error?.name === 'TimeoutError'
+      ? 'Yahoo stream lookup timed out; YourTube will retry it later.'
+      : `Yahoo stream lookup network error: ${String(error?.message || error).slice(0, 180)}`;
+    throw new Error(message);
+  }
+  if (!response.ok) throw new Error(`Yahoo stream API returned HTTP ${response.status}.`);
+
+  let payload;
+  try { payload = await response.json(); }
+  catch { throw new Error('Yahoo returned invalid stream metadata; YourTube will retry the lookup later.'); }
+  const media = payload?.query?.results?.mediaObj?.find(item => String(item?.id || '').toLowerCase() === sourceId.toLowerCase());
+  if (!media) throw new Error('Yahoo did not return media for the saved provider ID. Reopen its Yahoo page to refresh the source.');
+
+  const streams = Array.isArray(media.streams) ? media.streams : [];
+  const stream = streams
+    .filter(item => String(item?.format || '').toLowerCase() === 'mp4' || /^video\/mp4(?:;|$)/i.test(String(item?.mime_type || '')))
+    .sort((a, b) => Number(Boolean(b?.is_primary)) - Number(Boolean(a?.is_primary))
+      || (Number(b?.bitrate) || 0) - (Number(a?.bitrate) || 0))[0];
+  if (!stream?.host || !stream?.path) throw new Error('Yahoo did not provide an MP4 stream for this video. Retry later to check for an available format.');
+  if (stream.live === true || stream.live === 1 || String(stream.live).toLowerCase() === 'true') {
+    throw new Error('Yahoo reports this item as a live stream. Open its Watch page while Online to play the broadcast.');
+  }
+
+  let streamUrl;
+  try { streamUrl = new URL(stream.path, stream.host); }
+  catch { throw new Error('Yahoo returned an invalid MP4 stream locator.'); }
+  const hostname = streamUrl.hostname.toLowerCase();
+  const trustedHost = yahooStreamHostSuffixes.some(suffix => hostname === suffix || hostname.endsWith(`.${suffix}`));
+  if (streamUrl.protocol !== 'https:' || !trustedHost) throw new Error('Yahoo returned a stream outside the supported secure media hosts.');
+
+  const meta = media.meta && typeof media.meta === 'object' ? media.meta : {};
+  const publishedAt = Date.parse(String(meta.publish_time || meta.create_date || ''));
+  const publishedTimestamp = Number.isFinite(publishedAt) && publishedAt > 0 ? Math.floor(publishedAt / 1000) : null;
+  const plainText = value => String(value || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&(#x[\da-f]+|#\d+|amp|apos|quot|lt|gt|nbsp);/gi, (entity, token) => {
+      const named = { amp: '&', apos: "'", quot: '"', lt: '<', gt: '>', nbsp: ' ' };
+      if (!token.startsWith('#')) return named[token.toLowerCase()] ?? entity;
+      const codePoint = token[1]?.toLowerCase() === 'x'
+        ? Number.parseInt(token.slice(2), 16) : Number.parseInt(token.slice(1), 10);
+      try { return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : entity; }
+      catch { return entity; }
+    })
+    .replace(/\s+/g, ' ').trim();
+  persistExternalDownloadMetadata(id, {
+    title: plainText(meta.title),
+    thumbnail: meta.thumbnail,
+    duration: meta.duration,
+    timestamp: publishedTimestamp,
+    uploadDate: Number.isFinite(publishedAt) ? new Date(publishedAt).toISOString().slice(0, 10).replaceAll('-', '') : '',
+    description: plainText(meta.description),
+    viewCount: meta.view_count,
+    extractor: 'Yahoo Finance',
+    extractorKey: 'YahooFinance',
+    metadataSource: 'yahoo-stream-api'
+  });
+  recordSystemAction({
+    action: 'external.media_stream_resolved', entityType: 'video', entityId: id,
+    outcome: 'resolved', reasonCode: 'yahoo-mp4-stream', sourceComponent: 'yahoo-stream-resolver',
+    ruleId: 'yahoo-stream-api-v1',
+    details: { provider: 'yahoo', sourceId, format: 'mp4', streamHost: hostname, live: false }
+  });
+  return { url: streamUrl.href, host: hostname, format: 'mp4' };
+}
+
 function requeueCapturedYahooMetadataRetries() {
   const rows = database.prepare(`SELECT m.video_id AS id, vm.metadata_json AS metadataJson
     FROM download_metadata m
@@ -1912,6 +3117,36 @@ function requeueCapturedYahooMetadataRetries() {
 
 const requeuedYahooMetadata = requeueCapturedYahooMetadataRetries();
 if (requeuedYahooMetadata) console.info(`[download-metadata] Requeued ${requeuedYahooMetadata} Yahoo item(s) to finish from captured page metadata.`);
+
+function requeueLegacyYahoo404DownloadFailures() {
+  const rows = database.prepare(`SELECT q.video_id AS id, d.status AS downloadStatus
+    FROM download_retry_queue q
+    JOIN external_media_sources x ON x.video_id = q.video_id AND x.provider = 'yahoo'
+    JOIN downloads d ON d.video_id = q.video_id
+    WHERE q.status = 'paused' AND d.status IN ('paused', 'error')
+      AND q.last_error LIKE 'Yahoo returned HTTP 404 while YourTube was resolving this video.%'`).all();
+  if (!rows.length) return 0;
+  const now = new Date().toISOString();
+  const message = 'Yahoo stream lookup updated. Retrying with a fresh MP4 locator.';
+  const updateRetry = database.prepare(`UPDATE download_retry_queue SET attempts = 0, status = 'pending',
+    next_retry_at = ?, last_error = ?, updated_at = ? WHERE video_id = ? AND status = 'paused'`);
+  const updateDownload = database.prepare(`UPDATE downloads SET status = 'error', message = ?, progress = 0,
+    stage = 'Waiting to retry', updated_at = ? WHERE video_id = ? AND status IN ('paused', 'error')`);
+  for (const row of rows) {
+    updateRetry.run(now, message, now, row.id);
+    updateDownload.run(message, now, row.id);
+    recordSystemAction({
+      action: 'download.retry_requeued', entityType: 'video', entityId: row.id,
+      outcome: 'queued', reasonCode: 'yahoo-resolver-updated', sourceComponent: 'yahoo-stream-resolver',
+      ruleId: 'yahoo-stream-api-v1', evidence: 'Requeued a Yahoo download paused by the legacy page-metadata 404.',
+      details: { previousDownloadStatus: row.downloadStatus, attemptsReset: true }
+    });
+  }
+  return rows.length;
+}
+
+const requeuedYahooDownloads = requeueLegacyYahoo404DownloadFailures();
+if (requeuedYahooDownloads) console.info(`[download] Requeued ${requeuedYahooDownloads} Yahoo item(s) from the legacy page-metadata 404.`);
 
 const torrentMediaPublicById = new Map();
 let torrentMediaSourceCacheRefreshedAt = 0;
@@ -1962,7 +3197,7 @@ function unavailableCommentsForSource(id) {
   const message = provider === 'torrent'
     ? 'Comments are not available for locally imported torrent media.'
     : provider === 'x'
-      ? 'X reply capture is not part of this acquisition flow.'
+      ? 'Open the original X post in your browser with the YourTube extension active to capture its loaded replies.'
       : 'Comments are not available for this media source.';
   return { status: 'unavailable', comments: [], message, updatedAt: '', channel: '', channelStatus: 'unavailable' };
 }
@@ -1996,27 +3231,11 @@ function parseYahooVideoUrl(value, sourceId = '') {
     if (url.protocol !== 'https:' || !isYahooHost || (!videoPage && !articlePage)) return null;
     const id = String(sourceId || url.pathname.split('/').pop().replace(/\.html$/i, '')).trim();
     if (!/^[A-Za-z0-9_-]{8,200}$/.test(id)) return null;
+    // Normalize Yahoo's embed wrapper back to the durable video page. The
+    // embed URL can return 404 from yt-dlp even while the page URL is valid.
+    if (videoPage && url.searchParams.get('format')?.toLowerCase() === 'embed') url.searchParams.delete('format');
     return { sourceId: id, sourceUrl: url.href };
   } catch { return null; }
-}
-
-function validatedYahooStreamUrl(value, sourceId = '') {
-  try {
-    const id = String(sourceId || '').trim();
-    if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(id)) return '';
-    const url = new URL(String(value || ''));
-    if (url.protocol !== 'https:' || url.hostname !== 'video.media.yql.yahoo.com' || url.port || url.username || url.password) return '';
-    if (url.pathname.toLowerCase() !== `/v1/video/sapi/hlsstreams/${id}.m3u8`.toLowerCase()) return '';
-    const query = new URLSearchParams();
-    for (const [key, allowed] of Object.entries({
-      site: ['finance'], region: ['US'], lang: ['en-US'], devtype: ['desktop']
-    })) {
-      const value = url.searchParams.get(key);
-      if (value && allowed.includes(value)) query.set(key, value);
-    }
-    const queryString = query.toString();
-    return `https://${url.hostname}${url.pathname}${queryString ? `?${queryString}` : ''}`;
-  } catch { return ''; }
 }
 
 function externalLocalVideoId(provider, sourceId) {
@@ -2059,6 +3278,7 @@ function persistExternalDownloadMetadata(id, fields = {}) {
       .map(item => safeImage(item?.url)).find(Boolean) || '' : '');
   const avatar = safeImage(text('avatar', 2048));
   const duration = number('duration');
+  const metadataSource = text('metadataSource', 80) || 'yt-dlp';
   const current = database.prepare('SELECT title, channel FROM videos WHERE video_id = ?').get(id);
   if (!current) return false;
   const provider = source.provider || 'x';
@@ -2094,7 +3314,7 @@ function persistExternalDownloadMetadata(id, fields = {}) {
     original_url: source.sourceUrl,
     extractor: text('extractor', 100) || providerLabel,
     extractor_key: text('extractorKey', 100) || providerLabel,
-    metadata_source: 'yt-dlp',
+    metadata_source: metadataSource,
     extractorMetadataCaptured: true
   };
   saveVideoMetadataFromInfo(id, info);
@@ -2105,7 +3325,7 @@ function persistExternalDownloadMetadata(id, fields = {}) {
     ...(metadata.externalAcquisition || {}),
     provider, sourceId: source.sourceId, sourceUrl: source.sourceUrl,
     extractorId: source.extractorId || '', uploaderId: text('uploaderId', 300), uploaderUrl: text('uploaderUrl', 2048),
-    capturedAt: new Date().toISOString(), metadataSource: 'yt-dlp'
+    capturedAt: new Date().toISOString(), metadataSource
   };
   database.prepare('UPDATE video_metadata SET metadata_json = ?, updated_at = ? WHERE video_id = ?')
     .run(JSON.stringify(metadata), new Date().toISOString(), id);
@@ -2217,7 +3437,7 @@ function externalIssue(code, message, mitigation) {
   return { code, message: String(message).slice(0, 300), mitigation: String(mitigation).slice(0, 300) };
 }
 
-async function queueYahooMediaCapture(body) {
+async function queueYahooMediaCapture(body, { metadataOnly = false } = {}) {
   const parsed = parseYahooVideoUrl(body.sourceUrl, body.sourceId);
   if (!parsed) throw new Error('Open a Yahoo video page with a playable video, then use its YourTube download control.');
   const cleanText = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -2229,6 +3449,7 @@ async function queueYahooMediaCapture(body) {
     return source && isAllowedYahooImageSource(source) ? source : '';
   };
   const id = externalLocalVideoId('yahoo', parsed.sourceId);
+  const priorSource = database.prepare('SELECT video_id AS id FROM external_media_sources WHERE provider = ? AND source_id = ?').get('yahoo', parsed.sourceId);
   const existingVideo = database.prepare('SELECT title, channel, thumbnail, avatar, duration FROM videos WHERE video_id = ?').get(id);
   const priorTitle = String(existingVideo?.title || '').trim();
   const priorAuthor = String(existingVideo?.channel || '').trim();
@@ -2237,6 +3458,22 @@ async function queueYahooMediaCapture(body) {
   const thumbnail = validYahooImage(body.thumbnail) || String(existingVideo?.thumbnail || '').trim();
   const durationSeconds = Math.max(0, Math.min(24 * 60 * 60, Number(body.durationSeconds) || 0));
   const duration = durationSeconds > 0 ? formatDurationSeconds(durationSeconds) : String(existingVideo?.duration || '').trim();
+  let previousMetadata = {};
+  try { previousMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
+  const description = cleanText(body.description).slice(0, 5000);
+  const uploadDate = cleanText(body.uploadDate).slice(0, 40);
+  const metadataAddsInformation = !priorSource?.id
+    || suppliedTitle && suppliedTitle !== String(previousMetadata.sourceTitle || priorTitle)
+    || authorName && authorName !== String(previousMetadata.sourceAuthor || priorAuthor)
+    || description && description !== String(previousMetadata.sourceDescription || '')
+    || publishedAge && publishedAge !== String(previousMetadata.sourcePublishedAge || '')
+    || uploadDate && uploadDate !== String(previousMetadata.sourcePublishedAt || '')
+    || validYahooImage(body.thumbnail) && !String(existingVideo?.thumbnail || '').trim()
+    || durationSeconds > 0 && !String(existingVideo?.duration || '').trim();
+  if (metadataOnly && priorSource?.id && !metadataAddsInformation) {
+    return { id: priorSource.id, provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
+      duplicate: true, metadataOnly: true, message: 'This Yahoo video was already captured; no duplicate update was needed.' };
+  }
   const now = new Date().toISOString();
   const issues = [externalIssue('id-mapping', `Yahoo video ID ${parsed.sourceId} is mapped to YourTube ID ${id}.`, 'The Yahoo source link is stored separately; local media filenames, playback, and checksums use the stable YourTube ID.')];
   if (!suppliedTitle) issues.push(externalIssue('title-missing', 'Yahoo did not expose a video title in its page metadata.', 'A fallback title was saved; yt-dlp metadata can fill it later without changing the media ID.'));
@@ -2248,7 +3485,7 @@ async function queueYahooMediaCapture(body) {
   try {
     upsertVideo.run(id, parsed.sourceUrl, title, author, '', '', thumbnail, '', duration,
       'Captured from Yahoo Finance by the YourTube browser extension.', 'normal', 'search', 'finance', 0, now, now);
-    const publication = cleanPublishedAt(body.uploadDate, 'exact');
+    const publication = cleanPublishedAt(uploadDate, 'exact');
     saveVideoPublication(id, { publishedAt: publication.publishedAt, publishedAtPrecision: publication.precision, publishedAge });
     database.prepare(`INSERT INTO video_provisions (video_id, category, first_seen, last_seen) VALUES (?, 'external', ?, ?)
       ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
@@ -2258,22 +3495,23 @@ async function queueYahooMediaCapture(body) {
       VALUES (?, 'yahoo', ?, ?, '', ?, ?, ?)
       ON CONFLICT(video_id) DO UPDATE SET source_url = excluded.source_url, issues_json = excluded.issues_json, updated_at = excluded.updated_at`)
       .run(id, parsed.sourceId, parsed.sourceUrl, JSON.stringify(issues), now, now);
-    let previousMetadata = {};
-    try { previousMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
     const metadata = {
       ...previousMetadata,
       sourceProvider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
-      sourceContentUrl: validatedYahooStreamUrl(body.contentUrl, parsed.sourceId) || previousMetadata.sourceContentUrl || '',
       sourceTitle: suppliedTitle || previousMetadata.sourceTitle || title,
       sourceAuthor: authorName || previousMetadata.sourceAuthor || author,
-      sourceDescription: cleanText(body.description).slice(0, 5000) || previousMetadata.sourceDescription || '',
-      sourcePublishedAt: cleanText(body.uploadDate).slice(0, 40) || previousMetadata.sourcePublishedAt || '',
+      sourceDescription: description || previousMetadata.sourceDescription || '',
+      sourcePublishedAt: uploadDate || previousMetadata.sourcePublishedAt || '',
       sourcePublishedAge: publishedAge || previousMetadata.sourcePublishedAge || '',
       sourceCapturedAt: body.title || body.authorName || body.description || publishedAge ? now : previousMetadata.sourceCapturedAt || now,
       metadataSource: previousMetadata.extractorMetadataCaptured ? 'yt-dlp' : 'browser-page',
       idMapping: { sourceId: parsed.sourceId, localId: id },
       issues
     };
+    // Yahoo stream URLs are short-lived and must be resolved by yt-dlp from
+    // the canonical page on every acquisition. Older captures stored a
+    // guessed HLS URL here; remove it so it cannot be mistaken for provenance.
+    delete metadata.sourceContentUrl;
     database.prepare(`INSERT INTO video_metadata (video_id, metadata_json, local_assets_json, updated_at) VALUES (?, ?, '[]', ?)
       ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, updated_at = excluded.updated_at`)
       .run(id, JSON.stringify(metadata), now);
@@ -2285,6 +3523,10 @@ async function queueYahooMediaCapture(body) {
     throw error;
   }
   externalMediaPublicById.set(id, { provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, extractorId: '', issues });
+
+  if (metadataOnly) {
+    return { id, provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, issues, metadataOnly: true, updated: Boolean(priorSource?.id) };
+  }
 
   if (getStoredMediaPath(id)) {
     const current = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
@@ -2298,9 +3540,9 @@ async function queueYahooMediaCapture(body) {
         ON CONFLICT(video_id) DO UPDATE SET attempts = 0, status = 'pending', next_retry_at = excluded.next_retry_at,
           last_error = excluded.last_error, updated_at = excluded.updated_at`).run(id, now, now);
       await runDownloadRetries();
-    } else if (retry.status === 'pending' && !jobs.has(id) && validatedYahooStreamUrl(body.contentUrl, parsed.sourceId)) {
+    } else if (retry.status === 'pending' && !jobs.has(id) && !metadataOnly) {
       database.prepare(`UPDATE download_retry_queue SET next_retry_at = ?, last_error = ?, updated_at = ? WHERE video_id = ? AND status = 'pending'`)
-        .run(now, 'Yahoo stream metadata refreshed from the open video page.', now, id);
+        .run(now, 'Download requested again from the open Yahoo video page.', now, id);
       await runDownloadRetries();
     }
   }
@@ -2694,12 +3936,13 @@ function cleanPlaylist(value) {
   };
 }
 
-async function readBody(request, maxCharacters = 2_000_000) {
+async function readBody(request, maxCharacters = 2_000_000, { allowEmpty = false } = {}) {
   let body = '';
   for await (const chunk of request) {
     body += chunk;
     if (body.length > maxCharacters) throw new RangeError('Request too large');
   }
+  if (allowEmpty && !body.trim()) return {};
   return JSON.parse(body);
 }
 
@@ -2720,11 +3963,35 @@ function sendJson(response, status, value) {
   response.end(JSON.stringify(normalizeChannelLabels(localizeCachedImages(value))));
 }
 
+function torrentAcquisitionForHash(acquisition, infoHash) {
+  const normalizedHash = String(infoHash || '').toLowerCase();
+  const jobsForHash = Array.isArray(acquisition?.jobs) ? acquisition.jobs
+    : Array.isArray(acquisition?.activeJobs) ? acquisition.activeJobs : [];
+  return jobsForHash.find(job => String(job.infoHash || '').toLowerCase() === normalizedHash)
+    || (String(acquisition?.infoHash || '').toLowerCase() === normalizedHash ? acquisition : null);
+}
+
+function torrentAcquisitionWorkerForHash(acquisition, infoHash) {
+  const normalizedHash = String(infoHash || '').toLowerCase();
+  const workers = Array.isArray(acquisition?.activeJobs) ? acquisition.activeJobs : [];
+  return workers.find(job => String(job.infoHash || '').toLowerCase() === normalizedHash) || null;
+}
+
 function isAllowedYouTubeMediaUrl(value) {
   try {
     const parsed = new URL(value);
     return parsed.protocol === 'https:' && (parsed.hostname === 'googlevideo.com' || parsed.hostname.endsWith('.googlevideo.com'));
   } catch { return false; }
+}
+
+function isAllowedLiveMediaUrl(session, value) {
+  if (session?.provider === 'yahoo') {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'https:' && parsed.hostname === 'd1ewctnvcwvvvu.cloudfront.net';
+    } catch { return false; }
+  }
+  return isAllowedYouTubeMediaUrl(value);
 }
 
 function readYouTubeLiveInfo(videoId) {
@@ -2799,10 +4066,14 @@ function releaseLivePlaybackSession(token, reason = 'client-ended') {
   if (!session) return false;
   livePlaybackSessions.delete(token);
   recordSystemAction({
-    actor: reason === 'server-shutdown' || reason === 'idle-timeout' ? 'system' : 'user',
+    actor: reason === 'server-shutdown' || reason === 'idle-timeout' || reason === 'player-error'
+      || reason.startsWith('automatic-reconnect-') ? 'system' : 'user',
     action: 'live.playback_session_closed', entityType: 'video', entityId: session.videoId,
     outcome: 'closed', reasonCode: reason, sourceComponent: 'live-playback-proxy',
-    ruleId: 'online-hls-live-session-v1', details: { resourceCount: session.resources.size }
+    ruleId: 'online-hls-live-session-v1', details: {
+      provider: session.provider || 'youtube', resourceCount: session.resources.size,
+      ...(reason.startsWith('automatic-reconnect-') ? { reconnectTrigger: reason.slice('automatic-reconnect-'.length) } : {})
+    }
   });
   return true;
 }
@@ -2824,7 +4095,7 @@ function sweepLivePlaybackSessions() {
 }
 
 function livePlaybackResourcePath(session, resourceUrl) {
-  if (!isAllowedYouTubeMediaUrl(resourceUrl)) throw new Error('YouTube returned a media URL outside the allowed video hosts.');
+  if (!isAllowedLiveMediaUrl(session, resourceUrl)) throw new Error('The provider returned a media URL outside its allowed live-stream host.');
   let resourceId = session.resourceIds.get(resourceUrl);
   if (!resourceId) {
     resourceId = String(++session.nextResourceId);
@@ -2887,7 +4158,7 @@ async function proxyLivePlaybackResource(request, response, session, resourceId 
     return;
   }
   const resource = resourceId ? session.resources.get(resourceId) : { url: session.manifestUrl, lastUsedAt: Date.now() };
-  if (!resource || !isAllowedYouTubeMediaUrl(resource.url)) {
+  if (!resource || !isAllowedLiveMediaUrl(session, resource.url)) {
     sendJson(response, 404, { error: 'This live stream resource has expired.' });
     return;
   }
@@ -2904,19 +4175,20 @@ async function proxyLivePlaybackResource(request, response, session, resourceId 
       redirect: 'follow',
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])
     });
-    if (!isAllowedYouTubeMediaUrl(upstream.url)) {
+    if (!isAllowedLiveMediaUrl(session, upstream.url)) {
       await upstream.body?.cancel().catch(() => {});
-      response.writeHead(502).end('YouTube redirected the stream outside its video hosts.');
+      response.writeHead(502).end('The provider redirected the stream outside its allowed live-stream host.');
       return;
     }
     if (!upstream.ok) {
       await upstream.body?.cancel().catch(() => {});
-      response.writeHead(502, { 'cache-control': 'no-store' }).end('YouTube could not provide this live stream segment.');
+      const providerLabel = session.provider === 'yahoo' ? 'Yahoo Finance' : 'YouTube';
+      response.writeHead(502, { 'cache-control': 'no-store' }).end(`${providerLabel} could not provide this live stream segment.`);
       if (Date.now() - (session.lastProxyErrorAt || 0) > 30_000) {
         session.lastProxyErrorAt = Date.now();
         recordSystemAction({ action: 'live.playback_proxy_failed', entityType: 'video', entityId: session.videoId,
           outcome: 'upstream-error', reasonCode: `http-${upstream.status}`, sourceComponent: 'live-playback-proxy',
-          ruleId: 'online-hls-live-session-v1', details: { statusCode: upstream.status } });
+          ruleId: 'online-hls-live-session-v1', details: { provider: session.provider || 'youtube', statusCode: upstream.status } });
       }
       return;
     }
@@ -2925,7 +4197,7 @@ async function proxyLivePlaybackResource(request, response, session, resourceId 
     if (request.method !== 'HEAD' && looksLikePlaylist) {
       const body = await upstream.text();
       if (!body.trimStart().startsWith('#EXTM3U')) {
-        response.writeHead(502).end('YouTube returned an invalid live stream playlist.');
+        response.writeHead(502).end('The provider returned an invalid live stream playlist.');
         return;
       }
       const rewritten = rewriteLivePlaylist(body, upstream.url, session);
@@ -3250,8 +4522,10 @@ async function monitorInternetConnectivity() {
   }
 }
 const imageKey = source => createHash('sha256').update(source).digest('hex');
-const imageFields = new Set(['thumbnail', 'avatar', 'authorThumbnail', 'banner', 'channelBanner', 'image']);
+const imageFields = new Set(['thumbnail', 'avatar', 'authorThumbnail', 'banner', 'channelBanner', 'image', 'poster']);
 const cachedImageLookup = database.prepare('SELECT image_key AS key FROM cached_images WHERE source_url = ?');
+const insertCachedImageIfMissing = database.prepare(`INSERT OR IGNORE INTO cached_images
+  (image_key, source_url, content_type, cached_at) VALUES (?, ?, ?, ?)`);
 const videoThumbnailAssetLookup = database.prepare('SELECT source_url AS sourceUrl, image_key AS key FROM video_thumbnail_assets WHERE video_id = ?');
 const insertVideoThumbnailAsset = database.prepare(`INSERT OR IGNORE INTO video_thumbnail_assets (video_id, source_url, image_key, stored_at)
   SELECT ?, source_url, image_key, ? FROM cached_images WHERE source_url = ?`);
@@ -3265,20 +4539,77 @@ const omittedExtractorMetadataFields = new Set([
   'fragment_base_url', 'fragments', 'http_headers', 'headers', 'cookies', 'protocol', 'filename',
   'filepath', '_filename', 'downloader_options'
 ]);
+function imageCacheDirectories() {
+  const knownMediaDirectories = [
+    ...mediaStorageRoots.map(root => root.directory),
+    configuredExternalMediaDirectory,
+    externalStorageTarget?.mediaDirectory,
+    lastKnownExternalStorageDistribution?.path,
+    mediaStorageStatus.targetDirectory,
+    mediaStorageStatus.externalDirectory,
+    mediaStorageStatus.lastEvent?.targetDirectory,
+    mediaStorageStatus.lastEvent?.externalDirectory
+  ].filter(Boolean);
+  const candidates = [
+    imageCacheDirectory,
+    localImageCacheDirectory,
+    externalStorageTarget?.imageCacheDirectory,
+    configuredExternalImageCacheDirectory,
+    ...knownMediaDirectories.map(directory => path.join(path.dirname(path.resolve(directory)), 'images')),
+  ].filter(Boolean);
+  return [...new Set(candidates.map(directory => path.resolve(directory)))];
+}
+function findCachedImagePath(key) {
+  if (!/^[a-f0-9]{64}$/.test(String(key || ''))) return null;
+  for (const directory of imageCacheDirectories()) {
+    const filePath = path.join(directory, key);
+    if (existsSync(filePath)) return filePath;
+  }
+  return null;
+}
+function imageContentTypeFromSource(source) {
+  try {
+    const extension = path.extname(new URL(source).pathname).toLowerCase();
+    return ({ '.avif': 'image/avif', '.gif': 'image/gif', '.ico': 'image/x-icon', '.jpeg': 'image/jpeg',
+      '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.webp': 'image/webp' })[extension] || 'image/jpeg';
+  } catch { return 'image/jpeg'; }
+}
+function imageContentTypeFromBytes(bytes, fallback = 'image/jpeg') {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  if (bytes.length >= 6 && /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp'
+    && /^(avif|avis)$/.test(bytes.subarray(8, 12).toString('ascii'))) return 'image/avif';
+  if (/^(?:\uFEFF)?\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(bytes.subarray(0, 512).toString('utf8'))) return 'image/svg+xml';
+  return fallback || 'image/jpeg';
+}
 function existingCachedImage(source) {
   if (!source) return null;
-  const cached = cachedImageLookup.get(source);
+  let cached = cachedImageLookup.get(source);
+  if (!cached) {
+    // Older versions could drop the DB row when a removable cache directory
+    // was absent. Since cache filenames are SHA-256(source URL), restore only
+    // when the exact expected asset is present in one of the known image roots.
+    const key = imageKey(source);
+    if (!findCachedImagePath(key)) return null;
+    insertCachedImageIfMissing.run(key, source, imageContentTypeFromSource(source), new Date().toISOString());
+    cached = cachedImageLookup.get(source);
+  }
   if (!cached) return null;
-  if (existsSync(path.join(imageCacheDirectory, cached.key))) return cached;
-  database.prepare('DELETE FROM cached_images WHERE source_url = ?').run(source);
-  return null;
+  // A cache file may live on a removable volume or in the other library root.
+  // Keep its DB mapping when no candidate is mounted so reconnecting the volume
+  // restores the image without another network fetch or destructive re-index.
+  return findCachedImagePath(cached.key) ? cached : null;
 }
 function existingVideoThumbnail(id) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(String(id || ''))) return null;
   const asset = videoThumbnailAssetLookup.get(id);
   if (!asset) return null;
   const cached = existingCachedImage(asset.sourceUrl);
-  if (!cached || cached.key !== asset.key) {
+  if (!cached) return null;
+  if (cached.key !== asset.key) {
     deleteVideoThumbnailAsset.run(id);
     return null;
   }
@@ -3335,8 +4666,10 @@ function localizeCachedImages(value) {
       }
       const normalizedSource = imageUrl.href;
       const trustedImageSource = isAllowedYoutubeImageSource(normalizedSource)
-        || isAllowedExternalImageSource(normalizedSource) || isAllowedTvmazeImageSource(normalizedSource);
-      const isUnthrottledImage = isAllowedExternalImageSource(normalizedSource) || isAllowedTvmazeImageSource(normalizedSource);
+        || isAllowedExternalImageSource(normalizedSource) || isAllowedTvmazeImageSource(normalizedSource)
+        || isAllowedFilelistImageSource(normalizedSource);
+      const isUnthrottledImage = isAllowedExternalImageSource(normalizedSource)
+        || isAllowedTvmazeImageSource(normalizedSource) || isAllowedFilelistImageSource(normalizedSource);
       const isVideoThumbnail = key === 'thumbnail' && /^[A-Za-z0-9_-]{11}$/.test(videoId);
       const linkedThumbnail = isVideoThumbnail ? existingVideoThumbnail(videoId) : null;
       const cached = linkedThumbnail || existingCachedImage(normalizedSource);
@@ -3414,6 +4747,12 @@ function isAllowedTvmazeImageSource(source) {
     return image.protocol === 'https:' && image.hostname === 'static.tvmaze.com';
   } catch { return false; }
 }
+function isAllowedFilelistImageSource(source) {
+  try {
+    const image = new URL(source);
+    return image.protocol === 'https:' && image.hostname === 'image.tmdb.org';
+  } catch { return false; }
+}
 const remoteImageInFlight = new Map();
 const remoteImageRetryAfter = new Map();
 const remoteImageNotFoundRetryMs = 30 * 24 * 60 * 60_000;
@@ -3474,8 +4813,10 @@ async function acquireRemoteImageSlot(isUnthrottledImage = false) {
 }
 async function cacheRemoteImage(source) {
   if (!source || !/^https:\/\//i.test(source)) return false;
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return false;
   if (existingCachedImage(source)) return true;
-  const isUnthrottledImage = isAllowedExternalImageSource(source) || isAllowedTvmazeImageSource(source);
+  const isUnthrottledImage = isAllowedExternalImageSource(source)
+    || isAllowedTvmazeImageSource(source) || isAllowedFilelistImageSource(source);
   if ((!isUnthrottledImage && youtubeRateLimitIsActive()) || (!isAllowedYoutubeImageSource(source) && !isUnthrottledImage)) return false;
   const retry = remoteImageRetryAfter.get(source);
   if (retry?.retryAt > Date.now()) return false;
@@ -3506,7 +4847,8 @@ async function cacheRemoteImage(source) {
           return false;
         }
         current = new URL(location, current);
-        if (!isAllowedYoutubeImageSource(current.href) && !isAllowedExternalImageSource(current.href) && !isAllowedTvmazeImageSource(current.href)) {
+        if (!isAllowedYoutubeImageSource(current.href) && !isAllowedExternalImageSource(current.href)
+          && !isAllowedTvmazeImageSource(current.href) && !isAllowedFilelistImageSource(current.href)) {
           deferRemoteImageRetry(source, 60_000, `upstream image redirected to an unapproved host (${current.hostname})`, 502);
           return false;
         }
@@ -3541,9 +4883,10 @@ async function cacheRemoteImage(source) {
         return false;
       }
       const key = imageKey(source);
+      const payloadChecksum = createHash('sha256').update(bytes).digest('hex');
       await writeFile(path.join(imageCacheDirectory, key), bytes);
-      database.prepare('INSERT OR REPLACE INTO cached_images (image_key, source_url, content_type, cached_at) VALUES (?, ?, ?, ?)')
-        .run(key, source, contentType.split(';')[0], new Date().toISOString());
+      database.prepare('INSERT OR REPLACE INTO cached_images (image_key, source_url, content_type, cached_at, payload_checksum) VALUES (?, ?, ?, ?, ?)')
+        .run(key, source, contentType.split(';')[0], new Date().toISOString(), payloadChecksum);
       remoteImageRetryAfter.delete(source);
       deleteRemoteImageNotFound.run(source);
       return true;
@@ -3932,10 +5275,11 @@ function saveDownload(id, status, message = '', progress = 0, stage = '') {
     pausedMs = Math.max(0, (Number.isFinite(priorExpiryMs) ? priorExpiryMs : fallbackExpiryMs) - nowMs);
   }
   database.prepare(`
-    INSERT INTO downloads (video_id, status, message, progress, stage, updated_at, acquired_at, expires_at, expiry_paused_ms, started_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yourtube')
+    INSERT INTO downloads (video_id, status, message, progress, stage, updated_at, acquired_at, expires_at, expiry_paused_ms, started_at, origin, previously_downloaded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yourtube', ?)
     ON CONFLICT(video_id) DO UPDATE SET status = excluded.status, message = excluded.message,
       progress = excluded.progress, stage = excluded.stage, updated_at = excluded.updated_at,
       origin = CASE WHEN excluded.status = 'downloading' THEN 'yourtube' ELSE downloads.origin END,
+      previously_downloaded = CASE WHEN excluded.status = 'ready' THEN 1 ELSE downloads.previously_downloaded END,
       acquired_at = CASE WHEN downloads.status IN ('deleted', 'expired') AND excluded.status IN ('downloading', 'ready') THEN excluded.acquired_at
         WHEN downloads.acquired_at = '' AND excluded.status = 'ready' THEN excluded.acquired_at ELSE downloads.acquired_at END,
       expires_at = CASE WHEN downloads.status IN ('deleted', 'expired') AND excluded.status IN ('downloading', 'ready') THEN excluded.expires_at
@@ -3948,8 +5292,9 @@ function saveDownload(id, status, message = '', progress = 0, stage = '') {
       integrity_checked_at = CASE WHEN excluded.status = 'downloading' THEN '' ELSE downloads.integrity_checked_at END,
       integrity_file_size = CASE WHEN excluded.status = 'downloading' THEN 0 ELSE downloads.integrity_file_size END,
       integrity_file_mtime_ms = CASE WHEN excluded.status = 'downloading' THEN 0 ELSE downloads.integrity_file_mtime_ms END,
+      integrity_file_identity = CASE WHEN excluded.status = 'downloading' THEN '' ELSE downloads.integrity_file_identity END,
       integrity_checksum = CASE WHEN excluded.status = 'downloading' THEN '' ELSE downloads.integrity_checksum END
-  `).run(id, status, message, progress, stage, now, acquiredAt, expiresAt, pausedMs, startedAt);
+  `).run(id, status, message, progress, stage, now, acquiredAt, expiresAt, pausedMs, startedAt, status === 'ready' ? 1 : 0);
   if (priorStatus !== status) {
     recordSystemAction({
       action: 'download.status_changed', entityType: 'video', entityId: id,
@@ -3980,20 +5325,84 @@ const mediaFolderScanState = { available: false, lastScanAt: '', recognizedFiles
 let mediaFolderScanPromise = null;
 let mediaFolderScanAgain = false;
 let mediaFolderScanTimer = null;
-let mediaFolderWatcher = null;
-let shortsMediaFolderWatcher = null;
-let torrentMediaFolderWatcher = null;
+const mediaFolderWatchers = new Map();
 let mediaFolderWatcherRetryTimer = null;
 let torrentWorkerRestartTimer = null;
+let torrentWorkerStorageRestart = false;
 let torrentWorkerProcess = null;
 
 function releaseDownloadJob(id) {
+  const job = jobs.get(id);
+  if (job?.stopFallbackTimers instanceof Set) {
+    for (const timer of job.stopFallbackTimers) clearTimeout(timer);
+    job.stopFallbackTimers.clear();
+  }
   jobs.delete(id);
   if (!mediaFolderDeferredRechecks.delete(id)) return;
   mediaFolderCandidates.delete(id);
   mediaFolderFailedFingerprints.delete(id);
   mediaFolderMissingCandidates.delete(id);
   scheduleMediaFolderScan(500);
+}
+
+function acquisitionProcessHasExited(child) {
+  return Boolean(child && (child.exitCode !== null && child.exitCode !== undefined || child.signalCode));
+}
+
+function sendAcquisitionStopSignal(job, signal) {
+  const child = job?.process;
+  if (!child || typeof child.kill !== 'function') {
+    return { sent: false, exited: false, error: 'The acquisition process handle is unavailable.' };
+  }
+  if (acquisitionProcessHasExited(child)) return { sent: true, exited: true, error: '' };
+  try {
+    if (child.kill(signal)) return { sent: true, exited: false, error: '' };
+  } catch (error) {
+    if (error?.code === 'ESRCH' || acquisitionProcessHasExited(child)) return { sent: true, exited: true, error: '' };
+    return { sent: false, exited: false, error: error?.message || String(error) };
+  }
+  if (acquisitionProcessHasExited(child)) return { sent: true, exited: true, error: '' };
+  return { sent: false, exited: false, error: `${signal} was not accepted by the acquisition process.` };
+}
+
+function scheduleAcquisitionStopFallback(id, job, signal, delayMs) {
+  const timer = setTimeout(() => {
+    job.stopFallbackTimers?.delete(timer);
+    if (serverShuttingDown || jobs.get(id) !== job || !job.stopForSkip || acquisitionProcessHasExited(job.process)) return;
+
+    const result = sendAcquisitionStopSignal(job, signal);
+    if (!result.sent) console.warn(`[download] Could not send ${signal} while stopping ${id}: ${result.error}`);
+    if (signal === 'SIGTERM') {
+      scheduleAcquisitionStopFallback(id, job, 'SIGKILL', 3_000);
+      return;
+    }
+    if (signal === 'SIGKILL' && !result.sent && jobs.get(id) === job && job.stopForSkip) {
+      clearAcquisitionStopFallbackTimers(job);
+      job.stopForSkip = false;
+      delete job.stopPreviousStage;
+      job.stage = 'Could not stop acquisition; it is still running.';
+      try {
+        saveDownload(id, 'downloading', '', job.progress, job.stage);
+        recordSystemAction({
+          actor: 'user', action: 'download.acquisition_stop_failed', entityType: 'video', entityId: id,
+          outcome: 'failed', reasonCode: 'stop-signal-rejected', sourceComponent: 'watch-acquisition-controller',
+          ruleId: 'stop-acquisition-and-advance-v1', evidence: 'Graceful and forced process stop signals were rejected; acquisition remains active.',
+          details: { error: result.error, stage: job.stage }
+        });
+      } catch (error) {
+        console.error(`[download] Could not persist stop failure for ${id}:`, error);
+      }
+    }
+  }, delayMs);
+  job.stopFallbackTimers ??= new Set();
+  job.stopFallbackTimers.add(timer);
+  timer.unref?.();
+}
+
+function clearAcquisitionStopFallbackTimers(job) {
+  if (!(job?.stopFallbackTimers instanceof Set)) return;
+  for (const timer of job.stopFallbackTimers) clearTimeout(timer);
+  job.stopFallbackTimers.clear();
 }
 
 function createMediaFolderIntegrityJob() {
@@ -4076,6 +5485,31 @@ function ensureMediaFolderStub(id, now, kind = 'normal') {
   return true;
 }
 
+function storedTorrentPieceProofMatchesFile(id, file) {
+  const source = database.prepare(`SELECT info_hash AS infoHash, torrent_path AS torrentPath,
+    file_extension AS fileExtension, file_size_bytes AS fileSizeBytes
+    FROM torrent_media_sources WHERE video_id = ?`).get(id);
+  if (!source || !file?.isFile() || Number(source.fileSizeBytes) !== file.size
+    || !['mp4', 'webm'].includes(String(source.fileExtension || '').toLowerCase())) return false;
+  const integrity = database.prepare(`SELECT integrity_status AS status, integrity_file_size AS fileSize,
+    integrity_file_mtime_ms AS fileMtimeMs, integrity_file_identity AS fileIdentity
+    FROM downloads WHERE video_id = ?`).get(id);
+  if (integrity?.status !== 'torrent-verified'
+    || Number(integrity.fileSize) !== file.size
+    || Math.abs(Number(integrity.fileMtimeMs) - file.mtimeMs) >= 1
+    || !integrity.fileIdentity
+    || integrity.fileIdentity !== mediaIntegrityFileIdentity(file)) return false;
+  let metadata = {};
+  try { metadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
+  const torrent = metadata?.torrent;
+  const fingerprint = torrent?.fingerprint;
+  return ['qBittorrent', 'WebTorrent', 'YourTube BitTorrent v1 piece hashes'].includes(String(torrent?.pieceVerification || ''))
+    && fingerprint?.scheme === 'btih-v1-file'
+    && fingerprint.infoHash === source.infoHash
+    && fingerprint.path === source.torrentPath
+    && Number(fingerprint.fileSizeBytes) === file.size;
+}
+
 async function importMediaFolderFile(id, filePath, observedStats, fingerprint, kind = 'normal', origin = 'media-folder') {
   if (serverShuttingDown || mediaFolderImports.has(id) || integrityVerificationJobs.has(id) || jobs.has(id) || downloadStartingIds.has(id) || isAcquisitionExcluded(id)) return;
   mediaFolderImports.add(id);
@@ -4090,7 +5524,38 @@ async function importMediaFolderFile(id, filePath, observedStats, fingerprint, k
     database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
     const now = new Date().toISOString();
     ensureMediaFolderStub(id, now, kind);
-    const prior = database.prepare(`SELECT status, origin, integrity_status AS integrityStatus FROM downloads WHERE video_id = ?`).get(id);
+    const prior = database.prepare(`SELECT status, origin, integrity_status AS integrityStatus,
+      integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs,
+      integrity_file_identity AS integrityFileIdentity FROM downloads WHERE video_id = ?`).get(id);
+    if (!keepTranscriptionAudio && origin === 'torrent-import' && prior?.status === 'importing'
+      && prior.origin === 'torrent-import' && storedTorrentPieceProofMatchesFile(id, before)) {
+      const sourceChecksum = database.prepare('SELECT payload_checksum AS value FROM torrent_media_sources WHERE video_id = ?').get(id)?.value || '';
+      const readyAt = new Date().toISOString();
+      database.prepare(`UPDATE downloads SET status = 'ready', integrity_status = 'torrent-verified', integrity_checked_at = ?,
+        integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = ?,
+        previously_downloaded = 1, acquired_at = COALESCE(NULLIF(acquired_at, ''), ?), expires_at = '', expiry_paused_ms = NULL,
+        message = 'Recovered from the stored torrent piece verification; skipped the duplicate media scan.',
+        progress = 100, stage = 'Ready to play', updated_at = ?, origin = 'torrent-import' WHERE video_id = ?`)
+        .run(readyAt, before.size, before.mtimeMs, mediaIntegrityFileIdentity(before), sourceChecksum, readyAt, readyAt, id);
+      database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
+      database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+      await recordMediaAcquisitionEvent(id);
+      mediaFolderCandidates.set(id, { fingerprint, firstSeenAt: Date.now(), checked: true });
+      mediaFolderFailedFingerprints.delete(id);
+      console.log(`[media-folder] Recovered torrent-verified media ${id}; skipped FFmpeg integrity decoding.`);
+      return;
+    }
+    if (origin === 'torrent-import' && prior?.status === 'ready'
+      && prior.origin === 'torrent-import' && prior.integrityStatus === 'torrent-verified'
+      && Number(prior.integrityFileSize) === before.size
+      && Math.abs(Number(prior.integrityFileMtimeMs) - before.mtimeMs) < 1
+      && prior.integrityFileIdentity === mediaIntegrityFileIdentity(before)
+      && torrentMediaSource(id)) {
+      mediaFolderCandidates.set(id, { fingerprint, firstSeenAt: Date.now(), checked: true });
+      mediaFolderFailedFingerprints.delete(id);
+      await recordMediaAcquisitionEvent(id);
+      return;
+    }
     if (prior?.status === 'ready' && ['verified', 'container-checked'].includes(prior.integrityStatus)) {
       try {
         await verifyLocalMediaIntegrity(id);
@@ -4132,7 +5597,7 @@ async function importMediaFolderFile(id, filePath, observedStats, fingerprint, k
       throwIfIntegrityPaused(integrityJob);
       const acquiredAt = new Date().toISOString();
       const readyMessage = origin === 'torrent-import' ? 'Imported from a torrent collection.' : 'Imported from the YourTube media folder.';
-      database.prepare(`UPDATE downloads SET status = 'ready', message = ?,
+      database.prepare(`UPDATE downloads SET status = 'ready', previously_downloaded = 1, message = ?,
         progress = 100, stage = 'Ready to play', updated_at = ?, acquired_at = ?, expires_at = '',
         expiry_paused_ms = NULL, started_at = '', origin = ? WHERE video_id = ?`)
         .run(readyMessage, acquiredAt, acquiredAt, origin, id);
@@ -4175,64 +5640,65 @@ async function importMediaFolderFile(id, filePath, observedStats, fingerprint, k
 async function scanMediaFolderOnce() {
   if (serverShuttingDown) return;
   clearInterruptedMediaImportRetries.run();
-  let entries;
-  try {
-    const directoryInfo = await stat(mediaDirectory);
-    if (!directoryInfo.isDirectory()) throw new Error('The configured media path is not a folder.');
-    entries = await readdir(mediaDirectory, { withFileTypes: true });
-    await mkdir(shortsMediaDirectory, { recursive: true });
-    mediaFolderScanState.available = true;
-    mediaFolderScanState.error = '';
-  } catch (error) {
-    mediaFolderScanState.available = false;
-    mediaFolderScanState.error = error.code === 'ENOENT'
-      ? 'The configured media folder is unavailable.'
-      : String(error.message || 'The media folder could not be read.');
-    mediaFolderScanState.lastScanAt = new Date().toISOString();
-    return;
-  }
-
-  let shortsEntries;
-  try {
-    shortsEntries = await readdir(shortsMediaDirectory, { withFileTypes: true });
-  } catch (error) {
-    // A transiently missing or unreadable Shorts directory is not evidence that
-    // its files were deleted. Skip this scan so it cannot tombstone the whole
-    // Shorts library while a volume is being mounted or copied.
-    mediaFolderScanState.error = `The Shorts media folder could not be read: ${String(error.message || 'unknown filesystem error')}`;
-    mediaFolderScanState.lastScanAt = new Date().toISOString();
-    return;
-  }
-
-  let torrentEntries;
-  try {
-    torrentEntries = await readdir(torrentMediaDirectory, { withFileTypes: true });
-  } catch (error) {
-    // Keep torrent-backed files in the library when the media volume is temporarily unavailable.
-    mediaFolderScanState.error = `The torrent media folder could not be read: ${String(error.message || 'unknown filesystem error')}`;
-    mediaFolderScanState.lastScanAt = new Date().toISOString();
-    return;
-  }
-
   const mediaEntries = new Map();
   const unmatchedFiles = [];
-  for (const source of [
-    { directory: torrentMediaDirectory, entries: torrentEntries, kind: 'normal', origin: 'torrent-import' },
-    { directory: mediaDirectory, entries, kind: 'normal' },
-    { directory: shortsMediaDirectory, entries: shortsEntries, kind: 'short' }
-  ]) {
-    for (const entry of source.entries) {
-      if (!entry.isFile()) continue;
-      const extension = path.extname(entry.name).slice(1).toLowerCase();
-      if (!Object.hasOwn(mediaContentTypes, extension)) continue;
-      const parsed = parseMediaFilename(entry.name);
-      if (!parsed) { if (unmatchedFiles.length < 100) unmatchedFiles.push(entry.name); continue; }
-      const current = mediaEntries.get(parsed.id);
-      if (!current || source.origin === 'torrent-import' || current.kind !== source.kind && source.kind === 'short' || current.kind === source.kind && parsed.extension === 'webm' && current.extension !== 'webm') {
-        mediaEntries.set(parsed.id, { ...parsed, kind: source.kind, origin: source.origin || 'media-folder', filePath: path.join(source.directory, entry.name) });
+  let availableRootCount = 0;
+  const rootErrors = [];
+  for (const [rootIndex, root] of mediaStorageRoots.entries()) {
+    let rootEntries;
+    try {
+      if (!await mediaStorageRootIsMounted(root.directory)) throw new Error('The external volume is not mounted.');
+      const directoryInfo = await stat(root.directory);
+      if (!directoryInfo.isDirectory()) throw new Error('The configured media path is not a folder.');
+      rootEntries = await readdir(root.directory, { withFileTypes: true });
+      availableRootCount += 1;
+    } catch (error) {
+      rootErrors.push(`${root.directory}: ${String(error.message || 'unavailable')}`);
+      continue;
+    }
+    const sources = [
+      { directory: root.torrents, kind: 'normal', origin: 'torrent-import' },
+      { directory: root.directory, entries: rootEntries, kind: 'normal' },
+      { directory: root.shorts, kind: 'short' }
+    ];
+    for (const source of sources) {
+      let entries = source.entries;
+      if (!entries) {
+        try { entries = await readdir(source.directory, { withFileTypes: true }); }
+        catch (error) {
+          if (error.code !== 'ENOENT') rootErrors.push(`${source.directory}: ${String(error.message || 'unreadable')}`);
+          continue;
+        }
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const extension = path.extname(entry.name).slice(1).toLowerCase();
+        if (!Object.hasOwn(mediaContentTypes, extension)) continue;
+        const parsed = parseMediaFilename(entry.name);
+        if (!parsed) { if (unmatchedFiles.length < 100) unmatchedFiles.push(entry.name); continue; }
+        const current = mediaEntries.get(parsed.id);
+        const preferred = !current || rootIndex < current.rootIndex || rootIndex === current.rootIndex && (
+          source.origin === 'torrent-import' && current.origin !== 'torrent-import'
+          || current.kind !== source.kind && source.kind === 'short'
+          || current.kind === source.kind && parsed.extension === 'webm' && current.extension !== 'webm'
+        );
+        if (preferred) {
+          mediaEntries.set(parsed.id, {
+            ...parsed, kind: source.kind, origin: source.origin || 'media-folder',
+            filePath: path.join(source.directory, entry.name), rootIndex
+          });
+        }
       }
     }
   }
+  if (!availableRootCount) {
+    mediaFolderScanState.available = false;
+    mediaFolderScanState.error = rootErrors.join(' · ') || 'No configured media folder is available.';
+    mediaFolderScanState.lastScanAt = new Date().toISOString();
+    return;
+  }
+  mediaFolderScanState.available = true;
+  mediaFolderScanState.error = rootErrors.join(' · ');
   mediaFolderScanState.recognizedFiles = mediaEntries.size;
   mediaFolderScanState.unmatchedFiles = unmatchedFiles;
   const nowMs = Date.now();
@@ -4247,7 +5713,21 @@ async function scanMediaFolderOnce() {
     if (!info || info.size <= 0) continue;
     const fingerprint = `${entry.filePath}:${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
     const previous = mediaFolderCandidates.get(id);
-    const priorDownload = database.prepare(`SELECT status, stage, origin FROM downloads WHERE video_id = ?`).get(id);
+    const priorDownload = database.prepare(`SELECT status, stage, origin, integrity_status AS integrityStatus,
+      integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs,
+      integrity_file_identity AS integrityFileIdentity FROM downloads WHERE video_id = ?`).get(id);
+    if (entry.origin === 'torrent-import' && priorDownload?.status === 'ready'
+      && priorDownload.origin === 'torrent-import' && priorDownload.integrityStatus === 'torrent-verified'
+      && Number(priorDownload.integrityFileSize) === info.size
+      && Math.abs(Number(priorDownload.integrityFileMtimeMs) - info.mtimeMs) < 1
+      && priorDownload.integrityFileIdentity === mediaIntegrityFileIdentity(info)
+      && torrentMediaSource(id)) {
+      mediaFolderCandidates.set(id, { fingerprint, firstSeenAt: nowMs, checked: true });
+      mediaFolderFailedFingerprints.delete(id);
+      mediaFolderMissingCandidates.delete(id);
+      void recordMediaAcquisitionEvent(id);
+      continue;
+    }
     const restoreExistingLibraryItem = ['deleted', 'expired'].includes(priorDownload?.status)
       || priorDownload?.status === 'error' && priorDownload.stage === 'Waiting for media-folder scan'
       || priorDownload?.status === 'importing' && priorDownload.origin === 'torrent-import';
@@ -4269,7 +5749,7 @@ async function scanMediaFolderOnce() {
     void importMediaFolderFile(id, entry.filePath, info, fingerprint, entry.kind, entry.origin);
   }
 
-  if (!mediaDirectoryIsExternal) {
+  if (!mediaDirectoryIsExternal && !externalMediaTargetUnavailable) {
     const readyRows = database.prepare("SELECT video_id AS id FROM downloads WHERE status = 'ready'").all();
     const readyIds = new Set(readyRows.map(row => row.id));
     for (const id of mediaFolderMissingCandidates.keys()) {
@@ -4305,6 +5785,10 @@ async function scanMediaFolderOnce() {
 }
 
 function mediaFolderScan() {
+  if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) {
+    mediaFolderScanAgain = true;
+    return Promise.resolve();
+  }
   if (mediaFolderScanPromise) {
     mediaFolderScanAgain = true;
     return mediaFolderScanPromise;
@@ -4329,11 +5813,11 @@ function attachMediaFolderWatcher() {
     }, 10_000);
     mediaFolderWatcherRetryTimer.unref?.();
   };
-  const attach = (directory, isShorts, isTorrent = false) => {
-    const existing = isShorts ? shortsMediaFolderWatcher : isTorrent ? torrentMediaFolderWatcher : mediaFolderWatcher;
-    if (existing) return;
+  const attach = directory => {
+    const watchPath = path.resolve(directory);
+    if (mediaFolderWatchers.has(watchPath)) return;
     try {
-      const watcher = watchFileSystem(directory, { persistent: false }, (eventType, filename) => {
+      const watcher = watchFileSystem(watchPath, { persistent: false }, (eventType, filename) => {
         mediaFolderLastChangeAt = Date.now();
         const name = filename?.toString() || '';
         const parsed = parseMediaFilename(name);
@@ -4353,22 +5837,20 @@ function attachMediaFolderWatcher() {
         }
         scheduleMediaFolderScan(600);
       });
-      if (isShorts) shortsMediaFolderWatcher = watcher;
-      else if (isTorrent) torrentMediaFolderWatcher = watcher;
-      else mediaFolderWatcher = watcher;
+      mediaFolderWatchers.set(watchPath, watcher);
       watcher.on('error', error => {
-        console.warn(`[media-folder] ${isShorts ? 'Shorts ' : isTorrent ? 'Torrent ' : ''}watcher disconnected:`, error.message || error);
+        console.warn(`[media-folder] Watcher disconnected for ${watchPath}:`, error.message || error);
         watcher.close();
-        if (isShorts) shortsMediaFolderWatcher = null;
-        else if (isTorrent) torrentMediaFolderWatcher = null;
-        else mediaFolderWatcher = null;
+        if (mediaFolderWatchers.get(watchPath) === watcher) mediaFolderWatchers.delete(watchPath);
         scheduleWatcherRetry();
       });
     } catch { scheduleWatcherRetry(); }
   };
-  attach(mediaDirectory, false);
-  attach(shortsMediaDirectory, true);
-  attach(torrentMediaDirectory, false, true);
+  for (const root of mediaStorageRoots) {
+    attach(root.directory);
+    attach(root.shorts);
+    attach(root.torrents);
+  }
 }
 
 function handleMediaFolderChange() {
@@ -4393,16 +5875,169 @@ function mediaFolderStatus() {
   });
   return {
     available: mediaFolderScanState.available,
-    configuredSeparately: mediaDirectoryIsExternal,
+    configuredSeparately: Boolean(configuredExternalMediaDirectory || mediaDirectoryIsExternal),
+    externalVolumeUnavailable: externalMediaTargetUnavailable,
+    externalVolumeAvailable: Boolean(externalStorageTarget),
+    storagePreference: mediaStoragePreference,
+    requestedStorageDestination: mediaStorageMoveRequested,
+    storageRoots: mediaStorageRoots.map((root, index) => ({ path: root.directory, primary: index === 0 })),
+    storage: {
+      ...mediaStorageStatus,
+      waitingFor: [...(mediaStorageStatus.waitingFor || [])],
+      lastEvent: mediaStorageStatus.lastEvent ? { ...mediaStorageStatus.lastEvent } : null,
+      lastMove: lastMediaStorageMove ? { ...lastMediaStorageMove } : null
+    },
     lastScanAt: mediaFolderScanState.lastScanAt,
     recognizedFiles: mediaFolderScanState.recognizedFiles,
     unmatchedFiles: mediaFolderScanState.unmatchedFiles,
-    error: mediaFolderScanState.error,
+    error: externalMediaTargetUnavailable
+      ? 'USB media volume is not mounted. YourTube is using local storage and will switch assets when the volume appears.'
+      : mediaFolderScanState.error,
     checkingCount: integrityJobs.filter(([, job]) => job.integrityChecking).length,
     queuedCount: integrityJobs.filter(([, job]) => job.integrityQueued).length,
+    reconciliationPending: Number(database.prepare("SELECT COUNT(*) AS count FROM media_storage_conflicts WHERE status = 'unresolved'").get()?.count) || 0,
     checkingFiles,
     importing: imports
   };
+}
+
+const mediaStorageConflictSelect = `SELECT c.conflict_id AS id, c.migration_id AS migrationId,
+  c.category, c.relative_path AS relativePath, c.video_id AS videoId,
+  c.source_path AS sourcePath, c.destination_path AS destinationPath,
+  c.source_label AS sourceLabel, c.destination_label AS destinationLabel,
+  c.source_sha256 AS sourceSha256, c.destination_sha256 AS destinationSha256,
+  c.expected_sha256 AS expectedSha256, c.source_size AS sourceSize,
+  c.destination_size AS destinationSize, c.reason, c.status, c.decision,
+  c.created_at AS createdAt, c.updated_at AS updatedAt, c.resolved_at AS resolvedAt,
+  COALESCE(v.title, '') AS title, COALESCE(v.channel, '') AS channel, '' AS sourceUrl
+  FROM media_storage_conflicts c
+  LEFT JOIN videos v ON v.video_id = c.video_id`;
+
+function readMediaStorageConflict(id) {
+  const row = database.prepare(`${mediaStorageConflictSelect} WHERE c.conflict_id = ?`).get(id);
+  if (!row) return null;
+  const identity = storageFileIdentity(row.category, row.relativePath);
+  const sourceUrl = identity.imageKey
+    ? database.prepare('SELECT source_url AS url FROM cached_images WHERE image_key = ?').get(identity.imageKey)?.url || ''
+    : '';
+  return { ...row, sourceUrl, title: row.title || path.basename(row.relativePath),
+    sourceExists: existsSync(row.sourcePath), destinationExists: existsSync(row.destinationPath) };
+}
+
+function listMediaStorageConflicts({ status = 'unresolved', limit = 500 } = {}) {
+  const query = `${mediaStorageConflictSelect}
+    WHERE c.status = ? ORDER BY c.updated_at DESC, c.category, c.relative_path${limit === null ? '' : ' LIMIT ?'}`;
+  const rows = limit === null ? database.prepare(query).all(status) : database.prepare(query).all(status, limit);
+  return rows.map(row => {
+    const identity = storageFileIdentity(row.category, row.relativePath);
+    const sourceUrl = identity.imageKey
+      ? database.prepare('SELECT source_url AS url FROM cached_images WHERE image_key = ?').get(identity.imageKey)?.url || ''
+      : '';
+    return { ...row, sourceUrl, title: row.title || path.basename(row.relativePath),
+      sourceExists: existsSync(row.sourcePath), destinationExists: existsSync(row.destinationPath) };
+  });
+}
+
+function mediaStorageRootsForCategory(category, target) {
+  const externalMedia = target?.mediaDirectory || configuredExternalMediaDirectory;
+  const externalRoot = target?.volumeRoot || configuredVolumeRoot(externalMedia || '');
+  const byCategory = category === 'images'
+    ? [localImageCacheDirectory, target?.imageCacheDirectory]
+    : category === 'quarantine'
+      ? [localQuarantineDirectory, target?.quarantineDirectory]
+      : category === 'transcription'
+        ? [localTranscriptionAudioDirectory, target?.transcriptionAudioDirectory]
+        : [localMediaDirectory, externalMedia, ...fallbackMediaDirectories];
+  return { roots: [...new Set(byCategory.filter(Boolean).map(value => path.resolve(value)))], externalRoot };
+}
+
+async function assertStorageConflictPath(filePath, category, target, { allowMissing = false } = {}) {
+  const absolute = path.resolve(filePath);
+  const { roots, externalRoot } = mediaStorageRootsForCategory(category, target);
+  const root = roots.find(candidate => {
+    const relative = path.relative(candidate, absolute);
+    return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  });
+  if (!root) throw new Error('The saved conflict path is outside YourTube storage roots. No files were changed.');
+  const volumeRoot = externalRoot && path.relative(path.resolve(externalRoot), absolute);
+  if (externalRoot && volumeRoot !== '..' && volumeRoot !== '' && !volumeRoot.startsWith(`..${path.sep}`) && !path.isAbsolute(volumeRoot)) {
+    await assertExternalStorageAvailable(target);
+  }
+  const rootReal = await realpath(root);
+  const fileStat = await lstat(absolute).catch(error => allowMissing && error.code === 'ENOENT' ? null : Promise.reject(error));
+  if (!fileStat) return { root, rootReal, absolute, missing: true };
+  if (!fileStat.isFile() || fileStat.isSymbolicLink()) throw new Error('A conflict path is no longer a regular file. YourTube left it untouched.');
+  const fileReal = await realpath(absolute);
+  const relative = path.relative(rootReal, fileReal);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error('A conflict path resolves outside the selected storage root. YourTube left it untouched.');
+  }
+  return { root, rootReal, absolute, missing: false };
+}
+
+async function resolveMediaStorageConflict(conflict, decision, target) {
+  if (!['source', 'destination', 'both'].includes(decision)) throw new Error('Choose a source copy, destination copy, or keep both.');
+  const sourcePath = await assertStorageConflictPath(conflict.sourcePath, conflict.category, target, { allowMissing: decision === 'destination' });
+  const destinationPath = await assertStorageConflictPath(conflict.destinationPath, conflict.category, target, { allowMissing: decision === 'source' });
+  const sourceInfo = sourcePath.missing ? null : await stat(sourcePath.absolute);
+  const destinationInfo = destinationPath.missing ? null : await stat(destinationPath.absolute);
+  const [sourceSha, destinationSha] = await Promise.all([
+    sourceInfo ? hashFileSha256(sourcePath.absolute) : '',
+    destinationInfo ? hashFileSha256(destinationPath.absolute) : ''
+  ]);
+  const changed = sourceSha !== conflict.sourceSha256 || destinationSha !== conflict.destinationSha256;
+  if (changed) {
+    const now = new Date().toISOString();
+    database.prepare(`UPDATE media_storage_conflicts SET source_sha256 = ?, destination_sha256 = ?,
+      source_size = ?, destination_size = ?, reason = 'files-changed-since-review',
+      status = 'unresolved', decision = '', updated_at = ?, resolved_at = '' WHERE conflict_id = ?`)
+      .run(sourceSha, destinationSha, sourceInfo?.size || 0, destinationInfo?.size || 0, now, conflict.id);
+    recordMediaStorageAction({ actor: 'system', action: 'media.storage_conflict_refreshed',
+      entityType: conflict.videoId ? 'video' : 'storage-asset', entityId: conflict.videoId || conflict.id,
+      outcome: 'needs-user-review', reasonCode: 'file-changed-after-scan', sourceComponent: 'media-storage',
+      evidence: 'A copy changed after the comparison was shown; YourTube refreshed the evidence and made no file changes.',
+      details: { conflictId: conflict.id, sourceSha256: sourceSha, destinationSha256: destinationSha } });
+    return { stale: true };
+  }
+  if (decision === 'source' && !sourceInfo) throw new Error('The source copy is no longer present. Refresh the comparison before choosing.');
+  if (decision !== 'source' && !destinationInfo) throw new Error('The destination copy is no longer present. Refresh the comparison before choosing.');
+  if (decision === 'both' && (!sourceInfo || !destinationInfo)) throw new Error('Both copies must still be present to keep both.');
+
+  const selectedSha = decision === 'source' ? sourceSha : decision === 'destination' ? destinationSha : '';
+  if (decision === 'source') {
+    await installVerifiedStorageCopy(sourcePath.absolute, destinationPath.absolute, sourceSha, () => {}, {
+      assertAvailable: () => assertExternalStorageAvailable(target)
+    });
+  } else if (decision === 'destination') {
+    await assertExternalStorageAvailable(target);
+    await unlink(sourcePath.absolute);
+  }
+
+  const now = new Date().toISOString();
+  const status = decision === 'both' ? 'preserved' : 'resolved';
+  database.prepare(`UPDATE media_storage_conflicts SET status = ?, decision = ?, updated_at = ?, resolved_at = ? WHERE conflict_id = ?`)
+    .run(status, decision, now, now, conflict.id);
+  if (conflict.videoId) {
+    if (decision === 'both') mediaStorageConflicts.add(conflict.videoId);
+    else {
+      const another = database.prepare(`SELECT 1 FROM media_storage_conflicts WHERE video_id = ? AND status = 'unresolved' LIMIT 1`).get(conflict.videoId);
+      if (!another) mediaStorageConflicts.delete(conflict.videoId);
+    }
+    if (selectedSha && conflict.expectedSha256 && selectedSha !== conflict.expectedSha256) {
+      database.prepare(`UPDATE downloads SET integrity_status = 'unchecked', integrity_checked_at = '',
+        integrity_file_size = 0, integrity_file_mtime_ms = 0, integrity_file_identity = '', integrity_checksum = ''
+        WHERE video_id = ?`).run(conflict.videoId);
+    }
+  }
+  recordMediaStorageAction({ actor: 'user', action: 'media.storage_conflict_decided',
+    entityType: conflict.videoId ? 'video' : 'storage-asset', entityId: conflict.videoId || conflict.id,
+    outcome: decision === 'both' ? 'preserved-both' : `used-${decision}`, reasonCode: 'explicit-user-reconciliation',
+    sourceComponent: 'media-storage', evidence: 'The user chose how to handle two different file copies after reviewing their comparison.',
+    details: { conflictId: conflict.id, migrationId: conflict.migrationId, category: conflict.category,
+      relativePath: conflict.relativePath, sourcePath: conflict.sourcePath, destinationPath: conflict.destinationPath,
+      sourceSha256: sourceSha, destinationSha256: destinationSha, expectedSha256: conflict.expectedSha256,
+      decision, selectedSha256: selectedSha } });
+  return { stale: false, status, decision };
 }
 
 async function recordMediaAcquisitionEvent(id) {
@@ -4416,8 +6051,12 @@ async function recordMediaAcquisitionEvent(id) {
     const video = database.prepare('SELECT kind FROM videos WHERE video_id = ?').get(id);
     if (!saved || !video) return;
     const checksum = String(saved.checksum || '');
+    const torrentSource = torrentMediaSource(id);
+    const acquisitionFingerprint = checksum || (torrentSource
+      ? `btih-v1:${torrentSource.infoHash}:${torrentSource.torrentPath}:${file.size}`
+      : '');
     const fileIdentity = createHash('sha256')
-      .update(`${id}\u0000${checksum}\u0000${file.size}\u0000${file.mtimeMs.toFixed(3)}`)
+      .update(`${id}\u0000${acquisitionFingerprint}\u0000${file.size}\u0000${file.mtimeMs.toFixed(3)}`)
       .digest('hex');
     if (database.prepare('SELECT 1 FROM media_acquisition_events WHERE file_identity = ?').get(fileIdentity)) return;
     const previousAcquisitions = database.prepare('SELECT COUNT(*) AS total FROM media_acquisition_events WHERE video_id = ?').get(id).total;
@@ -4549,8 +6188,17 @@ function explainDownloadFailure(rawMessage, { external = false, provider = '', v
   const source = provider === 'yahoo' ? 'Yahoo Finance' : external ? 'X' : 'YouTube';
   const raw = String(rawMessage || '').replace(/https?:\/\/\S+/g, '').trim();
   const normalized = raw.replace(/^ERROR:\s*/i, '');
-  if (provider === 'yahoo' && /HTTP Error 404|404 Not Found/i.test(raw)) {
-    return { retryable: false, message: 'Yahoo Finance returned HTTP 404 for the saved video stream URL. Reopen the Yahoo video page and use its YourTube control to capture a fresh URL, then choose Retry. You can also dismiss this item.' };
+  if (provider === 'yahoo' && /Unable to download JSON metadata:\s*HTTP Error 404/i.test(raw)) {
+    return { retryable: true, message: 'yt-dlp’s Yahoo page-metadata endpoint returned 404; that does not prove the video is gone. YourTube now resolves Yahoo’s MP4 stream directly. Choose Retry to fetch a fresh stream locator.' };
+  }
+  if (provider === 'yahoo' && /Yahoo stream API returned HTTP 404/i.test(raw)) {
+    return { retryable: false, message: 'Yahoo’s current stream API could not find this provider media ID. Reopen the Yahoo video page to refresh its source, then choose Retry.' };
+  }
+  if (provider === 'yahoo' && /Yahoo reports this item as a live stream/i.test(raw)) {
+    return { retryable: false, message: 'Yahoo reports this item as a live stream. Open its Watch page while Online to play the broadcast.' };
+  }
+  if (provider === 'x' && /no video could be found in this tweet|no video found in this tweet/i.test(raw)) {
+    return { retryable: false, message: 'X did not expose a downloadable video for this post on the latest request. Automatic retries are paused. Reopen the post and choose Retry if its video is still playable; you can also dismiss this item.' };
   }
   const paidEvidence = !external ? paidContentDiagnostic(rawMessage, videoId) : null;
   if (paidEvidence) {
@@ -4663,15 +6311,23 @@ function recordDownloadFailure(id, message) {
   if (!external && requiresSignIn && downloadProtectionMode !== 'off') startYoutubeDownloadCooldown();
 }
 
-async function recordMediaIntegrityFailure(id, error, { paused = false, progress = 0 } = {}) {
+async function recordMediaIntegrityFailureOnce(id, error, { paused = false, progress = 0 } = {}) {
   let quarantined = false;
   const shouldQuarantine = ['MEDIA_INTEGRITY', 'INTEGRITY_TIMEOUT'].includes(error.code);
   if (shouldQuarantine) {
     try { quarantined = Boolean(await quarantineMediaFile(id)); }
     catch (quarantineError) { console.error(`[media-integrity] Could not quarantine damaged media ${id}:`, quarantineError); }
   }
+  if (shouldQuarantine) {
+    try {
+      const cleared = await discardIncompleteYtDlpArtifacts(id);
+      if (cleared) console.warn(`[media-integrity] Cleared ${cleared} incomplete yt-dlp artifact${cleared === 1 ? '' : 's'} for ${id} before retry.`);
+    } catch (cleanupError) {
+      console.error(`[media-integrity] Could not clear incomplete yt-dlp artifacts for ${id}:`, cleanupError);
+    }
+  }
   const message = shouldQuarantine
-    ? `The local copy ${error.code === 'INTEGRITY_TIMEOUT' ? 'could not finish its integrity check' : 'failed its integrity check'}${quarantined ? ' and was moved to the YourTube quarantine folder' : ''}. ${error.message} ${paused ? 'It is paused; choose Retry when ready.' : 'YourTube will retry the download.'}`
+    ? `The local copy ${error.code === 'INTEGRITY_TIMEOUT' ? 'could not finish its integrity check' : 'failed its integrity check'}${quarantined ? ' and was moved to the YourTube quarantine folder' : ''}. ${error.message} ${paused ? 'It is paused; choose Retry when ready.' : 'YourTube will download a fresh copy.'}`
     : error.message || 'The local media could not be checked.';
   if (paused || error.code === 'INTEGRITY_TOOL_MISSING') {
     markDownloadPausedByUser(id, progress, message);
@@ -4680,6 +6336,29 @@ async function recordMediaIntegrityFailure(id, error, { paused = false, progress
     recordDownloadFailure(id, message);
   }
   return message;
+}
+
+function recordMediaIntegrityFailure(id, error, options = {}) {
+  const { paused = false } = options;
+  const deduplicate = !paused && ['MEDIA_INTEGRITY', 'INTEGRITY_TIMEOUT'].includes(error.code);
+  if (!deduplicate) return recordMediaIntegrityFailureOnce(id, error, options);
+
+  const failureKey = `${error.code}:${String(error.message || '')}`;
+  const active = mediaIntegrityFailureJobs.get(id);
+  if (active) return active;
+  const recent = recentMediaIntegrityFailures.get(id);
+  if (recent?.key === failureKey && Date.now() - recent.at < 5_000) return Promise.resolve(recent.message);
+
+  const task = Promise.resolve().then(() => recordMediaIntegrityFailureOnce(id, error, options));
+  mediaIntegrityFailureJobs.set(id, task);
+  return task.then(message => {
+    recentMediaIntegrityFailures.delete(id);
+    recentMediaIntegrityFailures.set(id, { key: failureKey, at: Date.now(), message });
+    if (recentMediaIntegrityFailures.size > 1_000) recentMediaIntegrityFailures.delete(recentMediaIntegrityFailures.keys().next().value);
+    return message;
+  }).finally(() => {
+    if (mediaIntegrityFailureJobs.get(id) === task) mediaIntegrityFailureJobs.delete(id);
+  });
 }
 
 let playlistDownloadQueueRunning = false;
@@ -4856,8 +6535,125 @@ function commentBackfillConcurrency() {
     : commentBackfillDefaultConcurrency;
 }
 
+function hasCompleteXReplySnapshot(videoId) {
+  const row = database.prepare(`SELECT provider_item_id AS sourceId, comments_json AS commentsJson, status
+    FROM media_comment_feeds WHERE video_id = ? AND provider = 'x'`).get(videoId);
+  if (!row || row.status !== 'ready') return false;
+  let comments = [];
+  try { comments = JSON.parse(row.commentsJson || '[]'); } catch {}
+  if (!Array.isArray(comments)) return false;
+  if (comments.length > 1) return true;
+  const root = comments.find(comment => String(comment?.id || '') === String(row.sourceId || '')) || comments[0];
+  return root?.replyCountKnownZero === true;
+}
+
+const browserMetadataAdapters = {
+  x: {
+    replies: {
+      source: id => externalMediaSource(id),
+      ready: hasCompleteXReplySnapshot
+    }
+  }
+};
+const browserMetadataAdapterPairs = Object.entries(browserMetadataAdapters)
+  .flatMap(([provider, objectives]) => Object.keys(objectives).map(objective => ({ provider, objective })));
+
+function queueBrowserMetadataCapture(videoId, provider, objective, { force = false, reason = '' } = {}) {
+  const adapter = browserMetadataAdapters[provider]?.[objective];
+  if (!adapter) return { queued: false, status: 'unsupported' };
+  const source = adapter.source(videoId);
+  const ready = adapter.ready(videoId);
+  if (!source?.sourceUrl || ready && !force) return { queued: false, status: ready ? 'ready' : 'unavailable' };
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const existing = database.prepare(`SELECT status, next_attempt_at AS nextAttemptAt, attempts
+    FROM browser_metadata_capture_queue WHERE video_id = ? AND provider = ? AND objective = ?`).get(videoId, provider, objective);
+  if (!force && existing && ['queued', 'capturing'].includes(existing.status)) return { queued: true, status: existing.status };
+  if (!force && existing?.status === 'retry' && existing.nextAttemptAt && Date.parse(existing.nextAttemptAt) > nowDate.getTime()) {
+    return { queued: true, status: 'retry', nextAttemptAt: existing.nextAttemptAt };
+  }
+  const message = String(reason || `Waiting for the browser adapter to capture ${provider} ${objective}.`).replace(/\s+/g, ' ').slice(0, 400);
+  database.prepare(`INSERT INTO browser_metadata_capture_queue
+    (video_id, provider, objective, capture_id, source_url, status, attempts, next_attempt_at, message, created_at, updated_at)
+    VALUES (?, ?, ?, '', ?, 'queued', 0, '', ?, ?, ?)
+    ON CONFLICT(video_id, provider, objective) DO UPDATE SET capture_id = '', source_url = excluded.source_url,
+      status = 'queued', next_attempt_at = '', message = excluded.message, updated_at = excluded.updated_at`)
+    .run(videoId, provider, objective, source.sourceUrl, message, now, now);
+  recordSystemAction({ action: 'metadata.capture_queued', entityType: 'video', entityId: videoId,
+    outcome: 'queued', reasonCode: `${provider}-${objective}`, sourceComponent: `metadata-adapter.${provider}`,
+    ruleId: 'browser-metadata-queue-v1', evidence: message,
+    details: { provider, objective, previousAttempts: Number(existing?.attempts) || 0 } });
+  return { queued: true, status: 'queued' };
+}
+
+function finishBrowserMetadataCapture(captureId, { message = '', failed = false, reasonCode = '' } = {}) {
+  const job = database.prepare(`SELECT video_id AS videoId, provider, objective, attempts
+    FROM browser_metadata_capture_queue WHERE capture_id = ? AND status = 'capturing'`).get(captureId);
+  if (!job) return null;
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  let status = 'ready';
+  let nextAttemptAt = '';
+  let cleanMessage = String(message || '').replace(/\s+/g, ' ').slice(0, 400);
+  if (!failed && !browserMetadataAdapters[job.provider]?.[job.objective]?.ready(job.videoId)) {
+    failed = true;
+    reasonCode ||= 'adapter-result-not-persisted';
+    cleanMessage ||= 'The browser adapter returned without saving a complete metadata snapshot.';
+  }
+  if (failed) {
+    status = 'retry';
+    const attempt = Math.max(1, Number(job.attempts) || 1);
+    const retryDelayMs = attempt >= 3 ? 6 * 60 * 60_000 : Math.min(60 * 60_000, 5 * 60_000 * (2 ** (attempt - 1)));
+    nextAttemptAt = new Date(nowDate.getTime() + retryDelayMs).toISOString();
+  }
+  database.prepare(`UPDATE browser_metadata_capture_queue SET status = ?, capture_id = '', next_attempt_at = ?,
+    message = ?, updated_at = ? WHERE capture_id = ? AND status = 'capturing'`)
+    .run(status, nextAttemptAt, cleanMessage, now, captureId);
+  recordSystemAction({ actor: 'extension', action: failed ? 'metadata.capture_retry_scheduled' : 'metadata.capture_completed',
+    entityType: 'video', entityId: job.videoId, outcome: status, reasonCode: reasonCode || `${job.provider}-${job.objective}`,
+    sourceComponent: `metadata-adapter.${job.provider}`, ruleId: 'browser-metadata-result-v1', evidence: cleanMessage,
+    details: { provider: job.provider, objective: job.objective, attempts: Number(job.attempts) || 0, nextAttemptAt } });
+  return { videoId: job.videoId, provider: job.provider, objective: job.objective, status, nextAttemptAt, message: cleanMessage };
+}
+
 function getComments(id) {
   const sourceProvider = videoSourceProvider(id);
+  if (sourceProvider === 'x') {
+    const source = externalMediaSource(id);
+    const row = database.prepare(`SELECT provider_item_id AS providerItemId, status, source_url AS sourceUrl,
+        parser_version AS parserVersion, version, comments_json AS commentsJson, message,
+        last_scraped_at AS capturedAt, updated_at AS updatedAt
+      FROM media_comment_feeds WHERE video_id = ? AND provider = 'x'`).get(id);
+    const capture = database.prepare(`SELECT status, message, next_attempt_at AS nextAttemptAt
+      FROM browser_metadata_capture_queue WHERE video_id = ? AND provider = 'x' AND objective = 'replies'`).get(id);
+    const snapshotComplete = hasCompleteXReplySnapshot(id);
+    if (!row) {
+      const active = reportedNetworkMode() === 'online' && connectivityStatus.available !== false
+        && ['queued', 'capturing'].includes(capture?.status);
+      return {
+        ...unavailableCommentsForSource(id), status: active ? 'loading' : 'unavailable', provider: 'x', sourceLabel: 'X',
+        sourceUrl: source?.sourceUrl || '', version: 0,
+        message: capture?.message || (reportedNetworkMode() === 'online'
+          ? 'The browser metadata queue will capture replies from this saved X post.'
+          : 'Switch YourTube Online to queue browser capture of this X conversation.')
+      };
+    }
+    let comments = [];
+    try { comments = JSON.parse(row.commentsJson || '[]'); } catch {}
+    comments = Array.isArray(comments) ? comments.map(comment => ({
+      ...comment,
+      authorThumbnail: sourceCommentImage(comment.authorThumbnail, 'x')
+    })) : [];
+    return {
+      status: snapshotComplete ? 'ready' : reportedNetworkMode() === 'online' && connectivityStatus.available !== false
+        && ['queued', 'capturing'].includes(capture?.status) ? 'loading' : 'unavailable',
+      provider: 'x', sourceLabel: 'X', sourceUrl: row.sourceUrl,
+      providerItemId: row.providerItemId, parserVersion: row.parserVersion,
+      version: Number(row.version) || 0, comments, message: row.message || capture?.message || '',
+      capturedAt: row.capturedAt || '', updatedAt: row.updatedAt || '',
+      channel: '', channelStatus: 'unavailable'
+    };
+  }
   if (sourceProvider === 'torrent') {
     const comments = getTorrentEpisodeComments(id);
     if (comments) return comments;
@@ -4935,13 +6731,81 @@ function getTorrentTvmazeMetadata(id) {
   return { provider: 'tvmaze', status: row.status, identity, metadata, message: row.message || '', updatedAt: row.updatedAt };
 }
 
-function sourceCommentImage(source) {
+function sourceCommentImage(source, provider = 'tvmaze') {
   if (!source) return '';
   const cached = existingCachedImage(source);
   if (cached) return `/api/images/${cached.key}`;
-  return networkMode === 'online' && isAllowedTvmazeImageSource(source)
+  const allowed = provider === 'x' ? isAllowedXImageSource(source) : isAllowedTvmazeImageSource(source);
+  return networkMode === 'online' && allowed
     ? `/api/remote-image?src=${encodeURIComponent(source)}`
     : '';
+}
+
+function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments) {
+  const incoming = cleanComments(rawComments).map(comment => ({
+    ...comment,
+    authorThumbnail: comment.authorThumbnail && isAllowedXImageSource(comment.authorThumbnail) ? comment.authorThumbnail : ''
+  }));
+  const now = new Date().toISOString();
+  const parserVersion = 'x-dom-replies-v1';
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    const prior = database.prepare(`SELECT comments_json AS commentsJson FROM media_comment_feeds
+      WHERE video_id = ? AND provider = 'x'`).get(id);
+    let previousComments = [];
+    try { previousComments = JSON.parse(prior?.commentsJson || '[]'); } catch {}
+    const mergedById = new Map();
+    for (const comment of Array.isArray(previousComments) ? previousComments : []) {
+      if (comment?.id) mergedById.set(String(comment.id), comment);
+    }
+    for (const comment of incoming) {
+      if (!comment.id) continue;
+      const previous = mergedById.get(comment.id) || {};
+      mergedById.set(comment.id, {
+        ...previous,
+        ...comment,
+        parent: comment.parent || previous.parent || '',
+        author: comment.author || previous.author || 'X user',
+        authorId: comment.authorId || previous.authorId || '',
+        authorUrl: comment.authorUrl || previous.authorUrl || '',
+        authorThumbnail: comment.authorThumbnail || previous.authorThumbnail || '',
+        text: comment.text || previous.text || '',
+        likes: Math.max(Number(previous.likes) || 0, Number(comment.likes) || 0),
+        replyCount: Math.max(Number(previous.replyCount) || 0, Number(comment.replyCount) || 0)
+      });
+    }
+    const comments = cleanComments([...mergedById.values()]);
+    const commentsJson = JSON.stringify(comments);
+    const contentHash = createHash('sha256').update(commentsJson).digest('hex');
+    const previous = database.prepare(`SELECT version, content_hash AS contentHash FROM media_comment_feeds
+      WHERE video_id = ? AND provider = 'x'`).get(id);
+    const changed = !previous || previous.contentHash !== contentHash;
+    const version = previous ? Number(previous.version) + (changed ? 1 : 0) : 1;
+    if (changed) {
+      database.prepare(`INSERT INTO media_comment_snapshots
+        (video_id, provider, version, provider_item_id, source_url, parser_version, content_hash, comments_json, comment_count, captured_at)
+        VALUES (?, 'x', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, version, sourceId, sourceUrl, parserVersion, contentHash, commentsJson, comments.length, now);
+    }
+    database.prepare(`INSERT INTO media_comment_feeds
+      (video_id, provider, provider_item_id, status, source_url, parser_version, version, content_hash,
+        comments_json, message, last_scraped_at, updated_at)
+      VALUES (?, 'x', ?, 'ready', ?, ?, ?, ?, ?, '', ?, ?)
+      ON CONFLICT(video_id, provider) DO UPDATE SET provider_item_id = excluded.provider_item_id,
+        status = 'ready', source_url = excluded.source_url, parser_version = excluded.parser_version,
+        version = excluded.version, content_hash = excluded.content_hash, comments_json = excluded.comments_json,
+        message = '', last_scraped_at = excluded.last_scraped_at, updated_at = excluded.updated_at`)
+      .run(id, sourceId, sourceUrl, parserVersion, version, contentHash, commentsJson, now, now);
+    recordSystemAction({ actor: 'extension', action: 'x.replies_captured', entityType: 'video', entityId: id,
+      outcome: changed ? 'updated' : 'unchanged', reasonCode: 'x-dom-thread-snapshot', sourceComponent: 'extension.x-replies',
+      details: { sourceId, capturedCount: incoming.length, storedCount: comments.length, version, contentHash } });
+    database.exec('COMMIT');
+    invalidateHistoryOverviewCache();
+    return { changed, version, count: comments.length, capturedCount: incoming.length, updatedAt: now };
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function getTorrentEpisodeComments(id) {
@@ -5006,6 +6870,124 @@ function saveTorrentEpisodeComments(id, episodeId, sourceUrl, parserVersion, com
 }
 
 let torrentMetadataQueueRunning = false;
+let torrentThumbnailBackfillRunning = false;
+const torrentThumbnailRetryAt = new Map();
+const torrentThumbnailAssignments = new Set();
+
+function torrentThumbnailCandidates(id, tvmazeMetadata = null, filelistMetadata = null) {
+  let tvmaze = tvmazeMetadata;
+  let filelist = filelistMetadata;
+  if (!tvmaze) {
+    try {
+      const row = database.prepare(`SELECT metadata_json AS metadataJson FROM torrent_tvmaze_metadata
+        WHERE video_id = ? AND status = 'matched'`).get(id);
+      tvmaze = JSON.parse(row?.metadataJson || '{}');
+    } catch {}
+  }
+  if (!filelist) {
+    try {
+      const row = database.prepare(`SELECT c.metadata_json AS metadataJson FROM torrent_media_sources s
+        JOIN torrent_collection_metadata c ON c.info_hash = s.info_hash
+        WHERE s.video_id = ? AND c.status = 'ready'`).get(id);
+      filelist = JSON.parse(row?.metadataJson || '{}');
+    } catch {}
+  }
+  return [
+    { provider: 'tvmaze', source: tvmaze?.episode?.image },
+    { provider: 'tvmaze', source: tvmaze?.season?.image },
+    { provider: 'tvmaze', source: tvmaze?.show?.image },
+    { provider: 'filelist', source: filelist?.poster }
+  ].filter((candidate, index, all) => {
+    if (!candidate.source) return false;
+    const allowed = candidate.provider === 'tvmaze'
+      ? isAllowedTvmazeImageSource(candidate.source)
+      : isAllowedFilelistImageSource(candidate.source);
+    return allowed && all.findIndex(item => item.source === candidate.source) === index;
+  });
+}
+
+async function applyTorrentVideoThumbnail(id, tvmazeMetadata = null, filelistMetadata = null) {
+  if (torrentThumbnailAssignments.has(id)) return { status: 'in-progress' };
+  torrentThumbnailAssignments.add(id);
+  try {
+    if (existingVideoThumbnail(id)) return { status: 'already-linked' };
+    const video = database.prepare('SELECT thumbnail FROM videos WHERE video_id = ?').get(id);
+    if (!video) return { status: 'missing-video' };
+    const current = String(video.thumbnail || '').trim();
+    const currentIsTorrentArtwork = isAllowedTvmazeImageSource(current) || isAllowedFilelistImageSource(current);
+    if (current && !currentIsTorrentArtwork) return { status: 'existing-thumbnail' };
+    const candidates = torrentThumbnailCandidates(id, tvmazeMetadata, filelistMetadata);
+    if (!candidates.length) {
+      torrentThumbnailRetryAt.set(id, Date.now() + 24 * 60 * 60_000);
+      return { status: 'no-artwork' };
+    }
+
+    for (const candidate of candidates) {
+      if (serverShuttingDown) return { status: 'stopping' };
+      database.prepare(`UPDATE videos SET thumbnail = ? WHERE video_id = ?
+        AND (trim(thumbnail) = '' OR thumbnail = ? OR thumbnail LIKE 'https://static.tvmaze.com/%' OR thumbnail LIKE 'https://image.tmdb.org/%')`)
+        .run(candidate.source, id, current);
+      if (existingCachedImage(candidate.source) || await cacheRemoteImage(candidate.source)) {
+        const linked = rememberVideoThumbnail(id, candidate.source);
+        if (linked) {
+          torrentThumbnailRetryAt.delete(id);
+          recordSystemAction({ actor: 'system', action: 'torrent.thumbnail_attached', entityType: 'video', entityId: id,
+            outcome: 'ready', reasonCode: 'torrent-metadata-artwork', sourceComponent: `metadata-adapter.${candidate.provider}`,
+            ruleId: 'torrent-thumbnail-fallback-v1', details: { provider: candidate.provider, sourceUrl: candidate.source } });
+          return { status: 'ready', provider: candidate.provider, source: candidate.source };
+        }
+      }
+      if (!remoteImageIsPermanentlyUnavailable(candidate.source)) {
+        torrentThumbnailRetryAt.set(id, Date.now() + 15 * 60_000);
+        return { status: 'pending', provider: candidate.provider, source: candidate.source };
+      }
+    }
+    torrentThumbnailRetryAt.set(id, Date.now() + remoteImageNotFoundRetryMs);
+    return { status: 'unavailable' };
+  } finally {
+    torrentThumbnailAssignments.delete(id);
+  }
+}
+
+async function backfillTorrentVideoThumbnails() {
+  if (torrentThumbnailBackfillRunning || serverShuttingDown || networkMode !== 'online') return;
+  torrentThumbnailBackfillRunning = true;
+  try {
+    const now = Date.now();
+    const rows = database.prepare(`SELECT t.video_id AS id
+      FROM torrent_media_sources t
+      JOIN videos v ON v.video_id = t.video_id
+      LEFT JOIN video_thumbnail_assets ta ON ta.video_id = t.video_id
+      LEFT JOIN torrent_tvmaze_metadata tv ON tv.video_id = t.video_id AND tv.status = 'matched'
+      LEFT JOIN torrent_collection_metadata fc ON fc.info_hash = t.info_hash AND fc.status = 'ready'
+      WHERE ta.video_id IS NULL
+        AND (trim(v.thumbnail) = '' OR v.thumbnail LIKE 'https://static.tvmaze.com/%' OR v.thumbnail LIKE 'https://image.tmdb.org/%')
+        AND (tv.video_id IS NOT NULL OR fc.info_hash IS NOT NULL)
+        AND (
+          CASE WHEN json_valid(tv.metadata_json) THEN COALESCE(json_extract(tv.metadata_json, '$.episode.image'),
+            json_extract(tv.metadata_json, '$.season.image'), json_extract(tv.metadata_json, '$.show.image'), '') ELSE '' END <> ''
+          OR CASE WHEN json_valid(fc.metadata_json) THEN COALESCE(json_extract(fc.metadata_json, '$.poster'), '') ELSE '' END <> ''
+        )
+      ORDER BY t.created_at DESC`).all();
+    let processed = 0;
+    for (const row of rows) {
+      if (processed >= 3 || serverShuttingDown) break;
+      if ((torrentThumbnailRetryAt.get(row.id) || 0) > now) continue;
+      await applyTorrentVideoThumbnail(row.id);
+      processed += 1;
+    }
+  } finally {
+    torrentThumbnailBackfillRunning = false;
+  }
+}
+
+function runFilelistMetadataQueue() {
+  return runFilelistCollectionMetadataQueue({
+    database, dataDirectory, collectionsDirectory: torrentCollectionsDirectory,
+    torrentInboxDirectory, networkAvailable: () => networkMode === 'online',
+    shuttingDown: () => serverShuttingDown, cacheImage: cacheRemoteImage, recordSystemAction
+  });
+}
 async function runTorrentMetadataQueue() {
   if (torrentMetadataQueueRunning || serverShuttingDown || networkMode !== 'online') return;
   const item = database.prepare(`SELECT q.video_id AS id, q.attempts, s.torrent_name AS torrentName,
@@ -5048,12 +7030,13 @@ async function runTorrentMetadataQueue() {
         return;
       }
       metadata = result.metadata;
-      const images = [metadata?.show?.image, metadata?.season?.image, metadata?.episode?.image].filter(Boolean);
-      for (const source of images) {
-        if (serverShuttingDown) return;
-        await cacheRemoteImage(source);
-      }
     }
+    const images = [metadata?.episode?.image, metadata?.season?.image, metadata?.show?.image].filter(Boolean);
+    for (const source of images) {
+      if (serverShuttingDown) return;
+      await cacheRemoteImage(source);
+    }
+    await applyTorrentVideoThumbnail(item.id, metadata);
     const episodeId = Number(metadata?.episode?.id);
     if (!episodeId) throw new Error('The saved TVmaze match has no episode ID.');
     const discussion = await scrapeTvmazeEpisodeDiscussion(episodeId);
@@ -5155,6 +7138,7 @@ function cleanComments(rawComments) {
     published: String(comment.time_text || comment.published || '').slice(0, 100),
     timestamp: Number.isFinite(Number(comment.timestamp)) ? Number(comment.timestamp) : null,
     replyCount: Number.isFinite(Number(comment.reply_count ?? comment.replyCount)) ? Math.max(0, Number(comment.reply_count ?? comment.replyCount)) : 0,
+    replyCountKnownZero: comment.replyCountKnownZero === true,
     isPinned: Boolean(comment.is_pinned ?? comment.isPinned),
     authorThumbnail: safeImage(comment.author_thumbnail || comment.authorThumbnail || '')
   })).filter(comment => comment.text.trim());
@@ -6674,14 +8658,19 @@ function knownLiveBroadcast(id) {
     FROM videos v LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
     WHERE v.video_id = ?`).get(id);
   if (!row) return null;
+  const source = externalMediaSource(id);
   let metadata = {};
   try { metadata = JSON.parse(row.metadataJson || '{}'); } catch {}
   const liveStatus = String(
     metadata.live_status || metadata.liveStatus || metadata.extractor?.live_status || ''
   ).trim().toLowerCase();
   const capturedLive = String(row.duration || '').trim().toUpperCase() === 'LIVE';
-  const live = capturedLive || metadata.is_live === true || liveStatus === 'is_live';
-  return live ? { liveStatus: liveStatus || 'is_live', capturedLive } : null;
+  const yahooLive = isYahooFinanceLiveFeed(source);
+  const live = yahooLive || capturedLive || metadata.is_live === true || liveStatus === 'is_live';
+  return live ? {
+    provider: yahooLive ? 'yahoo' : source?.provider || 'youtube',
+    liveStatus: liveStatus || 'is_live', capturedLive: capturedLive || yahooLive
+  } : null;
 }
 
 function livePlaybackRedirect(id, live = knownLiveBroadcast(id)) {
@@ -6746,6 +8735,13 @@ function markLiveBroadcastEnded(id, observedStatus = '') {
 
 async function beginDownload(id) {
   if (serverShuttingDown) return { status: 'error', message: 'YourTube is shutting down. The download will resume after restart.' };
+  while (mediaStorageTransitionPending || mediaStorageMigrationPromise
+    || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) {
+    if (serverShuttingDown) return { status: 'error', message: 'YourTube is shutting down. The download will resume after restart.' };
+    const migration = mediaStorageMigrationPromise;
+    if (migration) await migration;
+    else await new Promise(resolve => setTimeout(resolve, 200));
+  }
   if (mediaFolderImports.has(id)) return getDownload(id) || { status: 'importing', message: 'Checking the media file already present in the library folder.' };
   if (downloadStartingIds.has(id)) return { status: 'downloading', message: 'Preparing the local media destination.' };
   if (getStoredMediaPath(id)) {
@@ -6794,16 +8790,30 @@ async function beginDownload(id) {
 
   const externalSource = externalMediaSource(id);
   const external = Boolean(externalSource);
+  // Yahoo's yt-dlp page extractor depends on a legacy caas metadata endpoint
+  // that now returns 404 for valid videos. Resolve a fresh, short-lived MP4
+  // locator from Yahoo's stream API for each attempt instead.
   let downloadUrl = video.url;
+  const captureExternalMetadataWithYtDlp = external && externalSource.provider !== 'yahoo';
   if (externalSource?.provider === 'yahoo') {
+    downloadStartingIds.add(id);
     try {
-      const storedMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}');
-      downloadUrl = validatedYahooStreamUrl(storedMetadata.sourceContentUrl, externalSource.sourceId) || downloadUrl;
-    } catch {}
+      const resolved = await resolveYahooDownloadStream(id, externalSource);
+      downloadUrl = resolved.url;
+    } catch (error) {
+      downloadStartingIds.delete(id);
+      if (serverShuttingDown) return { status: 'error', message: 'Yahoo stream lookup paused during server shutdown; it will resume later.' };
+      recordDownloadFailure(id, error.message || 'Yahoo stream lookup failed.');
+      return getDownload(id) || { status: 'error', message: error.message || 'Yahoo stream lookup failed.' };
+    }
+    if (serverShuttingDown) {
+      downloadStartingIds.delete(id);
+      return { status: 'error', message: 'Yahoo stream lookup paused during server shutdown; it will resume later.' };
+    }
   }
   const allowMp4Fallback = hasFiniteVideoDuration(video.duration);
   const format = external
-    ? (ffmpegAvailable ? 'bestvideo+bestaudio/best' : 'best')
+    ? (externalSource?.provider === 'yahoo' ? 'best' : (ffmpegAvailable ? 'bestvideo+bestaudio/best' : 'best'))
     : ffmpegAvailable
     ? `bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=webm]${allowMp4Fallback ? '/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]' : ''}`
     : `best[ext=webm]${allowMp4Fallback ? '/best[ext=mp4]' : ''}`;
@@ -6845,7 +8855,7 @@ async function beginDownload(id) {
     '--ignore-config', '--no-cookies', '--no-playlist', '--no-color', '--newline', '--progress', '--progress-delta', '0.5',
     '--progress-template', 'download:YT_PROGRESS:%(progress._percent_str)s', '--format', format,
     '--print', 'before_dl:YT_LIVE:%(live_status)s',
-    ...(external ? [
+    ...(captureExternalMetadataWithYtDlp ? [
       '--print', 'before_dl:YT_EXTERNAL_ID:%(id)s',
       ...[
         ['TITLE', 'title'], ['UPLOADER', 'uploader'], ['CHANNEL', 'channel'], ['UPLOADER_ID', 'uploader_id'],
@@ -6861,9 +8871,18 @@ async function beginDownload(id) {
   ];
   let job;
   try {
-    saveDownload(id, 'downloading', '', 0, 'Checking video formats…');
+    const previousFailure = database.prepare('SELECT last_error AS message FROM download_retry_queue WHERE video_id = ?').get(id)?.message || '';
+    const retryAfterIntegrityFailure = /integrity check|audio\/video decode check/i.test(previousFailure);
+    const retryAfterRejectedRange = /HTTP Error 416|requested range not satisfiable/i.test(previousFailure);
+    const retryNotice = retryAfterIntegrityFailure
+      ? 'The previous copy failed integrity verification and was quarantined. YourTube is downloading a fresh copy.'
+      : retryAfterRejectedRange
+        ? 'YouTube rejected the previous partial byte range. Temporary fragments were cleared; this retry starts cleanly.'
+        : '';
+    const initialStage = retryNotice ? 'Retrying with a clean media copy…' : 'Checking video formats…';
+    saveDownload(id, 'downloading', retryNotice, 0, initialStage);
     const startedAt = database.prepare('SELECT started_at AS value FROM downloads WHERE video_id = ?').get(id)?.value || new Date().toISOString();
-    job = { status: 'downloading', progress: 0, stage: 'Checking video formats…', startedAt, transferStarted: false, offlinePauseRequested: false, pauseRequested: false, finishRequested: false, finishPhase: '', isLive: false, endRequested: false, discardRequested: false, shutdownRequested: false, externalMetadata: {}, externalMetadataPersisted: false };
+    job = { status: 'downloading', progress: 0, stage: initialStage, retryNotice, startedAt, transferStarted: false, offlinePauseRequested: false, pauseRequested: false, finishRequested: false, finishPhase: '', isLive: false, endRequested: false, discardRequested: false, shutdownRequested: false, externalMetadata: {}, externalMetadataPersisted: false };
     jobs.set(id, job);
   } catch (error) {
     downloadStartingIds.delete(id);
@@ -6883,9 +8902,9 @@ async function beginDownload(id) {
       let progress = job.progress;
       const cleanLine = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
       const externalId = cleanLine.match(/YT_EXTERNAL_ID:([^\s]+)/i);
-      if (externalId && external) recordExternalExtractorId(id, externalId[1]);
+      if (externalId && captureExternalMetadataWithYtDlp) recordExternalExtractorId(id, externalId[1]);
       const externalMeta = cleanLine.match(/^YT_EXTERNAL_META:([A-Z_]+):(.*)$/i);
-      if (externalMeta && external) {
+      if (externalMeta && captureExternalMetadataWithYtDlp) {
         const labels = {
           TITLE: 'title', UPLOADER: 'uploader', CHANNEL: 'channel', UPLOADER_ID: 'uploaderId',
           UPLOADER_URL: 'uploaderUrl', THUMBNAIL: 'thumbnail', CHANNEL_THUMBNAIL: 'avatar',
@@ -6902,7 +8921,7 @@ async function beginDownload(id) {
           if (value !== '' && value !== null && value !== undefined && (key !== 'avatar' || !job.externalMetadata.avatar)) job.externalMetadata[key] = value;
         }
       }
-      if (external && /^YT_EXTERNAL_META_DONE:1$/.test(cleanLine) && !job.externalMetadataPersisted) {
+      if (captureExternalMetadataWithYtDlp && /^YT_EXTERNAL_META_DONE:1$/.test(cleanLine) && !job.externalMetadataPersisted) {
         job.externalMetadataPersisted = persistExternalDownloadMetadata(id, job.externalMetadata);
       }
       const liveStatus = cleanLine.match(/YT_LIVE:(is_live|is_upcoming|was_live|post_live|not_live)/i);
@@ -6934,7 +8953,7 @@ async function beginDownload(id) {
       if (stage !== job.stage || progress !== job.progress) {
         job.stage = stage;
         job.progress = progress;
-        saveDownload(id, 'downloading', '', progress, stage);
+        saveDownload(id, 'downloading', job.retryNotice || '', progress, stage);
       }
     }
   };
@@ -6952,6 +8971,12 @@ async function beginDownload(id) {
     if (serverShuttingDown || job.shutdownRequested) {
       preserveJobForShutdown(id, job);
       releaseDownloadJob(id);
+      return;
+    }
+    if (job.stopForSkip) {
+      // A failed signal must not release the job while yt-dlp could still be
+      // writing. Escalation owns retries; the close handler advances the queue.
+      console.warn(`[download] Process error while stopping ${id}; waiting for exit or stop fallback:`, error.message || error);
       return;
     }
     const message = error.code === 'ENOENT' ? 'yt-dlp is not installed or not available on PATH.' : 'Could not start yt-dlp.';
@@ -6973,6 +8998,29 @@ async function beginDownload(id) {
     if (serverShuttingDown || job.shutdownRequested) {
       preserveJobForShutdown(id, job);
       releaseDownloadJob(id);
+      return;
+    }
+    if (job.stopForSkip) {
+      database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+      if (getStoredMediaPath(id)) {
+        try {
+          await markCompletedDownloadPlayableDuringIntegrity(id, job);
+          await verifyLocalMediaIntegrity(id, { downloadJob: job });
+          saveDownload(id, 'ready', '', 100, 'Ready to play');
+          await markFreshMediaAcquisition(id);
+        } catch (error) {
+          if (String(error.code || '').startsWith('INTEGRITY_') || error.code === 'MEDIA_INTEGRITY' || error.code === 'MEDIA_MISSING') {
+            await recordMediaIntegrityFailure(id, error, { progress: job.progress });
+          } else {
+            markDownloadPausedByUser(id, job.progress, `Acquisition stopped by you. Partial data was retained; choose Retry to continue. ${error.message}`);
+          }
+        }
+      } else {
+        markDownloadPausedByUser(id, job.progress, 'Acquisition stopped by you. Partial data was retained; choose Retry to continue.');
+      }
+      releaseDownloadJob(id);
+      void runPlaylistDownloadQueue().catch(error => console.error('Playlist download queue after user stop:', error));
+      void runDownloadRetries().catch(error => console.error('Download retries after user stop:', error));
       return;
     }
     if (job.finishRequested) {
@@ -7092,6 +9140,14 @@ async function beginDownload(id) {
         reportYouTubeRateLimit('YouTube returned HTTP 429 Too Many Requests during a media download.');
       }
       const xRateLimited = external && /HTTP Error 429|too many requests|rate.?limit/i.test(ytOutput);
+      if (/HTTP Error 416|requested range not satisfiable/i.test(ytOutput)) {
+        try {
+          const cleared = await discardIncompleteYtDlpArtifacts(id);
+          console.warn(`[download] YouTube rejected a resumed byte range for ${id}; cleared ${cleared} incomplete yt-dlp artifact${cleared === 1 ? '' : 's'} so the retry starts cleanly.`);
+        } catch (cleanupError) {
+          console.error(`[download] Could not clear rejected-range artifacts for ${id}:`, cleanupError);
+        }
+      }
       const message = signInRequired && !external
         ? 'YouTube requires a signed-in session for this video. YourTube keeps browser credentials out of the download backend, so automatic retries are paused.'
         : xRateLimited
@@ -7141,7 +9197,7 @@ async function serveMedia(request, response, id) {
 }
 
 async function currentDownloadBytes(id) {
-  const directories = [...new Set([getVideoMediaDirectory(id), mediaDirectory, shortsMediaDirectory])];
+  const directories = [...new Set([getVideoMediaDirectory(id), mediaDirectory, shortsMediaDirectory, torrentMediaDirectory])];
   const paths = (await Promise.all(directories.map(async directory => {
     const entries = await readdir(directory).catch(() => []);
     return entries.filter(name => name.startsWith(`${id}.`) && !name.endsWith('.ytdl') && !name.includes('.finalizing.'))
@@ -7154,7 +9210,7 @@ async function currentDownloadBytes(id) {
 }
 
 async function discardDownloadFiles(id) {
-  const directories = [...new Set([mediaDirectory, shortsMediaDirectory, torrentMediaDirectory])];
+  const directories = [...new Set(mediaStorageRoots.flatMap(root => [root.directory, root.shorts, root.torrents]))];
   for (const directory of directories) {
     const entries = await readdir(directory).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error));
     await Promise.all(entries.filter(name => name.startsWith(`${id}.`)).map(name => unlink(path.join(directory, name)).catch(error => {
@@ -7162,13 +9218,38 @@ async function discardDownloadFiles(id) {
     })));
   }
   // Retain managed subtitle files with the library metadata when deleting a local media copy.
-  const quarantineDirectory = path.join(dataDirectory, 'quarantine');
   try {
     const quarantined = await readdir(quarantineDirectory);
     await Promise.all(quarantined.filter(name => name.startsWith(`${id}-`)).map(name => unlink(path.join(quarantineDirectory, name)).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     })));
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function discardIncompleteYtDlpArtifacts(id) {
+  const directories = [...new Set(mediaStorageRoots.flatMap(root => [getVideoMediaDirectory(id), root.directory, root.shorts, root.torrents]))];
+  let removed = 0;
+  for (const directory of directories) {
+    const entries = await readdir(directory).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error));
+    const artifacts = entries.filter(name => {
+      if (!name.startsWith(`${id}.`)) return false;
+      const suffix = name.slice(id.length + 1);
+      return /\.part(?:$|-)/i.test(suffix)
+        || /\.ytdl$/i.test(suffix)
+        || /^f\d+\.(?:webm|mp4|m4a|opus|aac|mp3|ogg|wav)(?:\.|$)/i.test(suffix);
+    });
+    for (const name of artifacts) {
+      try {
+        const info = await stat(path.join(directory, name));
+        if (!info.isFile()) continue;
+        await unlink(path.join(directory, name));
+        removed += 1;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+  }
+  return removed;
 }
 
 async function findArchivedTorrentManifest(infoHash, preferredName = '') {
@@ -7591,14 +9672,7 @@ async function getHistoryOverview() {
       FROM media_acquisition_events`).get();
     const liked = database.prepare('SELECT COUNT(*) AS total FROM video_preferences WHERE liked = 1').get().total;
 
-    const mediaFiles = (await Promise.all([
-      { directory: mediaDirectory, kind: 'video' },
-      { directory: shortsMediaDirectory, kind: 'short' }
-    ].map(async source => {
-      const entries = await readdir(source.directory, { withFileTypes: true }).catch(() => []);
-      return entries.filter(entry => entry.isFile() && /^[A-Za-z0-9_-]{11}\.(?:webm|mp4)$/i.test(entry.name))
-        .map(entry => ({ id: path.basename(entry.name, path.extname(entry.name)), filePath: path.join(source.directory, entry.name), kind: source.kind }));
-    }))).flat();
+    const mediaFiles = await listLocalMediaFiles();
     const currentFiles = await Promise.all(mediaFiles.map(async item => {
       try { return { ...item, size: (await stat(item.filePath)).size }; } catch { return null; }
     }));
@@ -7751,18 +9825,44 @@ const server = createServer(async (request, response) => {
   const normalizedRemoteAddress = remoteAddress.startsWith('::ffff:') ? remoteAddress.slice('::ffff:'.length) : remoteAddress;
   const dockerForwardedLoopbackRequest = !origin && loopbackHost && dockerGatewayAddresses.has(normalizedRemoteAddress);
   const localExtensionRequest = extensionOrigin || (!origin && loopbackAddress) || dockerForwardedLoopbackRequest;
-  const extensionOnlyRoute = ['/api/extension/metadata-capture-jobs', '/api/extension/video-metadata', '/api/extension/diagnostics'].includes(url.pathname);
-  if (extensionOrigin && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname))) {
+  let localAppOriginRequest = false;
+  if (loopbackAddress && origin) {
+    try {
+      const parsedOrigin = new URL(origin);
+      localAppOriginRequest = parsedOrigin.protocol === 'http:'
+        && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsedOrigin.hostname)
+        && parsedOrigin.host === url.host;
+    } catch {}
+  }
+  const extensionOnlyRoute = ['/api/extension/metadata-capture-jobs', '/api/extension/video-metadata', '/api/extension/metadata-capture-result', '/api/extension/diagnostics', '/api/extension/acquisition-event'].includes(url.pathname);
+  if (extensionOrigin && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/external-media/replies' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || url.pathname === '/api/torrents/filelist/session' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname))) {
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
     response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     response.setHeader('Access-Control-Allow-Headers', 'content-type');
     response.setHeader('Access-Control-Allow-Private-Network', 'true');
   }
-  if (request.method === 'OPTIONS' && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname)) && extensionOrigin) {
+  if (request.method === 'OPTIONS' && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/external-media/replies' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || url.pathname === '/api/torrents/filelist/session' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname)) && extensionOrigin) {
     response.writeHead(204).end();
     return;
   }
+
+  if (request.method === 'GET' && await serveFrontendAsset(response, url.pathname, path.join(root, 'public'), url.searchParams)) return;
+
+  if (await handleSearchRoute({ request, response, url, database, readBody,
+    searchLibrary: options => searchLibrary(database, options), mediaDiscoveryPaused, localizeCachedImages, sendJson })) return;
+  if (handleSavedLibraryRoute({ request, response, url,
+    listLikedVideos: () => listLikedVideos(database), listKeptVideos: () => listKeptVideos(database),
+    listHistory: () => listHistory(database), getStoredMediaPath, localizeCachedImages, sendJson })) return;
+  if (handleHomeFeedRoute({ request, response, url,
+    listHomeFeedVideos: () => listHomeFeedVideos(database, mediaDiscoveryPaused()), mediaDiscoveryPaused,
+    isYahooFinanceLiveFeed, torrentMediaSource, torrentSubtitleTracks, getStoredMediaPath, sendJson })) return;
+  if (await handleFilelistTorrentRoute({
+    request, response, url, readBody, sendJson, dataDirectory, torrentInboxDirectory,
+    database, getStoredMediaPath, torrentAcquisitionStatusPath, recordSystemAction, mediaDiscoveryPaused,
+    scheduleFilelistMetadata: runFilelistMetadataQueue,
+    sessionRequestAllowed: localExtensionRequest || localAppOriginRequest
+  })) return;
 
   if (request.method === 'GET' && url.pathname === '/favicon.ico') {
     response.writeHead(200, { 'content-type': 'image/x-icon', 'cache-control': 'public, max-age=86400' });
@@ -7789,9 +9889,14 @@ const server = createServer(async (request, response) => {
     response.end(await readFile(path.join(root, 'public', 'header-value-ticker.js')));
     return;
   }
-  if (request.method === 'GET' && url.pathname === '/design-system.css') {
-    response.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'design-system.css')));
+  if (request.method === 'GET' && url.pathname === '/background-traffic.js') {
+    response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    response.end(await readFile(path.join(root, 'public', 'background-traffic.js')));
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/extension-acquisition.js') {
+    response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    response.end(await readFile(path.join(root, 'public', 'extension-acquisition.js')));
     return;
   }
   if (request.method === 'GET' && url.pathname === '/__app/player-template') {
@@ -7963,10 +10068,11 @@ const server = createServer(async (request, response) => {
   const cachedImageMatch = /^\/api\/images\/([a-f0-9]{64})$/.exec(url.pathname);
   if (request.method === 'GET' && cachedImageMatch) {
     const image = database.prepare('SELECT content_type AS contentType FROM cached_images WHERE image_key = ?').get(cachedImageMatch[1]);
-    if (!image) { response.writeHead(404).end(); return; }
     try {
-      const bytes = await readFile(path.join(imageCacheDirectory, cachedImageMatch[1]));
-      response.writeHead(200, { 'content-type': image.contentType, 'cache-control': 'public, max-age=31536000, immutable', 'content-length': bytes.length });
+      const filePath = findCachedImagePath(cachedImageMatch[1]);
+      if (!filePath) { response.writeHead(404).end(); return; }
+      const bytes = await readFile(filePath);
+      response.writeHead(200, { 'content-type': imageContentTypeFromBytes(bytes, image?.contentType), 'cache-control': 'public, max-age=31536000, immutable', 'content-length': bytes.length });
       response.end(bytes);
     } catch { response.writeHead(404).end(); }
     return;
@@ -7978,11 +10084,18 @@ const server = createServer(async (request, response) => {
     const videoId = /^[A-Za-z0-9_-]{11}$/.test(requestedVideoId) && database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(requestedVideoId)
       ? requestedVideoId : '';
     let cached = videoId ? existingVideoThumbnail(videoId) : null;
-    if (!cached && !isAllowedYoutubeImageSource(source) && !isAllowedExternalImageSource(source) && !isAllowedTvmazeImageSource(source)) { response.writeHead(400, { 'cache-control': 'no-store' }).end(); return; }
+    if (!cached && !isAllowedYoutubeImageSource(source) && !isAllowedExternalImageSource(source)
+      && !isAllowedTvmazeImageSource(source) && !isAllowedFilelistImageSource(source)) { response.writeHead(400, { 'cache-control': 'no-store' }).end(); return; }
     if (!cached) cached = existingCachedImage(source);
-    if (!cached && !isAllowedExternalImageSource(source) && !isAllowedTvmazeImageSource(source) && youtubeRateLimitIsActive()) {
+    if (!cached && !isAllowedExternalImageSource(source) && !isAllowedTvmazeImageSource(source)
+      && !isAllowedFilelistImageSource(source) && youtubeRateLimitIsActive()) {
       const retryAfter = Math.max(1, Math.ceil((youtubeRateLimitUntil - Date.now()) / 1000));
       response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': 'youtube-rate-limit' }).end('YouTube image requests are temporarily paused after rate limiting.');
+      return;
+    }
+    if (!cached && networkMode === 'offline') {
+      response.writeHead(503, { 'cache-control': 'no-store', 'x-yourtube-image-reason': 'offline-cache-miss' })
+        .end('This image is not present in the local library cache.');
       return;
     }
     if (!cached && !await cacheRemoteImage(source)) {
@@ -8023,9 +10136,11 @@ const server = createServer(async (request, response) => {
     if (!cached) { response.writeHead(404, { 'cache-control': 'no-store' }).end(); return; }
     if (videoId && !existingVideoThumbnail(videoId)) rememberVideoThumbnail(videoId, source);
     try {
-      const bytes = await readFile(path.join(imageCacheDirectory, cached.key));
+      const filePath = findCachedImagePath(cached.key);
+      if (!filePath) { response.writeHead(404, { 'cache-control': 'no-store' }).end(); return; }
+      const bytes = await readFile(filePath);
       const image = database.prepare('SELECT content_type AS contentType FROM cached_images WHERE image_key = ?').get(cached.key);
-      response.writeHead(200, { 'content-type': image?.contentType || 'image/jpeg', 'cache-control': 'public, max-age=31536000, immutable', 'content-length': bytes.length });
+      response.writeHead(200, { 'content-type': imageContentTypeFromBytes(bytes, image?.contentType), 'cache-control': 'public, max-age=31536000, immutable', 'content-length': bytes.length });
       response.end(bytes);
     } catch { response.writeHead(404, { 'cache-control': 'no-store' }).end(); }
     return;
@@ -8033,34 +10148,46 @@ const server = createServer(async (request, response) => {
 
   if (request.method === 'GET' && url.pathname === '/') {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'index.html')));
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
     return;
   }
 
   if (request.method === 'GET' && url.pathname === '/downloads') {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'index.html')));
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/home-cinema') {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
+    return;
+  }
+
+  if (request.method === 'GET' && /^\/reconcile(?:\/[0-9a-f-]{36})?\/?$/i.test(url.pathname)) {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
     return;
   }
 
   const localChannelMatch = /^\/channel\/(.+)$/.exec(url.pathname);
   if (request.method === 'GET' && localChannelMatch) {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'index.html')));
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
     return;
   }
 
   const watchMatch = /^\/watch\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname);
   if (request.method === 'GET' && watchMatch) {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'index.html')));
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
     return;
   }
 
   const shortMatch = /^\/shorts\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname);
   if (request.method === 'GET' && shortMatch) {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'index.html')));
+    response.end(await versionFrontendDocument(await readFile(path.join(root, 'public', 'index.html'), 'utf8'), path.join(root, 'public')));
     return;
   }
 
@@ -8085,7 +10212,15 @@ const server = createServer(async (request, response) => {
 
   const livePlaybackSessionMatch = /^\/api\/live-playback\/([a-f0-9-]{36})$/i.exec(url.pathname);
   if (livePlaybackSessionMatch && request.method === 'DELETE') {
-    const closed = releaseLivePlaybackSession(livePlaybackSessionMatch[1], 'client-ended');
+    const requestedReason = String(url.searchParams.get('reason') || 'client-ended');
+    const allowedReasons = new Set([
+      'client-ended', 'pagehide', 'player-replaced', 'player-disposed', 'player-error',
+      'automatic-reconnect-video-error', 'automatic-reconnect-playlist-ended',
+      'automatic-reconnect-hls-fatal-error', 'automatic-reconnect-buffer-stalled',
+      'automatic-reconnect-stream-attach'
+    ]);
+    const closeReason = allowedReasons.has(requestedReason) ? requestedReason : 'client-ended';
+    const closed = releaseLivePlaybackSession(livePlaybackSessionMatch[1], closeReason);
     sendJson(response, closed ? 200 : 404, { closed });
     return;
   }
@@ -8104,12 +10239,34 @@ const server = createServer(async (request, response) => {
       sendJson(response, 404, { code: 'video-not-found', error: 'This video is not in the YourTube library.' });
       return;
     }
-    if (externalMediaSource(id)) {
-      sendJson(response, 400, { code: 'unsupported-source', error: 'Live stream playback is currently available for YouTube broadcasts.' });
-      return;
-    }
     if (livePlaybackSessions.size >= 8) {
       sendJson(response, 429, { code: 'live-session-limit', error: 'YourTube already has eight active Live playback sessions. Close one and try again.' });
+      return;
+    }
+    const externalSource = externalMediaSource(id);
+    if (externalSource) {
+      if (externalSource.provider !== 'yahoo' || !isYahooFinanceLiveFeed(externalSource)) {
+        sendJson(response, 400, { code: 'unsupported-source', error: 'This external source is not a supported Live feed.' });
+        return;
+      }
+      clearKnownLiveDownloadWork(id, { trigger: 'live-playback' });
+      const token = randomUUID();
+      const session = {
+        token, videoId: id, provider: 'yahoo', manifestUrl: yahooFinanceLiveManifestUrl,
+        audioManifestUrl: '', videoFormat: null, audioFormat: null, hlsLayout: 'muxed',
+        headers: { referer: 'https://finance.yahoo.com/', origin: 'https://finance.yahoo.com' },
+        resources: new Map(), resourceIds: new Map(), nextResourceId: 0,
+        createdAt: Date.now(), lastAccessAt: Date.now(), lastProxyErrorAt: 0
+      };
+      livePlaybackSessions.set(token, session);
+      const title = database.prepare('SELECT title FROM videos WHERE video_id = ?').get(id)?.title || 'Yahoo Finance Live';
+      recordSystemAction({ actor: 'user', action: 'live.playback_session_started', entityType: 'video', entityId: id,
+        outcome: 'started', sourceComponent: 'live-playback-resolver', ruleId: 'online-hls-live-session-v1',
+        details: { provider: 'yahoo', liveStatus: 'is_live', hlsLayout: 'muxed', browserPlayback: true, credentialsUsed: false } });
+      sendJson(response, 200, {
+        live: true, liveStatus: 'is_live', title: String(title).slice(0, 500), sessionToken: token,
+        manifestUrl: `/api/live-playback/${token}/manifest.m3u8`
+      });
       return;
     }
     try {
@@ -8199,58 +10356,6 @@ const server = createServer(async (request, response) => {
     return;
   }
 
-  if (request.method === 'GET' && url.pathname === '/api/videos') {
-    const rows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic, v.position, v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge, d.acquired_at AS acquiredAt,
-        (SELECT vp.category FROM video_provisions vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, vp.category LIMIT 1) AS sourceProvisionCategory,
-        (SELECT vp.last_seen FROM video_provisions vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, vp.category LIMIT 1) AS sourceProvisionSeenAt,
-        (SELECT vp.source_type FROM video_provenance vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, length(vp.source_key) DESC, vp.source_type LIMIT 1) AS sourceType,
-        (SELECT vp.source_key FROM video_provenance vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, length(vp.source_key) DESC, vp.source_type LIMIT 1) AS sourceKey,
-        (SELECT vp.source_label FROM video_provenance vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, length(vp.source_key) DESC, vp.source_type LIMIT 1) AS sourceDetailLabel,
-        (SELECT vp.source_url FROM video_provenance vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, length(vp.source_key) DESC, vp.source_type LIMIT 1) AS sourceUrl,
-        (SELECT vp.last_seen FROM video_provenance vp WHERE vp.video_id = v.video_id ORDER BY vp.last_seen DESC, length(vp.source_key) DESC, vp.source_type LIMIT 1) AS sourceDetailSeenAt,
-        (SELECT ci.channel_key FROM channel_items ci WHERE ci.video_id = v.video_id ORDER BY ci.added_at DESC, ci.channel_key LIMIT 1) AS sourceChannelKey,
-        (SELECT ci.tab_key FROM channel_items ci WHERE ci.video_id = v.video_id ORDER BY ci.added_at DESC, ci.channel_key LIMIT 1) AS sourceTab,
-        (SELECT ci.added_at FROM channel_items ci WHERE ci.video_id = v.video_id ORDER BY ci.added_at DESC, ci.channel_key LIMIT 1) AS sourceSeenAt,
-        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded, COALESCE(w.view_count, 0) AS viewCount,
-        COALESCE(pref.not_interested, 0) AS notInterested, COALESCE(pref.liked, 0) AS liked,
-        CASE WHEN blocked.channel_key IS NULL THEN 0 ELSE 1 END AS channelBlocked
-      FROM videos v LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
-      LEFT JOIN video_views w ON w.video_id = v.video_id
-      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
-      LEFT JOIN blocked_channels blocked ON blocked.channel_key = lower(trim(v.channel))
-      WHERE (? = 0 OR d.video_id IS NOT NULL) AND (v.section <> 'channel' OR d.video_id IS NOT NULL)
-      ORDER BY v.last_seen DESC, v.position ASC, v.first_seen DESC, v.video_id
-    `).all(mediaDiscoveryPaused() ? 1 : 0);
-    sendJson(response, 200, rows.map(video => {
-      const detailedSourceAt = Date.parse(video.sourceDetailSeenAt || '');
-      const channelSourceAt = Date.parse(video.sourceSeenAt || '');
-      if (video.sourceDetailLabel && (!Number.isFinite(channelSourceAt) || !Number.isFinite(detailedSourceAt) || detailedSourceAt >= channelSourceAt)) {
-        video.sourceLabel = `From ${video.sourceDetailLabel}`;
-        video.sourceSeenAt = video.sourceDetailSeenAt;
-      } else if (video.sourceChannelKey && video.sourceSeenAt &&
-          (!video.sourceProvisionSeenAt || video.sourceSeenAt >= video.sourceProvisionSeenAt)) {
-        const tabLabel = ({ home: 'Home', videos: 'Videos', shorts: 'Shorts', streams: 'Live', playlists: 'Playlists', community: 'Community' })[video.sourceTab] || 'Videos';
-        video.sourceLabel = `From ${video.sourceChannelKey} · ${tabLabel}`;
-      } else {
-        video.sourceSeenAt = video.sourceProvisionSeenAt || video.seenAt;
-        if (video.sourceProvisionCategory === 'other') video.sourceLabel = 'From YouTube page';
-        else if (video.sourceProvisionCategory === 'direct') video.sourceLabel = 'From direct video ID';
-        else if (video.sourceProvisionCategory === 'media-folder') video.sourceLabel = 'From media folder';
-      }
-      const torrentSource = torrentMediaSource(video.id);
-      if (torrentSource) {
-        video.sourceProvider = 'torrent';
-        video.sourceId = torrentSource.infoHash;
-        video.torrentName = torrentSource.torrentName;
-        video.subtitles = torrentSubtitleTracks(video.id);
-      }
-      if (!getStoredMediaPath(video.id)) video.downloaded = 0;
-      return video;
-    }).filter(video => !mediaDiscoveryPaused() || Number(video.downloaded) === 1));
-    return;
-  }
-
   const provenanceMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})\/provenance$/.exec(url.pathname);
   if (request.method === 'GET' && provenanceMatch) {
     const id = provenanceMatch[1];
@@ -8271,34 +10376,22 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, shortsApiCache);
       return;
     }
-    const rows = database.prepare(`
-      WITH channel_avatars AS (
-        SELECT lower(trim(channel_key, '/')) AS normalized_key, MIN(NULLIF(trim(avatar), '')) AS avatar
-        FROM (
-          SELECT channel_key, avatar FROM videos WHERE trim(channel_key) <> '' AND trim(avatar) <> ''
-          UNION ALL
-          SELECT channel_key, avatar FROM channels WHERE trim(channel_key) <> '' AND trim(avatar) <> ''
-          UNION ALL
-          SELECT channel_key, avatar FROM subscriptions WHERE trim(channel_key) <> '' AND trim(avatar) <> ''
-        )
-        GROUP BY lower(trim(channel_key, '/'))
-      )
-      SELECT v.video_id AS id, v.title, v.channel, v.kind, v.channel_key AS channelKey, v.channel_url AS channelUrl,
-        v.thumbnail, COALESCE(NULLIF(trim(v.avatar), ''), channel_avatars.avatar, '') AS avatar,
-        v.duration, v.last_seen AS seenAt, d.acquired_at AS acquiredAt,
-        COALESCE(d.status, '') AS downloadStatus, COALESCE(q.status, '') AS retryStatus,
-        COALESCE(w.view_count, 0) AS viewCount, COALESCE(pref.liked, 0) AS liked
-      FROM videos v
-      LEFT JOIN downloads d ON d.video_id = v.video_id
-      LEFT JOIN download_retry_queue q ON q.video_id = v.video_id
-      LEFT JOIN video_views w ON w.video_id = v.video_id
-      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
-      LEFT JOIN blocked_channels blocked ON blocked.channel_key = lower(trim(v.channel))
-      LEFT JOIN channel_avatars ON channel_avatars.normalized_key = lower(trim(v.channel_key, '/'))
-      WHERE v.kind = 'short' AND COALESCE(pref.not_interested, 0) = 0 AND blocked.channel_key IS NULL
-      ORDER BY v.last_seen DESC, v.position ASC, v.first_seen DESC, v.video_id
-    `).all();
+    const rows = listShorts(database);
     shortsApiCache = rows.map(video => {
+      video.keptLocal = video.keptLocalStatus ? {
+        status: video.keptLocalStatus,
+        sizeBytes: Number(video.keptLocalSizeBytes) || 0,
+        copiedBytes: Number(video.keptLocalCopiedBytes) || 0,
+        message: video.keptLocalMessage || '',
+        updatedAt: video.keptLocalUpdatedAt || '',
+        completedAt: video.keptLocalCompletedAt || ''
+      } : null;
+      delete video.keptLocalStatus;
+      delete video.keptLocalSizeBytes;
+      delete video.keptLocalCopiedBytes;
+      delete video.keptLocalMessage;
+      delete video.keptLocalUpdatedAt;
+      delete video.keptLocalCompletedAt;
       video.downloaded = 0;
       if (video.downloadStatus === 'ready') {
         const mediaPath = getStoredMediaPath(video.id, 'short');
@@ -8386,58 +10479,6 @@ const server = createServer(async (request, response) => {
       capturedAt: capture.capturedAt,
       sections: sections.map(section => ({ ...section, placements: placementsBySection.get(section.key) || [] }))
     });
-    return;
-  }
-
-  if (request.method === 'GET' && url.pathname === '/api/liked') {
-    const rows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
-        v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.meta, v.kind, v.section, v.topic,
-        v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision,
-        v.published_age AS publishedAge, d.acquired_at AS acquiredAt, d.expires_at AS expiresAt,
-        COALESCE(w.view_count, 0) AS viewCount, COALESCE(p.current_time, 0) AS currentTime,
-        COALESCE(p.completed, 0) AS completed, pref.liked_at AS likedAt, COALESCE(pref.kept, 0) AS kept,
-        COALESCE(ems.provider, 'youtube') AS sourceProvider,
-        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded, 1 AS liked
-      FROM video_preferences pref JOIN videos v ON v.video_id = pref.video_id
-      LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
-      LEFT JOIN video_views w ON w.video_id = v.video_id
-      LEFT JOIN video_progress p ON p.video_id = v.video_id
-      LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
-      WHERE pref.liked = 1
-      ORDER BY pref.liked_at DESC, v.last_seen DESC, v.video_id
-    `).all();
-    const videos = rows.map(video => {
-      if (!getStoredMediaPath(video.id, video.kind)) video.downloaded = 0;
-      return localizeCachedImages(video);
-    });
-    sendJson(response, 200, videos);
-    return;
-  }
-
-  if (request.method === 'GET' && url.pathname === '/api/kept') {
-    const rows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl,
-        v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.meta, v.kind, v.section, v.topic,
-        v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision,
-        v.published_age AS publishedAge, d.acquired_at AS acquiredAt, '' AS expiresAt,
-        COALESCE(w.view_count, 0) AS viewCount, COALESCE(p.current_time, 0) AS currentTime,
-        COALESCE(p.completed, 0) AS completed, pref.kept_at AS keptAt, COALESCE(pref.liked, 0) AS liked,
-        COALESCE(ems.provider, 'youtube') AS sourceProvider, 1 AS kept,
-        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded
-      FROM video_preferences pref JOIN videos v ON v.video_id = pref.video_id
-      LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
-      LEFT JOIN video_views w ON w.video_id = v.video_id
-      LEFT JOIN video_progress p ON p.video_id = v.video_id
-      LEFT JOIN external_media_sources ems ON ems.video_id = v.video_id
-      WHERE pref.kept = 1
-      ORDER BY pref.kept_at DESC, v.last_seen DESC, v.video_id
-    `).all();
-    const videos = rows.map(video => {
-      if (!getStoredMediaPath(video.id, video.kind)) video.downloaded = 0;
-      return localizeCachedImages(video);
-    });
-    sendJson(response, 200, videos);
     return;
   }
 
@@ -8750,137 +10791,6 @@ const server = createServer(async (request, response) => {
     return;
   }
 
-  if (request.method === 'GET' && url.pathname === '/api/search') {
-    const query = String(url.searchParams.get('q') || '').trim().slice(0, 200);
-    const offlineSearch = mediaDiscoveryPaused();
-    const source = offlineSearch || url.searchParams.get('source') === 'local' ? 'local' : 'youtube';
-    const requestedLimit = Number.parseInt(url.searchParams.get('limit') || '5', 10);
-    const requestedOffset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
-    const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(20, requestedLimit)) : 5;
-    const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.min(1000000, requestedOffset)) : 0;
-    if (!query) { sendJson(response, 200, { videos: [], total: 0, localTotal: 0, localVideos: [], offset, limit, hasMore: false }); return; }
-    const searchable = "lower(v.title || ' ' || v.channel || ' ' || v.meta)";
-    const sourceFilter = source === 'local'
-      ? offlineSearch ? '' : ' AND d.video_id IS NOT NULL'
-      : ' AND d.video_id IS NULL';
-    const matching = `instr(${searchable}, lower(?)) > 0${sourceFilter}`;
-    const matchTotal = database.prepare(`SELECT COUNT(*) AS total FROM videos v LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready' WHERE ${matching}`).get(query).total;
-    const localMatching = `instr(${searchable}, lower(?)) > 0 AND d.video_id IS NOT NULL`;
-    const localTotal = database.prepare(`SELECT COUNT(*) AS total FROM videos v LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready' WHERE ${localMatching}`).get(query).total;
-    const localVideos = database.prepare(`
-      SELECT v.video_id AS id, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.duration,
-        v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge
-      FROM videos v JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
-      WHERE instr(${searchable}, lower(?)) > 0
-      ORDER BY CASE WHEN instr(lower(v.title), lower(?)) > 0 THEN 0 ELSE 1 END,
-        v.last_seen DESC, v.position ASC, v.video_id LIMIT 4
-    `).all(query, query);
-    const videos = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic,
-        v.last_seen AS seenAt, v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge, d.acquired_at AS acquiredAt,
-        CASE WHEN d.video_id IS NULL THEN 0 ELSE 1 END AS downloaded, COALESCE(w.view_count, 0) AS viewCount
-      FROM videos v LEFT JOIN downloads d ON d.video_id = v.video_id AND d.status = 'ready'
-      LEFT JOIN video_views w ON w.video_id = v.video_id
-      WHERE ${matching}
-      ORDER BY CASE WHEN d.video_id IS NULL THEN 1 ELSE 0 END,
-        CASE WHEN instr(lower(v.title), lower(?)) > 0 THEN 0 ELSE 1 END,
-        v.last_seen DESC, v.position ASC, v.video_id
-      LIMIT ? OFFSET ?
-    `).all(query, query, limit, offset);
-    sendJson(response, 200, {
-      videos: localizeCachedImages(videos), total: matchTotal, localTotal,
-      localVideos: localizeCachedImages(localVideos), offset, limit,
-      hasMore: offset + videos.length < matchTotal
-    });
-    return;
-  }
-
-  if (request.method === 'GET' && url.pathname === '/api/search-history') {
-    const recentSearches = database.prepare(`SELECT h.search_id AS searchId, h.query, h.source, h.searched_at AS searchedAt
-      FROM search_history h
-      WHERE h.search_id = (
-        SELECT latest.search_id FROM search_history latest
-        WHERE latest.normalized_query = h.normalized_query AND latest.source = h.source
-        ORDER BY latest.searched_at DESC, latest.search_id DESC LIMIT 1
-      )
-      ORDER BY h.searched_at DESC LIMIT 12`).all();
-    sendJson(response, 200, recentSearches);
-    return;
-  }
-
-  if (request.method === 'POST' && url.pathname === '/api/search-history') {
-    try {
-      const payload = await readBody(request);
-      const searchId = String(payload.searchId || '');
-      const query = String(payload.query || '').trim().replace(/\s+/g, ' ').slice(0, 200);
-      const selectedVideoId = /^[A-Za-z0-9_-]{11}$/.test(String(payload.selectedVideoId || ''))
-        ? String(payload.selectedVideoId)
-        : '';
-      const source = payload.source === 'local' ? 'local' : 'youtube';
-      if (!/^[a-f0-9-]{36}$/i.test(searchId) || query.length < 2) {
-        sendJson(response, 400, { error: 'A valid search is required.' });
-        return;
-      }
-      const normalizedQuery = query.toLocaleLowerCase();
-      const searchedAt = new Date().toISOString();
-      database.prepare(`INSERT INTO search_history (search_id, query, normalized_query, searched_at, selected_video_id, source)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(search_id) DO UPDATE SET query = excluded.query,
-        normalized_query = excluded.normalized_query,
-        selected_video_id = CASE WHEN excluded.selected_video_id <> '' THEN excluded.selected_video_id ELSE search_history.selected_video_id END,
-        source = excluded.source`)
-        .run(searchId, query, normalizedQuery, searchedAt, selectedVideoId, source);
-      const searchable = "lower(v.title || ' ' || v.channel || ' ' || v.meta)";
-      const matches = database.prepare(`SELECT v.video_id AS id FROM videos v WHERE instr(${searchable}, lower(?)) > 0
-        ORDER BY CASE WHEN instr(lower(v.title), lower(?)) > 0 THEN 0 ELSE 1 END,
-          v.last_seen DESC, v.position ASC, v.video_id LIMIT 100`)
-        .all(query, query);
-      database.prepare('DELETE FROM search_history_results WHERE search_id = ?').run(searchId);
-      const saveResult = database.prepare('INSERT INTO search_history_results (search_id, video_id, position) VALUES (?, ?, ?)');
-      const sessionMatches = database.prepare('SELECT video_id AS id FROM search_results WHERE search_id = ? ORDER BY position ASC').all(searchId);
-      const orderedMatches = [...new Set([...sessionMatches.map(video => video.id), ...matches.map(video => video.id)])];
-      if (selectedVideoId && database.prepare('SELECT 1 FROM videos WHERE video_id = ?').get(selectedVideoId)) {
-        orderedMatches.splice(Math.max(0, orderedMatches.indexOf(selectedVideoId)), orderedMatches.includes(selectedVideoId) ? 1 : 0);
-        orderedMatches.unshift(selectedVideoId);
-      }
-      orderedMatches.forEach((videoId, position) => saveResult.run(searchId, videoId, position));
-      if (selectedVideoId) {
-        database.prepare(`INSERT INTO search_history_clicks (search_id, video_id, clicked_at) VALUES (?, ?, ?)
-          ON CONFLICT(search_id, video_id) DO UPDATE SET clicked_at = excluded.clicked_at`)
-          .run(searchId, selectedVideoId, searchedAt);
-      }
-      sendJson(response, 200, { saved: matches.length, searchedAt });
-    } catch (error) {
-      const tooLarge = error instanceof RangeError;
-      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? 'Request too large' : 'Search history could not be saved.' });
-    }
-    return;
-  }
-
-  if (request.method === 'POST' && url.pathname === '/api/search-history-click') {
-    try {
-      const payload = await readBody(request);
-      const searchId = String(payload.searchId || '');
-      const videoId = String(payload.videoId || '');
-      if (!/^[a-f0-9-]{36}$/i.test(searchId) || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-        sendJson(response, 400, { error: 'A valid search and video are required.' });
-        return;
-      }
-      const resultBelongsToSearch = database.prepare('SELECT 1 FROM search_history_results WHERE search_id = ? AND video_id = ?').get(searchId, videoId);
-      if (!resultBelongsToSearch) {
-        sendJson(response, 404, { error: 'This video is not part of that search.' });
-        return;
-      }
-      database.prepare(`INSERT INTO search_history_clicks (search_id, video_id, clicked_at) VALUES (?, ?, ?)
-        ON CONFLICT(search_id, video_id) DO UPDATE SET clicked_at = excluded.clicked_at`)
-        .run(searchId, videoId, new Date().toISOString());
-      sendJson(response, 200, { saved: true });
-    } catch (error) {
-      const tooLarge = error instanceof RangeError;
-      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? 'Request too large' : 'Search selection could not be saved.' });
-    }
-    return;
-  }
-
   if (request.method === 'GET' && url.pathname === '/api/subscriptions') {
     database.prepare(`
       UPDATE subscriptions
@@ -9105,7 +11015,13 @@ const server = createServer(async (request, response) => {
         database.prepare(`INSERT INTO video_preferences (video_id, kept, kept_at, updated_at) VALUES (?, ?, ?, ?)
           ON CONFLICT(video_id) DO UPDATE SET kept = excluded.kept, kept_at = excluded.kept_at, updated_at = excluded.updated_at`)
           .run(videoId, kept ? 1 : 0, kept ? now : '', now);
-        sendJson(response, 200, { saved: true, action, kept });
+        const keptLocal = kept
+          ? await enqueueKeptLocalCopy(videoId, { actor: 'user' })
+          : await releaseKeptLocalCopy(videoId, { actor: 'user' });
+        shortsApiCache = null;
+        shortsApiCacheExpiresAt = 0;
+        invalidateHistoryOverviewCache();
+        sendJson(response, 200, { saved: true, action, kept, keptLocal });
         return;
       }
       if (action === 'dont-recommend-channel') {
@@ -9940,15 +11856,8 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'GET' && url.pathname === '/api/stats') {
-    const mediaFiles = (await Promise.all([
-      { directory: mediaDirectory, kind: 'video' },
-      { directory: shortsMediaDirectory, kind: 'short' }
-    ].map(async source => {
-      const entries = await readdir(source.directory, { withFileTypes: true }).catch(() => []);
-      return entries
-        .filter(entry => entry.isFile() && /^[A-Za-z0-9_-]{11}\.(?:webm|mp4)$/i.test(entry.name))
-        .map(entry => ({ filePath: path.join(source.directory, entry.name), kind: source.kind }));
-    }))).flat();
+    await refreshExternalStorageAvailability();
+    const mediaFiles = await listLocalMediaFiles();
     const mediaStats = await Promise.all(mediaFiles.map(async mediaFile => {
       try { return { ...mediaFile, stat: await stat(mediaFile.filePath) }; } catch { return null; }
     }));
@@ -9957,7 +11866,16 @@ const server = createServer(async (request, response) => {
     const localShorts = availableMedia.filter(file => file.kind === 'short').length;
     const localFiles = localVideos + localShorts;
     const activeMediaBytes = availableMedia.reduce((total, file) => total + file.stat.size, 0);
-    const quarantineDirectory = path.join(dataDirectory, 'quarantine');
+    const storageLocationBuckets = new Map((await mediaStorageLocationCounts()).map(location => [location.key, location]));
+    const distributedFiles = [...storageLocationBuckets.values()].reduce((total, location) => total + location.files, 0);
+    const distributedBytes = [...storageLocationBuckets.values()].reduce((total, location) => total + location.bytes, 0);
+    const storageDistribution = {
+      totalFiles: distributedFiles,
+      totalBytes: distributedBytes,
+      externalVolumeUnavailable: externalMediaTargetUnavailable,
+      externalSnapshotAt: !externalStorageTarget ? lastKnownExternalStorageDistribution?.recordedAt || '' : '',
+      locations: [...storageLocationBuckets.values()]
+    };
     const quarantineFiles = await readdir(quarantineDirectory).catch(() => []);
     const quarantineStats = await Promise.all(quarantineFiles.filter(name => /^[A-Za-z0-9_-]{11}-\d+\.(?:webm|mp4)$/i.test(name)).map(async name => {
       try { return await stat(path.join(quarantineDirectory, name)); } catch { return null; }
@@ -9966,7 +11884,8 @@ const server = createServer(async (request, response) => {
     const mediaIntegrity = database.prepare(`SELECT
       COALESCE(SUM(CASE WHEN status = 'ready' AND integrity_status = 'verified' THEN 1 ELSE 0 END), 0) AS verified,
       COALESCE(SUM(CASE WHEN status = 'ready' AND integrity_status = 'container-checked' THEN 1 ELSE 0 END), 0) AS containerChecked,
-      COALESCE(SUM(CASE WHEN status = 'ready' AND integrity_status NOT IN ('verified', 'container-checked') THEN 1 ELSE 0 END), 0) AS unchecked,
+      COALESCE(SUM(CASE WHEN status = 'ready' AND integrity_status = 'torrent-verified' THEN 1 ELSE 0 END), 0) AS torrentVerified,
+      COALESCE(SUM(CASE WHEN status = 'ready' AND integrity_status NOT IN ('verified', 'container-checked', 'torrent-verified') THEN 1 ELSE 0 END), 0) AS unchecked,
       COALESCE(SUM(CASE WHEN integrity_status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
       FROM downloads`).get();
     mediaIntegrity.failed = Math.max(mediaIntegrity.failed, quarantineFiles.filter(name => /^[A-Za-z0-9_-]{11}-\d+\.(?:webm|mp4)$/i.test(name)).length);
@@ -10028,7 +11947,7 @@ const server = createServer(async (request, response) => {
       phase: currentMetadata?.phase || '',
       message: currentMetadata?.message || ''
     };
-    sendJson(response, 200, { localFiles, localVideos, localShorts, mediaBytes, mediaIntegrity, mediaFolder: mediaFolderStatus(), historicalViews,
+    sendJson(response, 200, { localFiles, localVideos, localShorts, mediaBytes, mediaIntegrity, storageDistribution, mediaFolder: mediaFolderStatus(), historicalViews,
       totalPlaybackMs: playbackTotals.totalPlaybackMs, totalContentMs: playbackTotals.totalContentMs, adAvoidanceEstimate, extensionVideos, activeDownloads, pausedDownloads, queuedDownloads,
       youtubeCooldownUntil: getEnforcedYoutubeDownloadCooldownUntil(), activeChannelCaptures, durationLookupActive, pendingDurations, durationBaseline, downloadMetadata });
     return;
@@ -10101,6 +12020,17 @@ const server = createServer(async (request, response) => {
       COALESCE(SUM(CASE WHEN m.status = 'waiting-extension' THEN 1 ELSE 0 END), 0) AS waitingExtension,
       COALESCE(SUM(CASE WHEN m.status IN ('pending', 'retry') OR m.status IS NULL THEN 1 ELSE 0 END), 0) AS queued
       FROM downloads d LEFT JOIN download_metadata m ON m.video_id = d.video_id WHERE d.status = 'ready'`).get();
+    const browserMetadataCapture = database.prepare(`SELECT
+      COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+      COALESCE(SUM(CASE WHEN status = 'capturing' THEN 1 ELSE 0 END), 0) AS active,
+      COALESCE(SUM(CASE WHEN status = 'retry' THEN 1 ELSE 0 END), 0) AS retrying
+      FROM browser_metadata_capture_queue WHERE status <> 'ready'`).get();
+    browserMetadataCapture.samples = database.prepare(`SELECT q.video_id AS videoId, q.provider, q.objective,
+      q.status, q.message, q.attempts, q.next_attempt_at AS nextAttemptAt, q.updated_at AS updatedAt, v.title
+      FROM browser_metadata_capture_queue q JOIN videos v ON v.video_id = q.video_id
+      WHERE q.status <> 'ready'
+      ORDER BY CASE q.status WHEN 'capturing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, q.updated_at DESC LIMIT 5`).all();
     const commentBackfillCounts = database.prepare('SELECT status, COUNT(*) AS count FROM comment_backfill_queue GROUP BY status').all();
     const commentBackfillCountMap = Object.fromEntries(commentBackfillCounts.map(item => [item.status, Number(item.count) || 0]));
     sendJson(response, 200, {
@@ -10111,6 +12041,7 @@ const server = createServer(async (request, response) => {
       mediaDownloads: { ...mediaCounts, ...downloadRetryCounts, samples: [...activeMediaSamples, ...retryMediaSamples] },
       channelCaptures: { ...channelCounts, samples: channelSamples },
       downloadedMetadata: localMetadataCounts,
+      browserMetadataCapture,
       commentBackfill: {
         maxConcurrency: commentBackfillConcurrency(), active: commentJobs.size,
         queued: (commentBackfillCountMap.queued || 0) + (commentBackfillCountMap.retry || 0),
@@ -10153,13 +12084,60 @@ const server = createServer(async (request, response) => {
       });
     }
     const retryBefore = new Date(Date.now() - 5 * 60_000).toISOString();
-    const job = database.prepare(`SELECT v.video_id AS videoId, v.url, v.title, v.duration
+    const job = database.prepare(`SELECT v.video_id AS videoId, v.url, v.title, v.duration, l.updated_at AS queuedAt
       FROM video_duration_lookups l JOIN videos v ON v.video_id = l.video_id
       WHERE l.extension_attempts < 3 AND (l.status = 'extension' OR (l.status = 'extension-retry' AND l.updated_at <= ?))
         AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = l.video_id AND
           (a.status = 'removed' OR a.status IN ('private', 'unavailable') AND
             (a.browser_status = 'blocked' OR a.browser_attempts >= 1 AND a.browser_status <> 'accessible')))
       ORDER BY CASE l.status WHEN 'extension' THEN 0 ELSE 1 END, l.updated_at ASC LIMIT 1`).get(retryBefore);
+    const adapterCondition = browserMetadataAdapterPairs.map(() => '(q.provider = ? AND q.objective = ?)').join(' OR ');
+    const adapterParams = browserMetadataAdapterPairs.flatMap(({ provider, objective }) => [provider, objective]);
+    const externalJobs = adapterCondition ? database.prepare(`SELECT q.video_id AS videoId, q.provider, q.objective,
+        q.source_url AS sourceUrl, q.created_at AS queuedAt, v.title, x.source_id AS sourceId
+      FROM browser_metadata_capture_queue q
+      JOIN videos v ON v.video_id = q.video_id
+      JOIN external_media_sources x ON x.video_id = q.video_id AND x.provider = q.provider
+      WHERE (${adapterCondition})
+        AND (q.status = 'queued' OR (q.status = 'retry' AND (q.next_attempt_at = '' OR q.next_attempt_at <= ?)))
+      ORDER BY CASE q.status WHEN 'queued' THEN 0 ELSE 1 END, q.created_at ASC LIMIT 100`)
+      .all(...adapterParams, now) : [];
+    let externalJob = null;
+    for (const candidate of externalJobs) {
+      const adapter = browserMetadataAdapters[candidate.provider]?.[candidate.objective];
+      if (adapter?.ready(candidate.videoId)) {
+        const recoveredAt = new Date().toISOString();
+        database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'ready', capture_id = '', next_attempt_at = '',
+          message = 'A complete metadata snapshot was already saved.', updated_at = ?
+          WHERE video_id = ? AND provider = ? AND objective = ? AND status IN ('queued', 'retry')`)
+          .run(recoveredAt, candidate.videoId, candidate.provider, candidate.objective);
+        recordSystemAction({ actor: 'system', action: 'metadata.capture_completed', entityType: 'video',
+          entityId: candidate.videoId, outcome: 'already-ready', reasonCode: 'saved-result-recovered',
+          sourceComponent: `metadata-adapter.${candidate.provider}`, ruleId: 'browser-metadata-recovery-v1',
+          evidence: 'A previous capture saved a complete snapshot before its queue acknowledgement completed.',
+          details: { provider: candidate.provider, objective: candidate.objective } });
+        continue;
+      }
+      externalJob = candidate;
+      break;
+    }
+    if (externalJob && (!job || externalJob.queuedAt <= job.queuedAt)) {
+      const captureId = randomUUID();
+      const claimedAt = new Date().toISOString();
+      const claimed = database.prepare(`UPDATE browser_metadata_capture_queue SET capture_id = ?, status = 'capturing',
+        attempts = attempts + 1, next_attempt_at = '', message = 'The extension opened the source page to capture its conversation.', updated_at = ?
+        WHERE video_id = ? AND provider = ? AND objective = ?
+          AND (status = 'queued' OR (status = 'retry' AND (next_attempt_at = '' OR next_attempt_at <= ?)))`)
+        .run(captureId, claimedAt, externalJob.videoId, externalJob.provider, externalJob.objective, now);
+      if (claimed.changes) {
+        recordSystemAction({ action: 'metadata.capture_started', entityType: 'video', entityId: externalJob.videoId,
+          outcome: 'capturing', reasonCode: `${externalJob.provider}-${externalJob.objective}`,
+          sourceComponent: `metadata-adapter.${externalJob.provider}`,
+          ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId } });
+        sendJson(response, 200, { job: { ...externalJob, captureId }, mode: reportedNetworkMode() });
+        return;
+      }
+    }
     if (!job) {
       sendJson(response, 200, { job: null, mode: reportedNetworkMode() });
       return;
@@ -10174,6 +12152,25 @@ const server = createServer(async (request, response) => {
       .run(now, job.videoId);
     if (['private', 'unavailable'].includes(youtubeSourceAvailability(job.videoId)?.status)) reserveYouTubeBrowserProbe(job.videoId);
     sendJson(response, 200, { job: { ...job, fields }, mode: reportedNetworkMode() });
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/extension/metadata-capture-result' && localExtensionRequest) {
+    try {
+      const parsed = await readBody(request, 32_000);
+      const captureId = String(parsed.captureId || '');
+      if (!/^[a-f0-9-]{36}$/i.test(captureId)) { sendJson(response, 400, { error: 'A valid metadata capture ID is required.' }); return; }
+      const result = finishBrowserMetadataCapture(captureId, {
+        failed: parsed.failed !== false,
+        message: String(parsed.message || 'The provider page did not return the requested metadata.'),
+        reasonCode: 'adapter-capture-failed'
+      });
+      if (!result) { sendJson(response, 409, { error: 'This browser metadata capture is no longer active.' }); return; }
+      sendJson(response, 200, { accepted: true, ...result });
+    } catch (error) {
+      const tooLarge = error instanceof RangeError;
+      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? 'Request too large' : error.message || 'Metadata capture result could not be saved.' });
+    }
     return;
   }
 
@@ -10836,7 +12833,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && recommendationsMatch) {
     const current = database.prepare('SELECT topic FROM videos WHERE video_id = ?').get(recommendationsMatch[1]);
     if (!current) { sendJson(response, 404, { error: 'Video is not in the local feed.' }); return; }
-    let downloadedUnwatched = database.prepare(`
+    const downloadedUnwatchedQuery = database.prepare(`
       SELECT v.video_id AS id, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.duration, v.kind, v.topic,
         v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
         d.acquired_at AS acquiredAt, d.expires_at AS expiresAt, COALESCE(p.current_time, 0) AS currentTime,
@@ -10847,8 +12844,20 @@ const server = createServer(async (request, response) => {
       LEFT JOIN video_views w ON w.video_id = v.video_id
       WHERE v.video_id <> ? AND v.kind <> 'short' AND COALESCE(p.completed, 0) = 0
         AND (COALESCE(p.duration, 0) <= 0 OR p.current_time < p.duration * 0.95)
-      ORDER BY d.acquired_at DESC LIMIT 12
-    `).all(recommendationsMatch[1]);
+      ORDER BY d.acquired_at DESC
+    `);
+    const localOnlyRecommendations = url.searchParams.get('localOnly') === '1';
+    let downloadedUnwatched = [];
+    for (const video of downloadedUnwatchedQuery.iterate(recommendationsMatch[1])) {
+      const mediaPath = getStoredMediaPath(video.id);
+      if (localOnlyRecommendations && !mediaPath) continue;
+      downloadedUnwatched.push({
+        ...video,
+        localMediaAvailable: Boolean(mediaPath),
+        mediaExtension: mediaPath ? path.extname(mediaPath).slice(1).toLowerCase() : ''
+      });
+      if (downloadedUnwatched.length >= 12) break;
+    }
     const deletingSoon = autoDeleteEnabled ? database.prepare(`
       SELECT v.video_id AS id, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.duration, v.kind, v.topic,
         v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
@@ -10924,6 +12933,13 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { ...current, tvmaze });
       return;
     }
+    if (videoSourceProvider(id) === 'x') {
+      if (reportedNetworkMode() === 'online' && connectivityStatus.available !== false) {
+        queueBrowserMetadataCapture(id, 'x', 'replies');
+      }
+      sendJson(response, 200, getComments(id));
+      return;
+    }
     if (!isYouTubeMediaSource(id)) { sendJson(response, 200, unavailableCommentsForSource(id)); return; }
     const cached = getComments(id);
     const sourceUnavailable = isYouTubeSourceUnavailable(id);
@@ -10950,8 +12966,64 @@ const server = createServer(async (request, response) => {
   }
 
   const videoMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})$/.exec(url.pathname);
+  if (request.method === 'POST' && url.pathname === '/api/extension/acquisition-event' && localExtensionRequest) {
+    try {
+      const body = await readBody(request, 32_000);
+      const eventUuid = String(body.eventUuid || '').trim();
+      const runId = String(body.runId || '').trim();
+      const acquisitionId = String(body.acquisitionId || '').trim();
+      const action = String(body.action || '').trim();
+      const allowedActions = new Set([
+        'acquisition.run.started', 'acquisition.run.completed', 'acquisition.run.failed', 'acquisition.run.paused',
+        'acquisition.job.started', 'acquisition.job.completed', 'acquisition.job.failed', 'acquisition.job.interrupted'
+      ]);
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      if (!uuidPattern.test(eventUuid) || !uuidPattern.test(runId) || !allowedActions.has(action)
+        || (action.startsWith('acquisition.job.') && !uuidPattern.test(acquisitionId))) {
+        sendJson(response, 400, { error: 'A valid event UUID, run UUID, acquisition UUID for job events, and supported action are required.' });
+        return;
+      }
+      const jobId = String(body.jobId || '').slice(0, 100);
+      const provider = String(body.provider || '').slice(0, 40);
+      const isRunEvent = action.startsWith('acquisition.run.');
+      let receipt;
+      database.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = database.prepare('SELECT event_id AS eventId FROM system_action_ledger_receipts WHERE client_event_uuid = ?').get(eventUuid);
+        if (existing) receipt = { eventId: existing.eventId, duplicate: true };
+        else {
+          const eventId = recordSystemAction({
+            actor: 'extension', action, entityType: isRunEvent ? 'automatic-acquisition-run' : 'automatic-acquisition',
+            entityId: isRunEvent ? runId : acquisitionId,
+            outcome: String(body.outcome || '').slice(0, 120), reasonCode: String(body.reasonCode || '').slice(0, 120),
+            sourceComponent: 'extension-acquisition-scheduler', ruleId: 'independent-source-scheduler-v1',
+            details: {
+              runId, acquisitionId, jobId, provider,
+              clientOccurredAt: String(body.occurredAt || '').slice(0, 40),
+              details: body.details && typeof body.details === 'object' ? body.details : {}
+            }
+          });
+          database.prepare('INSERT INTO system_action_ledger_receipts (client_event_uuid, event_id, received_at) VALUES (?, ?, ?)')
+            .run(eventUuid, eventId, new Date().toISOString());
+          receipt = { eventId, duplicate: false };
+        }
+        database.exec('COMMIT');
+      } catch (error) {
+        try { database.exec('ROLLBACK'); } catch {}
+        throw error;
+      }
+      sendJson(response, 200, { ok: true, ...receipt });
+    } catch (error) {
+      const message = String(error?.message || error).slice(0, 300);
+      const busy = error?.code === 'SQLITE_BUSY' || error?.errcode === 5 || /database is locked|database is busy/i.test(message);
+      sendJson(response, busy ? 503 : 400, { error: message });
+    }
+    return;
+  }
   if (request.method === 'GET' && url.pathname === '/api/system-ledger') {
     const videoId = String(url.searchParams.get('videoId') || '').trim();
+    const entityId = String(url.searchParams.get('entityId') || '').trim().slice(0, 200);
+    const entityType = String(url.searchParams.get('entityType') || '').trim().slice(0, 80);
     const action = String(url.searchParams.get('action') || '').trim().slice(0, 120);
     const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
     const before = Math.max(0, Number.parseInt(url.searchParams.get('before') || '0', 10) || 0);
@@ -10962,6 +13034,8 @@ const server = createServer(async (request, response) => {
     const filters = [];
     const parameters = [];
     if (videoId) { filters.push("entity_type = 'video' AND entity_id = ?"); parameters.push(videoId); }
+    if (entityId) { filters.push('entity_id = ?'); parameters.push(entityId); }
+    if (entityType) { filters.push('entity_type = ?'); parameters.push(entityType); }
     if (action) { filters.push('action = ?'); parameters.push(action); }
     if (before) { filters.push('event_id < ?'); parameters.push(before); }
     const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
@@ -11009,7 +13083,9 @@ const server = createServer(async (request, response) => {
     const number = Number(subtitleMatch[2]);
     const subtitle = torrentSubtitleTracks(id).find(track => track.number === number);
     if (!subtitle) { response.writeHead(404).end('Subtitle track not found'); return; }
-    const filePath = path.join(torrentMediaDirectory, 'subtitles', `${id}.subtitle-${number}.vtt`);
+    const fileName = `${id}.subtitle-${number}.vtt`;
+    const filePath = mediaStorageRoots.map(root => path.join(root.torrents, 'subtitles', fileName)).find(existsSync);
+    if (!filePath) { response.writeHead(404).end('Subtitle file not found'); return; }
     let fileInfo;
     try { fileInfo = await stat(filePath); } catch { response.writeHead(404).end('Subtitle file not found'); return; }
     if (!fileInfo.isFile()) { response.writeHead(404).end('Subtitle file not found'); return; }
@@ -11050,6 +13126,7 @@ const server = createServer(async (request, response) => {
       if (existing) {
         existing.details = watchMetadataFromStored(existing.metadataJson);
         existing.provenance = watchVideoProvenance(id);
+        existing.keptLocal = keptLocalMediaState(id);
         delete existing.metadataJson;
         sendJson(response, 200, localizeCachedImages(existing));
         return;
@@ -11105,6 +13182,7 @@ const server = createServer(async (request, response) => {
         video.sourceProvider = 'youtube';
         video.details = watchMetadataFromStored('{}');
         video.provenance = watchVideoProvenance(id);
+        video.keptLocal = keptLocalMediaState(id);
       }
       sendJson(response, 201, video);
     } catch (error) {
@@ -11151,6 +13229,7 @@ const server = createServer(async (request, response) => {
       // not enough when a file was moved or removed outside the app.
       video.localMediaAvailable = Boolean(getStoredMediaPath(video.id));
       video.mediaExtension = getStoredMediaExtension(video.id);
+      video.keptLocal = keptLocalMediaState(video.id);
       video.details = watchMetadataFromStored(video.metadataJson);
       video.provenance = watchVideoProvenance(video.id);
       video.subtitles = torrentSubtitleTracks(videoMatch[1]);
@@ -11165,6 +13244,13 @@ const server = createServer(async (request, response) => {
           const metadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(videoMatch[1])?.value || '{}');
           video.torrentCollection = metadata?.torrent?.collection || null;
         } catch { video.torrentCollection = null; }
+      }
+      const liveBroadcast = knownLiveBroadcast(video.id);
+      if (liveBroadcast) {
+        video.isLive = true;
+        video.isLiveFeed = 1;
+        video.liveStatus = liveBroadcast.liveStatus;
+        video.duration = 'LIVE';
       }
       delete video.metadataJson;
     }
@@ -11324,6 +13410,99 @@ const server = createServer(async (request, response) => {
       deleted += 1;
     }
     sendJson(response, 200, { deleted, skipped });
+    return;
+  }
+
+  const stopAcquisitionMatch = /^\/api\/downloads\/([A-Za-z0-9_-]{11})\/stop$/.exec(url.pathname);
+  if (request.method === 'POST' && stopAcquisitionMatch) {
+    const id = stopAcquisitionMatch[1];
+    const job = jobs.get(id);
+    if (mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id)) {
+      sendJson(response, 409, { error: 'A local integrity check is running; it cannot be stopped as a media acquisition.' });
+      return;
+    }
+    if (downloadStartingIds.has(id) && !job) {
+      sendJson(response, 409, { error: 'The download is still starting. Try Stop & skip again in a moment.' });
+      return;
+    }
+    if (job?.isLive) {
+      sendJson(response, 409, { error: 'Live captures use their dedicated End or Discard controls.' });
+      return;
+    }
+    if (job) {
+      if (job.stopForSkip) { sendJson(response, 202, { stopping: true, stage: job.stage }); return; }
+      if (!job.process || typeof job.process.kill !== 'function') {
+        sendJson(response, 409, { error: 'YourTube cannot safely stop this acquisition because its process handle is unavailable. It remains active.' });
+        return;
+      }
+      const previousStage = job.stage;
+      job.stopForSkip = true;
+      job.stopPreviousStage = previousStage;
+      job.stage = 'Stopping acquisition for playlist skip…';
+      saveDownload(id, 'downloading', '', job.progress, job.stage);
+      let stopSignal = 'SIGINT';
+      let signalResult = sendAcquisitionStopSignal(job, stopSignal);
+      if (!signalResult.sent && !signalResult.exited) {
+        stopSignal = 'SIGTERM';
+        signalResult = sendAcquisitionStopSignal(job, stopSignal);
+      }
+      if (!signalResult.sent) {
+        job.stopForSkip = false;
+        delete job.stopPreviousStage;
+        job.stage = previousStage;
+        saveDownload(id, 'downloading', '', job.progress, previousStage);
+        try {
+          recordSystemAction({
+            actor: 'user', action: 'download.acquisition_stop_failed', entityType: 'video', entityId: id,
+            outcome: 'failed', reasonCode: 'stop-signal-rejected', sourceComponent: 'watch-acquisition-controller',
+            ruleId: 'stop-acquisition-and-advance-v1', evidence: 'The acquisition process rejected both graceful stop signals and remains active.',
+            details: { error: signalResult.error, stage: previousStage }
+          });
+        } catch (error) {
+          console.error(`[download] Could not record stop failure for ${id}:`, error);
+        }
+        sendJson(response, 503, { error: `YourTube could not stop this acquisition safely: ${signalResult.error || 'the process rejected stop signals'}. The acquisition is still active; try again shortly.` });
+        return;
+      }
+      if (!signalResult.exited) {
+        scheduleAcquisitionStopFallback(id, job, stopSignal === 'SIGINT' ? 'SIGTERM' : 'SIGKILL', stopSignal === 'SIGINT' ? 5_000 : 3_000);
+      }
+      try {
+        recordSystemAction({
+          actor: 'user', action: 'download.acquisition_stopped', entityType: 'video', entityId: id,
+          outcome: 'stopping', reasonCode: 'user-skipped-acquisition', sourceComponent: 'watch-acquisition-controller',
+          ruleId: 'stop-acquisition-and-advance-v1', evidence: 'The user stopped an active media acquisition to continue playback.',
+          details: { progress: Number(job.progress) || 0, stage: previousStage, signal: stopSignal, fallbackScheduled: !signalResult.exited }
+        });
+      } catch (error) {
+        console.error(`[download] Could not record stop request for ${id}:`, error);
+      }
+      sendJson(response, 202, { stopping: true, stage: job.stage, signal: stopSignal, fallbackScheduled: !signalResult.exited });
+      return;
+    }
+
+    const retry = database.prepare('SELECT status FROM download_retry_queue WHERE video_id = ?').get(id);
+    const playlistQueued = database.prepare('SELECT 1 FROM playlist_download_queue WHERE video_id = ?').get(id);
+    const download = database.prepare('SELECT status, progress FROM downloads WHERE video_id = ?').get(id);
+    if (!retry && !playlistQueued && !['downloading', 'pending'].includes(String(download?.status || ''))) {
+      sendJson(response, 409, { error: 'This video no longer has an active or queued acquisition.' });
+      return;
+    }
+    if (getStoredMediaPath(id)) {
+      sendJson(response, 409, { error: 'A local media file is already present; YourTube kept it intact.' });
+      return;
+    }
+    database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+    markDownloadPausedByUser(id, Number(download?.progress) || 0, 'Acquisition stopped by you. Choose Retry to continue this download later.');
+    recordSystemAction({
+      actor: 'user', action: 'download.acquisition_stopped', entityType: 'video', entityId: id,
+      outcome: 'paused', reasonCode: 'user-skipped-queued-acquisition', sourceComponent: 'watch-acquisition-controller',
+      ruleId: 'stop-acquisition-and-advance-v1', evidence: 'The user stopped a queued acquisition before transfer began.',
+      details: { retryStatus: retry?.status || '', removedFromPlaylistDownloadQueue: Boolean(playlistQueued) }
+    });
+    void runPlaylistDownloadQueue().catch(error => console.error('Playlist download queue after user stop:', error));
+    void runDownloadRetries().catch(error => console.error('Download retries after user stop:', error));
+    sendJson(response, 202, { stopping: false, status: 'paused', stage: 'Paused by you' });
     return;
   }
 
@@ -11576,6 +13755,91 @@ const server = createServer(async (request, response) => {
       sendJson(response, 409, { error: 'This item is active. Pause it before dismissing it from downloads.' });
       return;
     }
+    const torrentImport = database.prepare(`SELECT d.status, d.origin, d.stage, d.updated_at AS updatedAt,
+        t.info_hash AS infoHash,
+        CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END,
+          '$.torrent.collection.position') AS INTEGER) AS episodePosition
+      FROM downloads d
+      LEFT JOIN torrent_media_sources t ON t.video_id = d.video_id
+      LEFT JOIN video_metadata vm ON vm.video_id = d.video_id
+      WHERE d.video_id = ?`).get(id);
+    if (torrentImport?.status === 'importing' && torrentImport.origin === 'torrent-import') {
+      const infoHash = String(torrentImport.infoHash || '').toLowerCase();
+      if (!/^[a-f0-9]{40}$/.test(infoHash)) {
+        sendJson(response, 409, { error: 'This torrent import has no recoverable torrent identity.' });
+        return;
+      }
+      if (mediaDirectoryIsExternal && externalMediaTargetUnavailable) {
+        sendJson(response, 409, { error: 'Reconnect the external library drive before dismissing this import. Its media may still be stored there.' });
+        return;
+      }
+      if (getStoredMediaPath(id)) {
+        sendJson(response, 409, { error: 'A local media file is present. Resume its integrity check instead of dismissing it.' });
+        return;
+      }
+      let acquisition = { status: 'idle' };
+      try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
+      if (torrentAcquisitionWorkerForHash(acquisition, infoHash)) {
+        sendJson(response, 409, { error: 'This torrent is active in the acquisition worker. Pause it from Home Cinema before dismissing the import.' });
+        return;
+      }
+      const stage = String(torrentImport.stage || '');
+      const ageMs = Date.now() - Date.parse(torrentImport.updatedAt || '');
+      const isStale = stage === 'Import stopped · rerun torrent:import'
+        || stage === 'Waiting for torrent folder worker'
+        || !Number.isFinite(ageMs) || ageMs >= 60_000;
+      if (!isStale) {
+        sendJson(response, 409, { error: 'This torrent import is still fresh. Wait for its worker update before dismissing it.' });
+        return;
+      }
+
+      const collectionPath = path.join(torrentCollectionsDirectory, `${infoHash}.json`);
+      const planPath = path.join(torrentPlansDirectory, `${infoHash}.json`);
+      let collection = null;
+      let previousPlan = null;
+      try { collection = JSON.parse(await readFile(collectionPath, 'utf8')); } catch {}
+      try { previousPlan = JSON.parse(await readFile(planPath, 'utf8')); } catch {}
+      if (!collection || !Array.isArray(collection.episodes) || !collection.episodes.length) {
+        sendJson(response, 409, { error: 'The torrent collection plan is unavailable, so this import cannot be safely dismissed.' });
+        return;
+      }
+      const episodeNumber = Math.max(1, Number(torrentImport.episodePosition) + 1 || 1);
+      const episodeCount = collection.episodes.length;
+      if (episodeNumber > episodeCount) {
+        sendJson(response, 409, { error: 'The torrent episode no longer matches its collection plan.' });
+        return;
+      }
+      const allEpisodes = Array.from({ length: episodeCount }, (_, index) => index + 1);
+      const includedEpisodes = [...new Set((Array.isArray(previousPlan?.includedEpisodes)
+        ? previousPlan.includedEpisodes.map(Number)
+        : allEpisodes.filter(number => collection.episodes[number - 1]?.state !== 'excluded'))
+        .filter(number => Number.isInteger(number) && number >= 1 && number <= episodeCount && number !== episodeNumber))];
+      const episodeOrder = [...new Set((Array.isArray(previousPlan?.episodeOrder) ? previousPlan.episodeOrder.map(Number) : includedEpisodes)
+        .filter(number => includedEpisodes.includes(number)))];
+      for (const number of includedEpisodes) if (!episodeOrder.includes(number)) episodeOrder.push(number);
+      const now = new Date().toISOString();
+      const nextPlan = {
+        ...(previousPlan || {}), infoHash, includedEpisodes, episodeOrder,
+        paused: Boolean(previousPlan?.paused), startImmediately: false, updatedAt: now
+      };
+      await writeRuntimeJson(planPath, nextPlan);
+      const dismissed = database.prepare(`UPDATE downloads SET status = 'discarded',
+        message = 'Stale torrent import dismissed by the user; torrent metadata and seeding files were retained.',
+        progress = 0, stage = 'Dismissed', updated_at = ?
+        WHERE video_id = ? AND status = 'importing' AND origin = 'torrent-import'`).run(now, id);
+      if (!dismissed.changes) {
+        if (previousPlan) await writeRuntimeJson(planPath, previousPlan);
+        else await unlink(planPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        sendJson(response, 409, { error: 'This import changed while it was being dismissed. Refresh Downloads and try again.' });
+        return;
+      }
+      recordSystemAction({ actor: 'user', action: 'torrent.stale_import_dismissed', entityType: 'video', entityId: id,
+        outcome: 'succeeded', reasonCode: 'stale-import-dismissed-by-user', sourceComponent: 'downloads-action-controller',
+        ruleId: 'stale-torrent-import-dismiss-v1', evidence: 'The import had no active torrent worker and no local media file; its episode was removed from the acquisition plan.',
+        details: { infoHash, episodeNumber, metadataRetained: true, torrentFilesRetained: true } });
+      sendJson(response, 200, { dismissed: true, id, torrentImport: true, metadataPreserved: true });
+      return;
+    }
     const retry = database.prepare('SELECT status FROM download_retry_queue WHERE video_id = ?').get(id);
     const dismissibleStatuses = ['pending', 'waiting-live', 'paused', 'paused-offline', 'paused-limit', 'exhausted'];
     if (!retry || !dismissibleStatuses.includes(retry.status)) {
@@ -11618,20 +13882,22 @@ const server = createServer(async (request, response) => {
   if (request.method === 'POST' && url.pathname === '/api/downloads/delete-group') {
     try {
       const body = await readBody(request);
+      const removeFromQueue = body.removeFromQueue === true;
       const videoIds = [...new Set((Array.isArray(body.videoIds) ? body.videoIds : [])
         .map(value => String(value || '')).filter(id => /^[A-Za-z0-9_-]{11}$/.test(id)))].slice(0, 2000);
       let deleted = 0;
       for (const id of videoIds) {
         if (jobs.has(id) || downloadStartingIds.has(id) || mediaFolderImports.has(id) || mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id)) continue;
         const current = database.prepare("SELECT status FROM downloads WHERE video_id = ?").get(id);
-        if (current?.status !== 'ready') continue;
+        if (!['ready', 'deleted', 'expired'].includes(current?.status) || !getStoredMediaPath(id)) continue;
         downloadStartingIds.add(id);
         try {
           await discardDownloadFiles(id);
           const result = database.prepare(`UPDATE downloads SET status = 'deleted', message = 'The local media copy was deleted; saved video metadata was retained.',
-            progress = 0, stage = 'Deleted locally', updated_at = ? WHERE video_id = ? AND status = 'ready'`).run(new Date().toISOString(), id);
+            progress = 0, stage = 'Deleted locally', updated_at = ? WHERE video_id = ? AND status IN ('ready', 'deleted', 'expired')`).run(new Date().toISOString(), id);
           if (result.changes) {
             database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
+            if (removeFromQueue) database.prepare('DELETE FROM playback_queue WHERE video_id = ?').run(id);
             deleted += 1;
           }
         } catch (error) {
@@ -11710,11 +13976,11 @@ const server = createServer(async (request, response) => {
     const id = downloadDeleteMatch[1];
     if (jobs.has(id)) { sendJson(response, 409, { error: 'This video is still downloading.' }); return; }
     const download = database.prepare("SELECT status FROM downloads WHERE video_id = ?").get(id);
-    if (!download || download.status !== 'ready') { sendJson(response, 404, { error: 'This video is not in your downloaded library.' }); return; }
+    if (!download || !['ready', 'deleted', 'expired'].includes(download.status) || !getStoredMediaPath(id)) { sendJson(response, 404, { error: 'This video is not in your downloaded library.' }); return; }
     try {
       await discardDownloadFiles(id);
       database.prepare(`UPDATE downloads SET status = 'deleted', message = 'The local media copy was deleted; saved video metadata was retained.',
-        progress = 0, stage = 'Deleted locally', updated_at = ? WHERE video_id = ? AND status = 'ready'`).run(new Date().toISOString(), id);
+        progress = 0, stage = 'Deleted locally', updated_at = ? WHERE video_id = ? AND status IN ('ready', 'deleted', 'expired')`).run(new Date().toISOString(), id);
       database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
       sendJson(response, 200, { deleted: true, id, metadataRetained: true });
     } catch (error) {
@@ -11760,38 +14026,14 @@ const server = createServer(async (request, response) => {
 
   if (request.method === 'GET' && url.pathname === '/api/downloads') {
     const includeFileStats = url.searchParams.get('includeFileStats') === '1';
-    const sourceRows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind, v.section, v.topic,
-        COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
-        COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN
-          CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
-        COALESCE(NULLIF(v.published_age, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge'), '') AS publishedAge,
-        COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceCapturedAt'), '') AS sourceCapturedAt,
-        d.acquired_at AS acquiredAt, CASE WHEN COALESCE(pref.kept, 0) = 1 THEN '' ELSE d.expires_at END AS expiresAt,
-        1 AS downloaded, COALESCE(w.view_count, 0) AS viewCount,
-        COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept,
-        COALESCE(CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.like_count') AS INTEGER), CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.publicMetrics.like_count') AS INTEGER), 0) AS likeCount,
-        COALESCE(p.current_time, 0) AS currentTime, COALESCE(p.completed, 0) AS completed, d.integrity_status AS integrityStatus, d.integrity_checksum AS integrityChecksum, d.integrity_file_size AS fileSizeBytes,
-        ta.status AS transcriptionStatus, ta.audio_relative_path AS transcriptionAudioPath,
-        ta.audio_format AS transcriptionAudioFormat, ta.audio_sample_rate AS transcriptionAudioSampleRate,
-        ta.audio_channels AS transcriptionAudioChannels, ta.audio_size AS transcriptionAudioSize,
-        ta.audio_checksum AS transcriptionAudioChecksum, ta.source_checksum AS transcriptionSourceChecksum,
-        ta.error AS transcriptionAudioError, m.status AS metadataStatus, m.phase AS metadataPhase, m.message AS metadataMessage
-      FROM downloads d JOIN videos v ON v.video_id = d.video_id LEFT JOIN video_views w ON w.video_id = v.video_id
-      LEFT JOIN video_preferences pref ON pref.video_id = v.video_id
-      LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
-      LEFT JOIN download_metadata m ON m.video_id = d.video_id
-      LEFT JOIN transcription_assets ta ON ta.video_id = d.video_id
-      LEFT JOIN video_progress p ON p.video_id = v.video_id
-      WHERE d.status = 'ready' ORDER BY d.acquired_at DESC
-    `).all();
+    const sourceRows = listDownloadLibraryRows(database);
     const rows = [];
     for (let offset = 0; offset < sourceRows.length; offset += 64) {
       const batch = await Promise.all(sourceRows.slice(offset, offset + 64).map(async row => {
         const mediaPath = getStoredMediaPath(row.id, row.kind);
         if (!mediaPath) {
           downloadedMediaFileSizeCache.delete(row.id);
-          return null;
+          return { ...row, downloaded: 0, previouslyDownloaded: 1, localMediaAvailable: false, fileSizeBytes: 0, mediaExtension: '' };
         }
         let fileSizeBytes = Math.max(0, Number(row.fileSizeBytes) || 0);
         if (includeFileStats && fileSizeBytes === 0) {
@@ -11805,7 +14047,7 @@ const server = createServer(async (request, response) => {
             } catch {}
           }
         }
-        return { ...row, fileSizeBytes, mediaExtension: path.extname(mediaPath).slice(1).toLowerCase() };
+        return { ...row, downloaded: 1, previouslyDownloaded: 1, localMediaAvailable: true, fileSizeBytes, mediaExtension: path.extname(mediaPath).slice(1).toLowerCase() };
       }));
       rows.push(...batch.filter(Boolean));
     }
@@ -11850,34 +14092,218 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'GET' && url.pathname === '/api/media-folder/status') {
+    await refreshExternalStorageAvailability();
     sendJson(response, 200, mediaFolderStatus());
     return;
   }
 
-  if (request.method === 'GET' && url.pathname === '/api/history') {
-    const rows = database.prepare(`
-      SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey, v.channel_url AS channelUrl, v.thumbnail, v.avatar, v.duration, v.meta, v.kind,
-        v.published_at AS publishedAt, v.published_at_precision AS publishedAtPrecision, v.published_age AS publishedAge,
-        w.view_count AS viewCount, w.updated_at AS lastViewedAt,
-        CASE WHEN d.status = 'ready' THEN 1 ELSE 0 END AS downloaded,
-        d.acquired_at AS acquiredAt, d.expires_at AS expiresAt,
-        COALESCE(p.current_time, 0) AS currentTime, COALESCE(p.duration, 0) AS progressDuration,
-        COALESCE(p.completed, 0) AS completed
-      FROM video_views w
-      JOIN videos v ON v.video_id = w.video_id
-      LEFT JOIN downloads d ON d.video_id = v.video_id
-      LEFT JOIN video_progress p ON p.video_id = v.video_id
-      WHERE w.view_count > 0
-      ORDER BY w.updated_at DESC
-      LIMIT 500
-    `).all();
-    sendJson(response, 200, rows);
+  if (request.method === 'GET' && url.pathname === '/api/media-storage/reconcile') {
+    await refreshExternalStorageAvailability();
+    const items = listMediaStorageConflicts();
+    const pendingCount = Number(database.prepare("SELECT COUNT(*) AS count FROM media_storage_conflicts WHERE status = 'unresolved'").get()?.count) || 0;
+    const preservedCount = Number(database.prepare("SELECT COUNT(*) AS count FROM media_storage_conflicts WHERE status = 'preserved'").get()?.count) || 0;
+    const historicalConflictCount = Math.max(0, Number(lastMediaStorageMove?.conflicts) || 0);
+    sendJson(response, 200, { items, pendingCount, preservedCount,
+      historicalConflictCount: Math.max(0, historicalConflictCount - pendingCount),
+      externalVolumeAvailable: Boolean(externalStorageTarget),
+      storagePreference: mediaStoragePreference,
+      lastMove: lastMediaStorageMove || null });
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/media-storage/reconcile/bulk') {
+    if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+      || mediaStorageMigrationPromise || mediaStorageTransitionPending) {
+      sendJson(response, 409, { error: 'A storage move or reconciliation is already running. Try again when it finishes.' });
+      return;
+    }
+    const body = await readBody(request, 8_000);
+    const decision = String(body?.decision || '');
+    if (!['source', 'destination', 'both'].includes(decision)) {
+      sendJson(response, 400, { error: 'Choose source, destination, or both for the bulk decision.' });
+      return;
+    }
+    if (serverShuttingDown) {
+      sendJson(response, 503, { error: 'YourTube is shutting down and cannot start a bulk reconciliation.' });
+      return;
+    }
+    if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+      || mediaStorageMigrationPromise || mediaStorageTransitionPending) {
+      sendJson(response, 409, { error: 'A storage move or reconciliation started while the request was being prepared. Try again when it finishes.' });
+      return;
+    }
+
+    mediaStorageBulkReconcileActive = true;
+    const runId = randomUUID();
+    const counts = { appliedCount: 0, staleCount: 0, failedCount: 0, skippedCount: 0 };
+    const failures = [];
+    try {
+      const blockers = await getMediaStorageBlockers({ includeReconciliation: false });
+      if (blockers.length) {
+        sendJson(response, 409, { error: `Wait for ${blockers.join(', ')} to finish before reconciling copies.`, blockers });
+        return;
+      }
+      const target = await discoverExternalStorageTarget();
+      if (!target) {
+        sendJson(response, 409, { error: 'Connect the external drive before reconciling copies.' });
+        return;
+      }
+      const conflicts = listMediaStorageConflicts({ status: 'unresolved', limit: null });
+      recordMediaStorageAction({ actor: 'user', action: 'media.storage_bulk_reconciliation_started',
+        entityType: 'storage', entityId: runId, outcome: 'started', reasonCode: 'user-requested-bulk-choice',
+        sourceComponent: 'media-storage', evidence: 'The user applied one storage choice to all unresolved file comparisons.',
+        details: { decision, conflictCount: conflicts.length } });
+
+      for (let index = 0; index < conflicts.length; index += 1) {
+        const conflict = readMediaStorageConflict(conflicts[index].id);
+        if (!conflict || conflict.status !== 'unresolved') {
+          counts.skippedCount += 1;
+          continue;
+        }
+        try {
+          const result = await resolveMediaStorageConflict(conflict, decision, target);
+          if (result.stale) counts.staleCount += 1;
+          else counts.appliedCount += 1;
+        } catch (error) {
+          counts.failedCount += 1;
+          if (failures.length < 20) failures.push({ id: conflict.id, message: error?.message || 'Reconciliation failed.' });
+          if (error?.code === 'EXTERNAL_MEDIA_UNAVAILABLE') {
+            counts.skippedCount += conflicts.length - index - 1;
+            break;
+          }
+        }
+      }
+      const pendingCount = Number(database.prepare("SELECT COUNT(*) AS count FROM media_storage_conflicts WHERE status = 'unresolved'").get()?.count) || 0;
+      recordMediaStorageAction({ actor: 'user', action: 'media.storage_bulk_reconciliation_completed',
+        entityType: 'storage', entityId: runId, outcome: counts.failedCount || counts.staleCount ? 'partial' : 'completed',
+        reasonCode: 'bulk-choice-applied-per-file', sourceComponent: 'media-storage',
+        evidence: 'Every attempted copy choice rechecked both file hashes; unresolved or changed files remain available for review.',
+        details: { decision, ...counts, pendingCount } });
+      sendJson(response, 200, { runId, decision, ...counts, pendingCount, failures });
+    } catch (error) {
+      sendJson(response, error?.code === 'EXTERNAL_MEDIA_UNAVAILABLE' ? 409 : 500,
+        { error: error?.message || 'The bulk reconciliation could not be completed.' });
+    } finally {
+      mediaStorageBulkReconcileActive = false;
+      runNextIntegrityVerifications();
+      scheduleMediaFolderScan(500);
+      reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Could not resume storage reconciliation:', error.message || error));
+    }
+    return;
+  }
+
+  const mediaStorageConflictRoute = url.pathname.match(/^\/api\/media-storage\/reconcile\/([0-9a-f-]{36})$/i);
+  if (mediaStorageConflictRoute && request.method === 'GET') {
+    await refreshExternalStorageAvailability();
+    const conflict = readMediaStorageConflict(mediaStorageConflictRoute[1]);
+    if (!conflict) { sendJson(response, 404, { error: 'Reconciliation item not found.' }); return; }
+    const history = database.prepare(`SELECT outcome, source_sha256 AS sourceSha256,
+      destination_sha256 AS destinationSha256, expected_sha256 AS expectedSha256, occurred_at AS occurredAt
+      FROM media_storage_file_ledger WHERE category = ? AND relative_path = ?
+        AND source_path = ? AND destination_path = ? ORDER BY action_id DESC LIMIT 20`)
+      .all(conflict.category, conflict.relativePath, conflict.sourcePath, conflict.destinationPath);
+    sendJson(response, 200, { conflict, history,
+      externalVolumeAvailable: Boolean(externalStorageTarget) });
+    return;
+  }
+
+  if (mediaStorageConflictRoute && request.method === 'POST') {
+    if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+      || mediaStorageMigrationPromise || mediaStorageTransitionPending) {
+      sendJson(response, 409, { error: 'A storage move or reconciliation is running. Try this individual choice again when it finishes.' });
+      return;
+    }
+    const conflict = readMediaStorageConflict(mediaStorageConflictRoute[1]);
+    if (!conflict) { sendJson(response, 404, { error: 'Reconciliation item not found.' }); return; }
+    if (conflict.status !== 'unresolved') { sendJson(response, 409, { error: 'This item has already been resolved.' }); return; }
+    const body = await readBody(request, 8_000);
+    const decision = String(body?.decision || '');
+    if (!['source', 'destination', 'both'].includes(decision)) {
+      sendJson(response, 400, { error: 'Choose source, destination, or both for this file.' });
+      return;
+    }
+    if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+      || mediaStorageMigrationPromise || mediaStorageTransitionPending) {
+      sendJson(response, 409, { error: 'A storage move or reconciliation started while the request was being prepared. Try again when it finishes.' });
+      return;
+    }
+    mediaStorageConflictResolutionActive = true;
+    try {
+      const blockers = await getMediaStorageBlockers({ includeReconciliation: false });
+      if (blockers.length) {
+        sendJson(response, 409, { error: `Wait for ${blockers.join(', ')} to finish before reconciling copies.`, blockers });
+        return;
+      }
+      const target = await discoverExternalStorageTarget();
+      if (!target) { sendJson(response, 409, { error: 'Connect the external drive before reconciling copies.' }); return; }
+      const result = await resolveMediaStorageConflict(conflict, decision, target);
+      if (result.stale) {
+        sendJson(response, 409, { error: 'A file changed after this comparison was loaded. The latest checksums are saved; review the refreshed item before choosing.', refreshed: true });
+        return;
+      }
+      sendJson(response, 200, { resolved: true, conflictId: conflict.id, decision, status: result.status });
+    } catch (error) {
+      const message = error?.message || 'Could not reconcile this file safely.';
+      sendJson(response, error?.code === 'EXTERNAL_MEDIA_UNAVAILABLE' ? 409 : 400, { error: message });
+    } finally {
+      mediaStorageConflictResolutionActive = false;
+      runNextIntegrityVerifications();
+      scheduleMediaFolderScan(500);
+      reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Could not resume storage reconciliation:', error.message || error));
+    }
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/media-storage/move') {
+    const body = await readBody(request, 8_000);
+    const destination = body?.destination === 'external' || body?.destination === 'local' ? body.destination : '';
+    if (!destination) {
+      sendJson(response, 400, { error: 'Choose external or local storage.' });
+      return;
+    }
+    if (serverShuttingDown || mediaStorageMigrationPromise || mediaStorageTransitionPending
+      || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) {
+      sendJson(response, 409, { error: 'A library move or reconciliation is already being prepared or running.' });
+      return;
+    }
+    const target = await discoverExternalStorageTarget();
+    if (!target) {
+      sendJson(response, 409, { error: 'Connect the external YourTube drive before moving the library.' });
+      return;
+    }
+    if (serverShuttingDown || mediaStorageMigrationPromise || mediaStorageTransitionPending
+      || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) {
+      sendJson(response, 409, { error: 'A library move or reconciliation started while the request was being prepared. Try again when it finishes.' });
+      return;
+    }
+    const requestId = randomUUID();
+    mediaStorageMoveRequested = destination;
+    database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
+      .run('media_storage_move_requested', destination, new Date().toISOString());
+    updateMediaStorageStatus({ state: 'detected', phase: 'requested', transitionId: requestId,
+      startedAt: new Date().toISOString(), destination, requestedBy: 'user',
+      activeDirectory: mediaDirectory,
+      targetDirectory: destination === 'external' ? target.mediaDirectory : localMediaDirectory,
+      externalDirectory: target.mediaDirectory, waitingFor: [], moved: 0, deduplicated: 0, keptLocal: 0, conflicts: 0,
+      completedFiles: 0, completedBytes: 0, totalFiles: 0, totalBytes: 0,
+      currentFile: '', currentFileBytes: 0, currentFileSize: 0,
+      message: `Your request to move the library to ${destination === 'external' ? 'the external drive' : 'this computer'} is queued.` });
+    recordMediaStorageAction({ actor: 'user', action: 'media.storage_migration_requested', entityType: 'storage', entityId: requestId,
+      outcome: 'queued', reasonCode: 'user-requested-location-change', sourceComponent: 'media-storage',
+      evidence: 'The user selected a library destination in the Downloaded storage panel.',
+      details: { actor: 'user', destination, activeDirectory: mediaDirectory,
+        targetDirectory: destination === 'external' ? target.mediaDirectory : localMediaDirectory,
+        externalDirectory: target.mediaDirectory } });
+    reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Could not start requested library move:', error.message || error));
+    sendJson(response, 202, { accepted: true, destination, storage: mediaFolderStatus().storage });
     return;
   }
 
   if (request.method === 'GET' && url.pathname === '/api/torrents/collections') {
     let acquisition = { status: 'idle' };
     try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
+    const workerRunning = Boolean(torrentWorkerProcess && torrentWorkerProcess.exitCode === null && torrentWorkerProcess.signalCode === null);
     const acquiredRows = database.prepare(`
       SELECT t.info_hash AS infoHash, t.torrent_name AS torrentName, t.torrent_path AS torrentPath,
         t.file_size_bytes AS fileSizeBytes, t.created_at AS createdAt,
@@ -11913,16 +14339,23 @@ const server = createServer(async (request, response) => {
       });
     }
     const collectionFiles = await readdir(torrentCollectionsDirectory, { withFileTypes: true }).catch(() => []);
+    const removedInfoHashes = new Set();
     for (const entry of collectionFiles) {
       if (!entry.isFile() || !/^[a-f0-9]{40}\.json$/i.test(entry.name)) continue;
       const infoHash = entry.name.slice(0, 40).toLowerCase();
       let collection;
       try { collection = JSON.parse(await readFile(path.join(torrentCollectionsDirectory, entry.name), 'utf8')); } catch { continue; }
       if (!collection || collection.infoHash !== infoHash || !Array.isArray(collection.episodes)) continue;
+      if (collection.removedAt) {
+        removedInfoHashes.add(infoHash);
+        continue;
+      }
       const group = groups.get(infoHash) || {
         infoHash, title: collection.title || collection.torrentName || 'Torrent collection',
         torrentName: collection.torrentName || '', createdAt: collection.createdAt || '', episodes: []
       };
+      group.filelistId = String(collection.filelistId
+        || collection.manifestName?.match(/^[a-f0-9]{40}-(\d+)-/i)?.[1] || group.filelistId || '');
       const planPath = path.join(torrentPlansDirectory, `${infoHash}.json`);
       let plan = null;
       try { plan = JSON.parse(await readFile(planPath, 'utf8')); } catch {}
@@ -11935,26 +14368,30 @@ const server = createServer(async (request, response) => {
       group.state = collection.state || group.state || 'cooldown';
       group.cooldownUntil = collection.cooldownUntil || '';
       group.updatedAt = collection.updatedAt || '';
+      group.torrentPayloadProgress = Number(collection.torrentPayloadProgress) || 0;
+      group.torrentPayloadState = collection.torrentPayloadState || '';
+      group.torrentPayloadClientState = collection.torrentPayloadClientState || '';
+      group.torrentPayloadBytesDone = Number(collection.torrentPayloadBytesDone) || 0;
+      group.torrentPayloadBytesTotal = Number(collection.torrentPayloadBytesTotal) || 0;
+      group.torrentPayloadUpdatedAt = collection.torrentPayloadUpdatedAt || '';
       group.includedEpisodes = [...selected];
       group.episodeOrder = Array.isArray(plan?.episodeOrder) ? plan.episodeOrder.map(Number) : [];
       group.paused = Boolean(plan?.paused);
       group.startImmediately = Boolean(plan?.startImmediately);
-      const acquisitionControlsAvailable = acquisition.infoHash === infoHash
-        && !['idle', 'complete', 'error', 'stopped'].includes(acquisition.status);
-      const selectionWindowOpen = group.state === 'cooldown' && Date.parse(group.cooldownUntil) > Date.now();
-      group.controlAvailable = !['complete', 'error'].includes(group.state)
-        && (acquisitionControlsAvailable || selectionWindowOpen);
-      group.active = acquisition.infoHash === infoHash
-        && !['idle', 'complete', 'error', 'stopped'].includes(acquisition.status);
-      group.progress = group.active ? Math.max(0, Math.min(100, Number(acquisition.percent) || 0)) : 0;
-      group.stage = group.active ? acquisition.stage || '' : '';
-      group.activeEpisodeNumber = group.active ? Number(acquisition.episodeNumber) || 0 : 0;
-      group.bytesDone = group.active ? Number(acquisition.bytesDone) || 0 : 0;
-      group.totalBytes = group.active ? Number(acquisition.totalBytes) || 0 : 0;
-      group.downloadSpeed = group.active ? Number(acquisition.downloadSpeed) || 0 : 0;
-      group.peerCount = group.active ? Number(acquisition.peerCount) || 0 : 0;
-      group.etaSeconds = group.active ? Number(acquisition.etaSeconds) || 0 : 0;
-      group.message = group.active ? acquisition.message || '' : '';
+      group.controlAvailable = !['complete', 'error', 'removed'].includes(group.state);
+      const groupAcquisition = torrentAcquisitionForHash(acquisition, infoHash);
+      const groupWorker = torrentAcquisitionWorkerForHash(acquisition, infoHash);
+      group.active = Boolean(groupWorker);
+      group.acquisitionStatus = groupAcquisition?.status || '';
+      group.progress = group.active ? Math.max(0, Math.min(100, Number(groupAcquisition.percent) || 0)) : 0;
+      group.stage = group.active ? groupAcquisition.stage || '' : '';
+      group.activeEpisodeNumber = group.active ? Number(groupAcquisition.episodeNumber) || 0 : 0;
+      group.bytesDone = group.active ? Number(groupAcquisition.bytesDone) || 0 : 0;
+      group.totalBytes = group.active ? Number(groupAcquisition.totalBytes) || 0 : 0;
+      group.downloadSpeed = group.active ? Number(groupAcquisition.downloadSpeed) || 0 : 0;
+      group.peerCount = group.active ? Number(groupAcquisition.peerCount) || 0 : 0;
+      group.etaSeconds = group.active ? Number(groupAcquisition.etaSeconds) || 0 : 0;
+      group.message = group.active ? groupAcquisition.message || '' : '';
       group.episodes = collection.episodes.map((episode, index) => {
         const number = Number(episode.number) || index + 1;
         const saved = existingByPath.get(episode.path) || {};
@@ -11965,7 +14402,7 @@ const server = createServer(async (request, response) => {
           : saved.downloadStatus === 'importing' ? 'verifying'
             : !isIncluded ? 'excluded'
               : group.paused ? 'paused'
-              : isActive ? (acquisition.status === 'importing' ? 'verifying' : acquisition.status)
+              : isActive ? (groupAcquisition.status === 'importing' ? 'verifying' : groupAcquisition.status)
                 : episode.state === 'saved' ? 'queued' : episode.state || 'queued';
         return {
           ...episode, number, title: saved.title || episode.title || path.basename(episode.path || ''),
@@ -11979,7 +14416,64 @@ const server = createServer(async (request, response) => {
       }).sort((left, right) => left.number - right.number || left.path.localeCompare(right.path));
       groups.set(infoHash, group);
     }
-    const collections = [...groups.values()].map(group => {
+    // Show manifests from the inbox before the worker has created collection sidecars.
+    // This keeps queued FileList/manual torrents visible when the torrent backend is waiting.
+    const inboxEntries = await readdir(torrentInboxDirectory, { withFileTypes: true }).catch(() => []);
+    for (const entry of inboxEntries) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.torrent') || entry.name.startsWith('.')) continue;
+      try {
+        const manifestPath = path.join(torrentInboxDirectory, entry.name);
+        const [bytes, manifestStat] = await Promise.all([readFile(manifestPath), stat(manifestPath)]);
+        if (manifestStat.size < 1 || Date.now() - manifestStat.mtimeMs < 2_000) continue;
+        const parsed = parseBencode(bytes);
+        const infoHash = createHash('sha1').update(bytes.subarray(parsed.infoStart, parsed.infoEnd)).digest('hex');
+        if (groups.has(infoHash) || removedInfoHashes.has(infoHash)) continue;
+        const manifest = torrentFileList(parsed.info);
+        const videos = manifest.files.filter(file => /\.(?:mkv|mp4|webm)$/i.test(file.path));
+        if (!videos.length || videos.length > 500) continue;
+        const matchingAcquisition = torrentAcquisitionForHash(acquisition, infoHash);
+        const matchingWorker = torrentAcquisitionWorkerForHash(acquisition, infoHash);
+        const waitingForBackend = acquisition.status === 'waiting-backend';
+        const active = Boolean(matchingWorker);
+        const torrentTitle = manifest.multiFile
+          ? path.basename(manifest.torrentName, path.extname(manifest.torrentName)).replace(/[._]+/g, ' ').trim() || manifest.torrentName
+          : path.basename(manifest.torrentName, path.extname(manifest.torrentName)) || manifest.torrentName;
+        groups.set(infoHash, {
+          infoHash, title: torrentTitle, torrentName: manifest.torrentName, manifestName: entry.name,
+          filelistId: String(entry.name.match(/^[a-f0-9]{40}-(\d+)-/i)?.[1] || ''),
+          createdAt: manifestStat.birthtime?.toISOString?.() || manifestStat.mtime.toISOString(),
+          updatedAt: manifestStat.mtime.toISOString(), state: active ? matchingAcquisition?.status || 'preparing' : 'queued',
+          queuedOnly: true, workerRunning, workerMessage: !workerRunning
+            ? 'Torrent acquisition worker is not running. Start or restart the YourTube server to continue.'
+            : waitingForBackend ? acquisition.message || 'Waiting for the torrent client to connect.'
+              : 'Queued for the torrent acquisition worker.',
+          controlAvailable: !['complete', 'error', 'removed'].includes(matchingAcquisition?.status || 'queued'), active,
+          acquisitionStatus: matchingAcquisition?.status || '',
+          progress: active ? Math.max(0, Math.min(100, Number(matchingAcquisition.percent) || 0)) : 0,
+          stage: active ? matchingAcquisition.stage || '' : '',
+          activeEpisodeNumber: active ? Number(matchingAcquisition.episodeNumber) || 0 : 0,
+          bytesDone: active ? Number(matchingAcquisition.bytesDone) || 0 : 0,
+          totalBytes: active ? Number(matchingAcquisition.totalBytes) || 0 : 0,
+          downloadSpeed: active ? Number(matchingAcquisition.downloadSpeed) || 0 : 0,
+          peerCount: active ? Number(matchingAcquisition.peerCount) || 0 : 0,
+          etaSeconds: active ? Number(matchingAcquisition.etaSeconds) || 0 : 0,
+          message: active ? matchingAcquisition.message || '' : '',
+          episodeCount: videos.length, downloadedCount: 0, includedCount: videos.length,
+          missingCount: videos.length, redownloadAvailable: false, paused: false,
+          includedEpisodes: videos.map((_, index) => index + 1),
+          episodeOrder: videos.map((_, index) => index + 1),
+          episodes: videos.map((video, index) => ({
+            number: index + 1, path: video.path, title: path.basename(video.path),
+            fileSizeBytes: video.length, included: true,
+            state: active && Number(matchingAcquisition.episodeNumber) === index + 1 ? matchingAcquisition.status : 'queued',
+            progress: active && Number(matchingAcquisition.episodeNumber) === index + 1 ? Number(matchingAcquisition.percent) || 0 : 0
+          }))
+        });
+      } catch {
+        // The worker owns rejection logging; the Home Cinema endpoint polls frequently.
+      }
+    }
+    const collections = [...groups.values()].filter(group => !removedInfoHashes.has(group.infoHash)).map(group => {
       group.episodes.sort((left, right) => left.number - right.number || left.path.localeCompare(right.path));
       group.downloadedCount = group.episodes.filter(episode => episode.state === 'saved').length;
       group.includedCount = group.episodes.filter(episode => episode.included).length;
@@ -11987,10 +14481,160 @@ const server = createServer(async (request, response) => {
       group.active = Boolean(group.active);
       group.missingCount = group.episodes.filter(episode => !episode.id || !getStoredMediaPath(episode.id)).length;
       group.redownloadAvailable = group.state === 'complete' && !group.active && group.episodes.some(episode => episode.id);
+      if (acquisition.status === 'waiting-backend' && ['queued', 'cooldown', 'paused'].includes(group.state)) {
+        group.workerMessage = acquisition.message || 'Waiting for the torrent client to connect; episode controls remain available.';
+      } else if (!workerRunning && ['queued', 'cooldown', 'paused'].includes(group.state)) {
+        group.workerMessage = 'Torrent acquisition worker is not running. Start or restart the YourTube server to continue.';
+      } else if (['queued', 'cooldown', 'paused'].includes(group.state) && !group.workerMessage) {
+        group.workerMessage = 'Queued for the torrent acquisition worker.';
+      }
+      group.workerRunning = workerRunning;
+      const enrichment = getFilelistCollectionEnrichment(database, group.infoHash);
+      group.filelistId = enrichment.filelistId || group.filelistId || '';
+      Object.assign(group, enrichment);
       return group;
     }).sort((left, right) => Number(right.active) - Number(left.active)
       || String(right.updatedAt || right.createdAt || '').localeCompare(String(left.updatedAt || left.createdAt || '')));
-    sendJson(response, 200, collections.slice(0, 100));
+    sendJson(response, 200, localizeCachedImages(collections.slice(0, 100)));
+    return;
+  }
+
+  const torrentRemoveMatch = /^\/api\/torrents\/([a-f0-9]{40})$/i.exec(url.pathname);
+  if (request.method === 'DELETE' && torrentRemoveMatch) {
+    const infoHash = torrentRemoveMatch[1].toLowerCase();
+    const torrentRows = database.prepare(`SELECT t.video_id AS id, t.torrent_path AS torrentPath,
+        t.torrent_name AS torrentName, t.file_size_bytes AS fileSizeBytes, v.title
+      FROM torrent_media_sources t JOIN videos v ON v.video_id = t.video_id WHERE t.info_hash = ?`).all(infoHash);
+    const collectionPath = path.join(torrentCollectionsDirectory, `${infoHash}.json`);
+    let collection = null;
+    try { collection = JSON.parse(await readFile(collectionPath, 'utf8')); } catch {}
+    if (!torrentRows.length && !collection) {
+      const inboxEntries = await readdir(torrentInboxDirectory, { withFileTypes: true }).catch(() => []);
+      const queuedManifestPaths = [];
+      for (const entry of inboxEntries) {
+        if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.torrent') || entry.name.startsWith('.')) continue;
+        const manifestPath = path.join(torrentInboxDirectory, entry.name);
+        try {
+          const bytes = await readFile(manifestPath);
+          const parsed = parseBencode(bytes);
+          const queuedInfoHash = createHash('sha1').update(bytes.subarray(parsed.infoStart, parsed.infoEnd)).digest('hex');
+          if (queuedInfoHash === infoHash) queuedManifestPaths.push(manifestPath);
+        } catch {}
+      }
+      if (!queuedManifestPaths.length) {
+        sendJson(response, 404, { error: 'This torrent collection is not in the local library.' });
+        return;
+      }
+      let acquisition = { status: 'idle' };
+      try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
+      const matchingAcquisition = torrentAcquisitionWorkerForHash(acquisition, infoHash);
+      if (matchingAcquisition) {
+        sendJson(response, 409, { error: 'Wait for this torrent to leave the active worker before removing its queued manifest.' });
+        return;
+      }
+      try {
+        await Promise.all(queuedManifestPaths.map(file => unlink(file)));
+        recordSystemAction({
+          actor: 'user', action: 'torrent.queued_manifest_removed', entityType: 'torrent', entityId: infoHash,
+          outcome: 'succeeded', reasonCode: 'user-requested', sourceComponent: 'home-cinema',
+          ruleId: 'torrent-queued-manifest-removal-v1', details: { manifestsRemoved: queuedManifestPaths.length }
+        });
+        sendJson(response, 200, { removed: true, queuedManifestsRemoved: queuedManifestPaths.length, localFilesRemoved: 0 });
+      } catch (error) {
+        console.error(`[torrent] Could not remove queued manifest ${infoHash}:`, error.message || error);
+        sendJson(response, 500, { error: 'The queued torrent manifest could not be removed.' });
+      }
+      return;
+    }
+    let acquisition = { status: 'idle' };
+    try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
+    if (torrentAcquisitionWorkerForHash(acquisition, infoHash)) {
+      sendJson(response, 409, { error: 'Wait for the active torrent acquisition to finish before removing this collection.' });
+      return;
+    }
+    const blockedIds = torrentRows.map(row => row.id).filter(id => jobs.has(id) || downloadStartingIds.has(id)
+      || mediaFolderImports.has(id) || mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id));
+    if (blockedIds.length) {
+      sendJson(response, 409, { error: 'One or more episodes are being prepared. Wait for them to finish before removing this collection.' });
+      return;
+    }
+    try {
+      const now = new Date().toISOString();
+      const planPath = path.join(torrentPlansDirectory, `${infoHash}.json`);
+      let previousPlan = null;
+      try { previousPlan = JSON.parse(await readFile(planPath, 'utf8')); } catch {}
+      const previousCollection = collection ? JSON.parse(JSON.stringify(collection)) : null;
+      const restoreRemovalMarker = async () => {
+        if (previousCollection) await writeRuntimeJson(collectionPath, previousCollection);
+        else await unlink(collectionPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        if (previousPlan) await writeRuntimeJson(planPath, previousPlan);
+        else await unlink(planPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      };
+      const fallbackEpisodes = torrentRows.map((row, index) => ({
+        number: index + 1, path: row.torrentPath, title: row.title || path.basename(row.torrentPath || ''),
+        fileSizeBytes: Number(row.fileSizeBytes) || 0, state: 'queued'
+      }));
+      collection = {
+        ...(collection && typeof collection === 'object' ? collection : {}),
+        infoHash,
+        title: collection?.title || torrentRows[0]?.torrentName || 'Torrent collection',
+        torrentName: collection?.torrentName || torrentRows[0]?.torrentName || '',
+        createdAt: collection?.createdAt || now,
+        episodes: Array.isArray(collection?.episodes) ? collection.episodes : fallbackEpisodes,
+        state: 'removed', removedAt: now, updatedAt: now
+      };
+      await writeRuntimeJson(collectionPath, collection);
+      await writeRuntimeJson(planPath, {
+        infoHash, includedEpisodes: [], episodeOrder: [], paused: true,
+        startImmediately: false, updatedAt: now
+      });
+      const inboxEntries = await readdir(torrentInboxDirectory, { withFileTypes: true }).catch(() => []);
+      await Promise.all(inboxEntries.filter(entry => entry.isFile()
+        && entry.name.startsWith(`${infoHash}-`) && entry.name.toLowerCase().endsWith('.torrent'))
+        .map(entry => unlink(path.join(torrentInboxDirectory, entry.name)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        })));
+      try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch { acquisition = { status: 'idle' }; }
+      if (torrentAcquisitionWorkerForHash(acquisition, infoHash)) {
+        await restoreRemovalMarker();
+        sendJson(response, 409, { error: 'The torrent worker started this collection during removal. Its local episodes were left untouched; try again when it finishes.' });
+        return;
+      }
+      const newlyBlockedIds = torrentRows.map(row => row.id).filter(id => jobs.has(id) || downloadStartingIds.has(id)
+        || mediaFolderImports.has(id) || mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id));
+      if (newlyBlockedIds.length) {
+        await restoreRemovalMarker();
+        sendJson(response, 409, { error: 'An episode started preparing during removal. Its local files were left untouched; try again when it finishes.' });
+        return;
+      }
+      let removedFiles = 0;
+      const removeQueued = database.prepare('DELETE FROM playback_queue WHERE video_id = ?');
+      for (const row of torrentRows) {
+        const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(row.id);
+        if (['ready', 'deleted', 'expired'].includes(download?.status) && getStoredMediaPath(row.id)) {
+          await discardDownloadFiles(row.id);
+          const result = database.prepare(`UPDATE downloads SET status = 'deleted',
+            message = 'The local torrent collection was removed; saved metadata and subtitles were retained.',
+            progress = 0, stage = 'Removed from Home Cinema', updated_at = ?
+            WHERE video_id = ? AND status IN ('ready', 'deleted', 'expired')`).run(now, row.id);
+          if (result.changes) {
+            database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(row.id);
+            removedFiles += 1;
+          }
+        }
+        removeQueued.run(row.id);
+      }
+      recordSystemAction({
+        actor: 'user', action: 'torrent.collection_removed', entityType: 'torrent-collection', entityId: infoHash,
+        outcome: 'succeeded', reasonCode: 'user-requested', sourceComponent: 'home-cinema',
+        ruleId: 'torrent-collection-removal-v1',
+        details: { episodes: torrentRows.length, localFilesRemoved: removedFiles, metadataRetained: true, subtitlesRetained: true }
+      });
+      sendJson(response, 200, { removed: true, episodes: torrentRows.length, localFilesRemoved: removedFiles, metadataRetained: true, subtitlesRetained: true });
+    } catch (error) {
+      console.error(`[torrent] Could not remove collection ${infoHash}:`, error.message || error);
+      sendJson(response, 500, { error: 'The torrent collection could not be removed completely.' });
+    }
     return;
   }
 
@@ -12004,6 +14648,13 @@ const server = createServer(async (request, response) => {
     redownloadingTorrentHashes.add(infoHash);
     let temporaryManifestPath = '';
     try {
+      const body = await readBody(request, 2_000_000, { allowEmpty: true });
+      const requestedVideoId = String(body.videoId || '').trim();
+      const manualRetryRequested = body.retryNow === true;
+      if (requestedVideoId && !/^[A-Za-z0-9_-]{11}$/.test(requestedVideoId)) {
+        sendJson(response, 400, { error: 'A valid torrent episode ID is required.' });
+        return;
+      }
       const torrentRows = database.prepare(`SELECT t.video_id AS id, t.torrent_path AS torrentPath,
           t.torrent_name AS torrentName, t.file_size_bytes AS fileSizeBytes,
           v.title, CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END,
@@ -12012,17 +14663,36 @@ const server = createServer(async (request, response) => {
         LEFT JOIN video_metadata vm ON vm.video_id = t.video_id
         WHERE t.info_hash = ? ORDER BY CASE WHEN episodePosition IS NULL THEN 1 ELSE 0 END, episodePosition, t.torrent_path`).all(infoHash);
       if (!torrentRows.length) { sendJson(response, 404, { error: 'This torrent is not in the local library.' }); return; }
+      const requestedTorrentRow = requestedVideoId ? torrentRows.find(row => row.id === requestedVideoId) : null;
+      if (requestedVideoId && !requestedTorrentRow) { sendJson(response, 404, { error: 'This video is not part of the selected torrent.' }); return; }
 
       let acquisition = { status: 'idle' };
       try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
-      if (acquisition.infoHash === infoHash && !['idle', 'complete', 'error', 'stopped'].includes(acquisition.status)) {
+      const matchingAcquisition = torrentAcquisitionWorkerForHash(acquisition, infoHash);
+      if (matchingAcquisition) {
         sendJson(response, 409, { error: 'This torrent is already acquiring. Wait for the current job to finish.' });
         return;
       }
-      const alreadyQueued = (await readdir(torrentInboxDirectory, { withFileTypes: true }).catch(() => []))
+      const queuedManifestEntries = (await Promise.all([torrentInboxDirectory, torrentMediaDirectory].map(directory =>
+        readdir(directory, { withFileTypes: true }).catch(() => [])
+      ))).flat();
+      const alreadyQueued = queuedManifestEntries
         .some(entry => entry.isFile() && entry.name.startsWith(`${infoHash}-`) && entry.name.toLowerCase().endsWith('.torrent'));
       if (alreadyQueued) {
-        sendJson(response, 202, { queued: true, alreadyQueued: true, queuedEpisodes: torrentRows.length });
+        if (manualRetryRequested) {
+          const retryRequestsDirectory = path.join(dataDirectory, 'torrents', 'retry-requests');
+          await mkdir(retryRequestsDirectory, { recursive: true });
+          await writeRuntimeJson(path.join(retryRequestsDirectory, `${infoHash}-${requestedVideoId || 'collection'}.json`), {
+            infoHash, videoId: requestedVideoId, requestedAt: new Date().toISOString()
+          });
+          recordSystemAction({ actor: 'user', action: 'torrent.import_retry_requested',
+            entityType: requestedVideoId ? 'video' : 'torrent-collection', entityId: requestedVideoId || infoHash,
+            outcome: 'queued', reasonCode: 'user-requested-stale-import-retry', sourceComponent: 'downloads-action-controller',
+            ruleId: 'torrent-import-manual-retry-v1', evidence: 'A queued torrent manifest existed; a worker retry request was persisted to release its backoff.',
+            details: { infoHash, videoId: requestedVideoId, alreadyQueued: true } });
+        }
+        sendJson(response, 202, { queued: true, alreadyQueued: true, retryRequested: manualRetryRequested,
+          queuedEpisodes: requestedVideoId ? 1 : torrentRows.length });
         return;
       }
 
@@ -12049,16 +14719,16 @@ const server = createServer(async (request, response) => {
         const row = rowByPath.get(episode.path);
         const isLocal = Boolean(row?.id && getStoredMediaPath(row.id));
         if (isLocal) locallyAvailableCount += 1;
-        else missingNumbers.push(Number(episode.number) || index + 1);
+        else if (!requestedVideoId || row?.id === requestedVideoId) missingNumbers.push(Number(episode.number) || index + 1);
         return { ...episode, state: isLocal ? 'saved' : 'queued' };
       });
       if (!hasPack) {
         const isLocal = Boolean(torrentRows[0].id && getStoredMediaPath(torrentRows[0].id));
         if (isLocal) locallyAvailableCount = 1;
-        else missingNumbers.push(1);
+        else if (!requestedVideoId || torrentRows[0].id === requestedVideoId) missingNumbers.push(1);
       }
       if (!missingNumbers.length) {
-        sendJson(response, 200, { queued: false, queuedEpisodes: 0, alreadyLocal: locallyAvailableCount, message: 'All videos from this torrent are already available locally.' });
+        sendJson(response, 200, { queued: false, queuedEpisodes: 0, alreadyLocal: locallyAvailableCount, message: requestedVideoId ? 'This episode is already available locally.' : 'All videos from this torrent are already available locally.' });
         return;
       }
 
@@ -12078,6 +14748,7 @@ const server = createServer(async (request, response) => {
           manifestName: path.basename(archivedManifest),
           createdAt: collection?.createdAt || now,
           state: 'cooldown', cooldownUntil,
+          removedAt: '',
           completedCount: locallyAvailableCount,
           episodes: reconciledEpisodes
         };
@@ -12091,9 +14762,24 @@ const server = createServer(async (request, response) => {
       }
       await rename(temporaryManifestPath, queuedManifestPath);
       temporaryManifestPath = '';
+      if (!hasPack && collection?.removedAt) {
+        collection = { ...collection, removedAt: '', state: 'complete', updatedAt: now };
+        await writeRuntimeJson(collectionPath, collection);
+      }
+      if (manualRetryRequested) {
+        recordSystemAction({ actor: 'user', action: 'torrent.import_retry_requested',
+          entityType: requestedVideoId ? 'video' : 'torrent-collection', entityId: requestedVideoId || infoHash,
+          outcome: 'queued', reasonCode: 'user-requested-stale-import-retry', sourceComponent: 'downloads-action-controller',
+          ruleId: 'torrent-import-manual-retry-v1', evidence: 'The archived torrent manifest was requeued for an immediate folder-worker retry.',
+          details: { infoHash, videoId: requestedVideoId, queuedEpisodes: missingNumbers.length, alreadyQueued: false } });
+      }
       sendJson(response, 202, { queued: true, queuedEpisodes: missingNumbers.length, alreadyLocal: locallyAvailableCount });
     } catch (error) {
       if (temporaryManifestPath) await unlink(temporaryManifestPath).catch(() => {});
+      if (error instanceof SyntaxError) {
+        sendJson(response, 400, { error: 'The optional torrent redownload request body must be valid JSON.' });
+        return;
+      }
       console.error(`[torrent] Could not queue redownload for ${infoHash}:`, error.message || error);
       sendJson(response, 500, { error: 'The archived torrent could not be queued for download.' });
     } finally {
@@ -12111,26 +14797,64 @@ const server = createServer(async (request, response) => {
       const collectionPath = path.join(torrentCollectionsDirectory, `${infoHash}.json`);
       let collection;
       try { collection = JSON.parse(await readFile(collectionPath, 'utf8')); }
-      catch { sendJson(response, 404, { error: 'This torrent pack is no longer available for changes.' }); return; }
-      let acquisition = { status: 'idle' };
-      try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
-      const acquisitionControlsAvailable = acquisition.infoHash === infoHash
-        && !['idle', 'complete', 'error', 'stopped'].includes(acquisition.status);
-      const selectionWindowOpen = collection.state === 'cooldown' && Date.parse(collection.cooldownUntil) > Date.now();
+      catch {
+        // A queued manifest may be visible in Home Cinema before the worker has
+        // had a chance to create its sidecars (for example while qBittorrent is down).
+        const inboxEntries = await readdir(torrentInboxDirectory, { withFileTypes: true }).catch(() => []);
+        let queuedManifestName = '';
+        for (const entry of inboxEntries) {
+          if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.torrent') || entry.name.startsWith('.')) continue;
+          try {
+            const bytes = await readFile(path.join(torrentInboxDirectory, entry.name));
+            const parsed = parseBencode(bytes);
+            const candidateHash = createHash('sha1').update(bytes.subarray(parsed.infoStart, parsed.infoEnd)).digest('hex');
+            if (candidateHash !== infoHash) continue;
+            const manifest = torrentFileList(parsed.info);
+            const videos = manifest.files.filter(file => /\.(?:mkv|mp4|webm)$/i.test(file.path));
+            if (!videos.length || videos.length > 500) break;
+            const now = new Date().toISOString();
+            collection = {
+              infoHash, title: manifest.multiFile
+                ? path.basename(manifest.torrentName, path.extname(manifest.torrentName)).replace(/[._]+/g, ' ').trim() || manifest.torrentName
+                : path.basename(manifest.torrentName, path.extname(manifest.torrentName)) || manifest.torrentName,
+              torrentName: manifest.torrentName, manifestName: entry.name,
+              createdAt: now, updatedAt: now, state: 'queued', removedAt: '', cooldownUntil: '',
+              episodes: videos.map((video, index) => ({
+                number: index + 1, path: video.path, title: path.basename(video.path),
+                fileSizeBytes: video.length, state: 'queued'
+              }))
+            };
+            queuedManifestName = entry.name;
+            break;
+          } catch {}
+        }
+        if (!collection) { sendJson(response, 404, { error: 'This torrent pack is no longer available for changes.' }); return; }
+        await mkdir(torrentCollectionsDirectory, { recursive: true });
+        await writeRuntimeJson(collectionPath, collection);
+        const initialPlanPath = path.join(torrentPlansDirectory, `${infoHash}.json`);
+        const initialNumbers = collection.episodes.map(episode => episode.number);
+        await mkdir(torrentPlansDirectory, { recursive: true });
+        await writeRuntimeJson(initialPlanPath, {
+          infoHash, includedEpisodes: initialNumbers, episodeOrder: initialNumbers,
+          paused: false, startImmediately: false, manifestName: queuedManifestName,
+          updatedAt: new Date().toISOString()
+        });
+      }
       const canControl = collection.infoHash === infoHash
-        && (acquisitionControlsAvailable || selectionWindowOpen)
-        && !['complete', 'error'].includes(collection.state);
+        && !['complete', 'error', 'removed'].includes(collection.state);
       if (!canControl) { sendJson(response, 409, { error: 'This torrent pack is no longer acquiring. Its episode plan is read-only.' }); return; }
       const episodeCount = Array.isArray(collection.episodes) ? collection.episodes.length : 0;
-      if (episodeCount < 2 || episodeCount > 500) { sendJson(response, 409, { error: 'This torrent does not contain a selectable season pack.' }); return; }
+      if (episodeCount < 1 || episodeCount > 500) { sendJson(response, 409, { error: 'This torrent does not contain a selectable video collection.' }); return; }
       const allEpisodes = Array.from({ length: episodeCount }, (_, index) => index + 1);
       const planPath = path.join(torrentPlansDirectory, `${infoHash}.json`);
       let plan = null;
       try { plan = JSON.parse(await readFile(planPath, 'utf8')); } catch {}
       const validNumbers = values => [...new Set((Array.isArray(values) ? values : [])
         .map(Number).filter(number => Number.isInteger(number) && number >= 1 && number <= episodeCount))];
-      let included = validNumbers(plan?.includedEpisodes);
-      let order = validNumbers(plan?.episodeOrder);
+      let included = plan && Array.isArray(plan.includedEpisodes)
+        ? validNumbers(plan.includedEpisodes) : allEpisodes;
+      let order = plan && Array.isArray(plan.episodeOrder)
+        ? validNumbers(plan.episodeOrder) : [...included];
       for (const number of included) if (!order.includes(number)) order.push(number);
       let paused = Boolean(plan?.paused);
       let startImmediately = Boolean(plan?.startImmediately);
@@ -12189,14 +14913,59 @@ const server = createServer(async (request, response) => {
     try { acquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') console.warn('[torrent-folder] Could not read acquisition progress:', error.message || error); }
     const workerRunning = Boolean(torrentWorkerProcess && torrentWorkerProcess.exitCode === null && torrentWorkerProcess.signalCode === null);
-    const updatedAt = Date.parse(acquisition.updatedAt || '');
-    const stale = !Number.isFinite(updatedAt) || Date.now() - updatedAt > 20_000;
-    if (!workerRunning && !['idle', 'complete', 'error', 'retrying', 'stopped'].includes(acquisition.status)) {
-      acquisition = { ...acquisition, status: 'restarting', stage: 'Torrent worker reconnecting', message: 'The acquisition worker is restarting; staged data is preserved.' };
-    } else if (workerRunning && stale && !['idle', 'complete', 'error', 'retrying', 'stopped'].includes(acquisition.status)) {
-      acquisition = { ...acquisition, status: 'stale', stage: 'Progress update delayed', message: 'The torrent worker has not reported progress recently.' };
-    }
-    sendJson(response, 200, { ...acquisition, workerRunning });
+    const refreshJobState = job => {
+      const updatedAt = Date.parse(job.updatedAt || '');
+      const stale = !Number.isFinite(updatedAt) || Date.now() - updatedAt > 20_000;
+      if (!workerRunning && !['idle', 'complete', 'error', 'retrying', 'stopped', 'waiting-backend'].includes(job.status)) {
+        return { ...job, status: 'restarting', stage: 'Torrent worker reconnecting', message: 'The acquisition worker is restarting; staged data is preserved.' };
+      }
+      if (workerRunning && stale && !['idle', 'complete', 'error', 'retrying', 'stopped', 'waiting-backend'].includes(job.status)) {
+        return { ...job, status: 'stale', stage: 'Progress update delayed', message: 'The torrent worker has not reported progress recently.' };
+      }
+      return job;
+    };
+    const allJobs = (Array.isArray(acquisition.jobs) ? acquisition.jobs
+      : Array.isArray(acquisition.activeJobs) ? acquisition.activeJobs : []).map(refreshJobState);
+    const activeHashes = new Set((Array.isArray(acquisition.activeJobs) ? acquisition.activeJobs : [])
+      .map(job => String(job.infoHash || '').toLowerCase()));
+    const activeJobs = allJobs.filter(job => activeHashes.has(String(job.infoHash || '').toLowerCase()));
+    const primary = activeJobs[0] || allJobs[0] || refreshJobState(acquisition);
+    const activeCount = Number(acquisition.activeCount);
+    const workerSlots = Number(acquisition.workerSlots);
+    sendJson(response, 200, {
+      ...primary, activeJobs, jobs: allJobs,
+      activeCount: Number.isFinite(activeCount) ? activeCount : activeJobs.length,
+      workerSlots: Number.isFinite(workerSlots) && workerSlots > 0 ? workerSlots : 2, workerRunning
+    });
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/downloads/kept-local') {
+    const counts = database.prepare(`SELECT
+      SUM(CASE WHEN k.status IN ('queued', 'copying', 'waiting-drive', 'waiting-media', 'retry') THEN 1 ELSE 0 END) AS inProgress,
+      SUM(CASE WHEN k.status IN ('failed', 'conflict') THEN 1 ELSE 0 END) AS attention,
+      SUM(CASE WHEN k.status = 'ready' THEN 1 ELSE 0 END) AS ready
+      FROM kept_local_media k JOIN video_preferences p ON p.video_id = k.video_id AND p.kept = 1
+      WHERE k.status <> 'released'`).get();
+    const rows = database.prepare(`SELECT v.video_id AS id, v.title, v.channel, v.thumbnail, v.avatar, v.duration,
+        v.kind, k.status, k.size_bytes AS sizeBytes, k.copied_bytes AS copiedBytes,
+        k.message, k.attempts, k.updated_at AS updatedAt, k.completed_at AS completedAt,
+        COALESCE((SELECT source_label FROM video_provenance vp WHERE vp.video_id = v.video_id
+          ORDER BY vp.last_seen DESC, vp.source_type LIMIT 1), '') AS sourceLabel
+      FROM kept_local_media k JOIN video_preferences p ON p.video_id = k.video_id AND p.kept = 1
+      JOIN videos v ON v.video_id = k.video_id
+      WHERE k.status <> 'released' AND (k.status <> 'ready' OR k.video_id IN (
+        SELECT ready.video_id FROM kept_local_media ready
+        JOIN video_preferences readyPref ON readyPref.video_id = ready.video_id AND readyPref.kept = 1
+        WHERE ready.status = 'ready' ORDER BY ready.completed_at DESC, ready.updated_at DESC LIMIT 8
+      ))
+      ORDER BY CASE k.status WHEN 'copying' THEN 0 WHEN 'queued' THEN 1 WHEN 'waiting-drive' THEN 2
+        WHEN 'waiting-media' THEN 3 WHEN 'retry' THEN 4 WHEN 'failed' THEN 5 WHEN 'conflict' THEN 6 ELSE 7 END,
+        k.updated_at DESC, v.title COLLATE NOCASE`).all();
+    sendJson(response, 200, localizeCachedImages({
+      items: rows,
+      summary: { inProgress: Number(counts.inProgress) || 0, attention: Number(counts.attention) || 0, ready: Number(counts.ready) || 0 }
+    }));
     return;
   }
 
@@ -12206,6 +14975,10 @@ const server = createServer(async (request, response) => {
         d.progress, d.updated_at AS updatedAt, d.started_at AS startedAt,
         d.origin AS origin, COALESCE(t.file_size_bytes, 0) AS sourceFileBytes,
         t.info_hash AS torrentInfoHash,
+        trim(COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END,
+          '$.torrent.collection.title'), '')) AS torrentCollectionTitle,
+        CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END,
+          '$.torrent.collection.position') AS INTEGER) AS torrentEpisodePosition,
         CAST(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END,
           '$.torrent.collection.count') AS INTEGER) AS torrentEpisodeCount,
         CASE WHEN d.status = 'importing' THEN 'integrity'
@@ -12222,17 +14995,39 @@ const server = createServer(async (request, response) => {
       WHERE d.status IN ('downloading', 'importing') OR q.status IN ('pending', 'waiting-live', 'paused', 'paused-offline', 'paused-limit')
       ORDER BY d.updated_at DESC
     `).all();
+    let torrentAcquisition = { status: 'idle' };
+    try { torrentAcquisition = JSON.parse(await readFile(torrentAcquisitionStatusPath, 'utf8')); } catch {}
     const withLiveStats = await Promise.all(rows.map(async row => {
       const job = jobs.get(row.id) || mediaFolderImportJobs.get(row.id);
       const isTorrentImport = row.status === 'importing' && row.origin === 'torrent-import'
         && !job?.integrityQueued && !job?.integrityChecking;
-      const isTorrentImportStopped = isTorrentImport && row.phase === 'Import stopped · rerun torrent:import';
+      const isTorrentImportStopped = isTorrentImport && row.stage === 'Import stopped · rerun torrent:import';
+      const activeTorrentWorker = isTorrentImport && row.torrentInfoHash
+        ? torrentAcquisitionWorkerForHash(torrentAcquisition, row.torrentInfoHash)
+        : null;
+      const torrentImportAgeMs = Date.now() - Date.parse(row.updatedAt || '');
+      const isTorrentImportStale = isTorrentImport && !activeTorrentWorker && (isTorrentImportStopped
+        || row.stage === 'Waiting for torrent folder worker'
+        || !Number.isFinite(torrentImportAgeMs) || torrentImportAgeMs >= 60_000);
+      const localMediaAvailable = Boolean(getStoredMediaPath(row.id));
+      const torrentRecoveryBlockedReason = isTorrentImportStale && !localMediaAvailable
+        ? !/^[a-f0-9]{40}$/.test(String(row.torrentInfoHash || '').toLowerCase())
+          ? 'The torrent source identity is missing, so this item cannot be safely resumed.'
+          : mediaDirectoryIsExternal && externalMediaTargetUnavailable
+            ? 'Reconnect the external library drive before retrying. The media may still be stored there.'
+            : ''
+        : '';
       return {
         ...row,
         youtubeCooldownUntil: getEnforcedYoutubeDownloadCooldownUntil(),
         isTorrentImport,
         isTorrentPackEpisode: row.origin === 'torrent-import' && Number(row.torrentEpisodeCount) > 1,
         isTorrentImportStopped,
+        isTorrentImportStale,
+        localMediaAvailable,
+        torrentRecoveryAvailable: isTorrentImportStale && !torrentRecoveryBlockedReason,
+        torrentRecoveryBlockedReason,
+        torrentDismissAvailable: isTorrentImportStale && !localMediaAvailable && !torrentRecoveryBlockedReason,
         isIntegrityImport: !isTorrentImport && (row.status === 'importing' || Boolean(job?.integrityQueued || job?.integrityChecking)),
         isLive: Boolean(job?.isLive),
         integrityQueued: Boolean(!isTorrentImport && (job?.integrityQueued || row.status === 'importing' && !job)),
@@ -12251,6 +15046,103 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  if (request.method === 'POST' && url.pathname === '/api/external-media/replies' && localExtensionRequest) {
+    try {
+      const body = await readBody(request, 8_000_000);
+      const parsed = parseXStatusUrl(body.sourceUrl);
+      if (!parsed) { sendJson(response, 400, { error: 'A valid X status URL is required to save replies.' }); return; }
+      const captureId = String(body.captureId || '');
+      let assignedJob = null;
+      if (captureId) {
+        assignedJob = database.prepare(`SELECT video_id AS videoId, provider, objective FROM browser_metadata_capture_queue
+          WHERE capture_id = ? AND status = 'capturing'`).get(captureId);
+        if (!assignedJob || assignedJob.provider !== 'x' || assignedJob.objective !== 'replies') {
+          sendJson(response, 409, { error: 'This X reply capture is no longer active.' }); return;
+        }
+      }
+      const source = database.prepare(`SELECT video_id AS id FROM external_media_sources
+        WHERE provider = 'x' AND source_id = ?`).get(parsed.sourceId);
+      if (!source) {
+        if (assignedJob) {
+          database.prepare(`DELETE FROM browser_metadata_capture_queue WHERE capture_id = ? AND status = 'capturing'`).run(captureId);
+          recordSystemAction({ actor: 'extension', action: 'metadata.capture_cancelled', entityType: 'video',
+            entityId: assignedJob.videoId, outcome: 'cancelled', reasonCode: 'x-source-removed-during-capture',
+            sourceComponent: 'metadata-adapter.x', ruleId: 'browser-metadata-result-v1',
+            evidence: 'The saved X source was removed before its replies were captured.',
+            details: { provider: 'x', objective: 'replies', captureId } });
+        }
+        sendJson(response, 200, { ok: true, captured: false, reason: 'source-not-saved', message: 'Save this X post to YourTube before capturing its replies.' });
+        return;
+      }
+      if (assignedJob && assignedJob.videoId !== source.id) {
+        sendJson(response, 409, { error: 'The X post does not match the assigned metadata capture.' }); return;
+      }
+      const rawComments = Array.isArray(body.comments) ? body.comments.slice(0, 1000) : [];
+      const safeComments = rawComments.flatMap(comment => {
+        if (!comment || typeof comment !== 'object') return [];
+        const commentId = String(comment.id || '').trim();
+        if (!/^\d{1,40}$/.test(commentId)) return [];
+        const parent = String(comment.parent || '').trim();
+        if (parent && parent.toLowerCase() !== 'root' && !/^\d{1,40}$/.test(parent)) return [];
+        const authorUrl = String(comment.authorUrl || '').trim();
+        let safeAuthorUrl = '';
+        try {
+          const author = new URL(authorUrl);
+          if (author.protocol === 'https:' && ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(author.hostname)) safeAuthorUrl = author.href.slice(0, 2000);
+        } catch {}
+        const authorThumbnail = safeImage(comment.authorThumbnail || '');
+        return [{
+          id: commentId,
+          parent: parent.toLowerCase() === 'root' ? parsed.sourceId : parent,
+          author: String(comment.author || '').slice(0, 200),
+          authorId: String(comment.authorId || '').slice(0, 300),
+          authorUrl: safeAuthorUrl,
+          authorThumbnail: authorThumbnail && isAllowedXImageSource(authorThumbnail) ? authorThumbnail : '',
+          text: String(comment.text || '').slice(0, 4000),
+          likes: Number(comment.likes) || 0,
+          replyCount: Number(comment.replyCount) || 0,
+          published: String(comment.published || '').slice(0, 100),
+          timestamp: comment.timestamp !== null && comment.timestamp !== '' && Number.isFinite(Number(comment.timestamp))
+            ? Number(comment.timestamp) : null,
+          replyCountKnownZero: comment.replyCountKnownZero === true
+        }];
+      }).filter(comment => comment.text.trim());
+      if (!safeComments.some(comment => comment.id === parsed.sourceId)) {
+        sendJson(response, 400, { error: 'The captured X thread must include its original post.' });
+        return;
+      }
+      const rootReplyCount = Number(safeComments.find(comment => comment.id === parsed.sourceId)?.replyCount) || 0;
+      const rootHasKnownNoReplies = body.comments?.find?.(comment => String(comment?.id || '') === parsed.sourceId)?.replyCountKnownZero === true;
+      if (safeComments.length === 1 && !rootHasKnownNoReplies) {
+        const message = rootReplyCount > 0
+          ? `X showed the original post but none of its ${rootReplyCount} reported replies. The browser adapter will retry.`
+          : 'X showed the original post, but has not shown whether replies are available. The browser adapter will retry.';
+        if (assignedJob) {
+          const retry = finishBrowserMetadataCapture(captureId, {
+            failed: true, message, reasonCode: 'x-replies-not-rendered'
+          });
+          sendJson(response, 202, { ok: true, captured: false, retry: true, ...retry });
+        } else {
+          const queue = reportedNetworkMode() === 'online' && connectivityStatus.available !== false
+            ? queueBrowserMetadataCapture(source.id, 'x', 'replies', { reason: message })
+            : { queued: false, status: 'offline' };
+          sendJson(response, 202, { ok: true, captured: false, retry: queue.queued,
+            message: queue.queued ? message : 'The X thread is incomplete. Set YourTube Online to queue a browser recapture.' });
+        }
+        return;
+      }
+      const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments);
+      const queue = assignedJob ? finishBrowserMetadataCapture(captureId, {
+        failed: false, message: `Captured ${saved.count} X posts in the thread.`, reasonCode: 'x-replies-captured'
+      }) : null;
+      sendJson(response, 200, { ok: true, captured: true, provider: 'x', sourceId: parsed.sourceId, ...saved, queue });
+    } catch (error) {
+      const tooLarge = error instanceof RangeError;
+      sendJson(response, tooLarge ? 413 : 400, { error: tooLarge ? 'The captured X reply thread was too large.' : error.message || 'X replies could not be saved.' });
+    }
+    return;
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/external-media' && localExtensionRequest) {
     let externalProviderLabel = 'X';
     try {
@@ -12265,8 +15157,9 @@ const server = createServer(async (request, response) => {
       const body = await readBody(request, 40_000);
       externalProviderLabel = body.provider === 'yahoo' ? 'Yahoo' : 'X';
       if (body.provider === 'yahoo') {
-        const queued = await queueYahooMediaCapture(body);
-        sendJson(response, queued.download.status === 'ready' ? 200 : 202, queued);
+        const queued = await queueYahooMediaCapture(body, { metadataOnly: body.metadataOnly === true });
+        const statusCode = queued.metadataOnly || queued.download?.status === 'ready' ? 200 : 202;
+        sendJson(response, statusCode, queued);
         return;
       }
       const parsed = parseXStatusUrl(body.sourceUrl);
@@ -12280,6 +15173,7 @@ const server = createServer(async (request, response) => {
         return source && isAllowedXImageSource(source) ? source : '';
       };
       const id = externalLocalVideoId('x', parsed.sourceId);
+      const priorSource = database.prepare('SELECT video_id AS id FROM external_media_sources WHERE provider = ? AND source_id = ?').get('x', parsed.sourceId);
       const existingVideo = database.prepare('SELECT title, channel, thumbnail, avatar, duration FROM videos WHERE video_id = ?').get(id);
       const priorTitle = String(existingVideo?.title || '').trim();
       const priorAuthor = String(existingVideo?.channel || '').trim();
@@ -12291,6 +15185,25 @@ const server = createServer(async (request, response) => {
       const avatar = validXImage(body.avatar) || String(existingVideo?.avatar || '').trim();
       const durationSeconds = Math.max(0, Math.min(24 * 60 * 60, Number(body.durationSeconds) || 0));
       const duration = durationSeconds > 0 ? formatDurationSeconds(durationSeconds) : String(existingVideo?.duration || '').trim();
+      let previousMetadata = {};
+      try { previousMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
+      const description = cleanText(body.description).slice(0, 5000);
+      const acquisitionTopic = cleanText(body.acquisitionTopic).slice(0, 160);
+      const previousAcquisitionTopics = Array.isArray(previousMetadata.acquisitionTopics) ? previousMetadata.acquisitionTopics : [];
+      const acquisitionTopics = [...new Set([...previousAcquisitionTopics, ...(acquisitionTopic ? [acquisitionTopic] : [])])].slice(-30);
+      const alreadyHasCapture = Boolean(priorSource?.id);
+      const metadataAddsInformation = !alreadyHasCapture
+        || suppliedTitle && suppliedTitle !== String(previousMetadata.sourceTitle || priorTitle)
+        || authorName && authorName !== String(previousMetadata.sourceAuthor || priorAuthor)
+        || description && description !== String(previousMetadata.sourceDescription || '')
+        || acquisitionTopic && !previousAcquisitionTopics.includes(acquisitionTopic)
+        || validXImage(body.thumbnail) && !String(existingVideo?.thumbnail || '').trim()
+        || validXImage(body.avatar) && !String(existingVideo?.avatar || '').trim()
+        || durationSeconds > 0 && !String(existingVideo?.duration || '').trim();
+      if (body.metadataOnly === true && alreadyHasCapture && !metadataAddsInformation) {
+        sendJson(response, 200, { ok: true, id: priorSource.id, duplicate: true, metadataOnly: true, message: 'This X post was already captured; no duplicate update was needed.' });
+        return;
+      }
       const now = new Date().toISOString();
       const issues = [externalIssue('id-mapping', `X post ID ${parsed.sourceId} is mapped to YourTube ID ${id}.`, 'The source link is stored separately; local media filenames, playback, and checksums use the stable YourTube ID.')];
       if (/^X video(?:\s|$)/i.test(title)) issues.push(externalIssue('title-missing', 'The post did not expose readable text to use as a title.', 'A fallback title was saved; the captured text can be updated later without changing the media ID.'));
@@ -12299,7 +15212,6 @@ const server = createServer(async (request, response) => {
       if (!avatar) issues.push(externalIssue('avatar-missing', 'No X profile avatar was available to store.', 'The card will use the author initials until an avatar is captured.'));
       if (!duration) issues.push(externalIssue('duration-pending', 'The X player had not exposed its duration yet.', 'YourTube will probe the finished local media file and save its actual duration.'));
 
-      const priorSource = database.prepare('SELECT video_id AS id FROM external_media_sources WHERE provider = ? AND source_id = ?').get('x', parsed.sourceId);
       if (priorSource?.id) {
         const existingIssues = externalMediaSource(priorSource.id)?.issues || [];
         for (const oldIssue of existingIssues) {
@@ -12318,15 +15230,14 @@ const server = createServer(async (request, response) => {
           VALUES (?, 'x', ?, ?, '', ?, ?, ?)
           ON CONFLICT(video_id) DO UPDATE SET source_url = excluded.source_url, issues_json = excluded.issues_json, updated_at = excluded.updated_at`)
           .run(id, parsed.sourceId, parsed.sourceUrl, JSON.stringify(issues), now, now);
-        let previousMetadata = {};
-        try { previousMetadata = JSON.parse(database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value || '{}'); } catch {}
         const metadata = {
           ...previousMetadata,
           sourceProvider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
           sourceTitle: suppliedTitle || previousMetadata.sourceTitle || title,
           sourceAuthor: authorName || previousMetadata.sourceAuthor || author,
-          sourceDescription: cleanText(body.description).slice(0, 5000) || previousMetadata.sourceDescription || '',
-          sourceCapturedAt: body.title || body.authorName || body.description ? now : previousMetadata.sourceCapturedAt || now,
+          sourceDescription: description || previousMetadata.sourceDescription || '',
+          acquisitionTopics,
+          sourceCapturedAt: body.title || body.authorName || body.description || acquisitionTopic ? now : previousMetadata.sourceCapturedAt || now,
           metadataSource: previousMetadata.extractorMetadataCaptured ? 'yt-dlp' : body.title || body.authorName || body.description ? 'browser-page' : previousMetadata.metadataSource || 'url-ingest',
           idMapping: { sourceId: parsed.sourceId, localId: id },
           issues
@@ -12335,7 +15246,7 @@ const server = createServer(async (request, response) => {
           ON CONFLICT(video_id) DO UPDATE SET metadata_json = excluded.metadata_json, updated_at = excluded.updated_at`)
           .run(id, JSON.stringify(metadata), now);
         database.prepare(`INSERT OR IGNORE INTO video_comments (video_id, status, comments_json, message, updated_at)
-          VALUES (?, 'unavailable', '[]', 'X reply capture is not part of this acquisition flow.', ?)`)
+          VALUES (?, 'unavailable', '[]', 'Open the original X post in your browser with the YourTube extension active to capture its loaded replies.', ?)`)
           .run(id, now);
         isolateShortFromStandardFlows(id);
         database.exec('COMMIT');
@@ -12344,6 +15255,11 @@ const server = createServer(async (request, response) => {
         throw error;
       }
       externalMediaPublicById.set(id, { provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, extractorId: '', issues });
+
+      if (body.metadataOnly === true) {
+        sendJson(response, 200, { id, provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, issues, metadataOnly: true, updated: alreadyHasCapture });
+        return;
+      }
 
       if (getStoredMediaPath(id)) {
         const current = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
@@ -12630,6 +15546,8 @@ if (finalizedStartupCaptures.channel || finalizedStartupCaptures.searches) {
 }
 const downloadRetryTimer = setInterval(() => { runDownloadRetries().catch(error => console.error('Download retry queue:', error)); }, 1_000);
 downloadRetryTimer.unref();
+const keptLocalMediaTimer = setInterval(() => { void processKeptLocalMediaQueue(); }, 15_000);
+keptLocalMediaTimer.unref();
 const finishRecoveryTimer = setInterval(() => { resumePendingFinishRecoveries(); }, 1_000);
 finishRecoveryTimer.unref();
 const mediaCleanupTimer = setInterval(() => { cleanupExpiredMedia().catch(error => console.error('Expired media cleanup:', error)); }, 60_000);
@@ -12652,6 +15570,10 @@ const youtubeSourceRecheckTimer = setInterval(() => runYouTubeSourceRechecks().c
 youtubeSourceRecheckTimer.unref();
 const torrentMetadataTimer = setInterval(() => runTorrentMetadataQueue().catch(error => console.error('TVmaze torrent enrichment:', error)), 10_000);
 torrentMetadataTimer.unref();
+const torrentThumbnailBackfillTimer = setInterval(() => backfillTorrentVideoThumbnails().catch(error => console.error('Torrent thumbnail enrichment:', error)), 15_000);
+torrentThumbnailBackfillTimer.unref();
+const filelistMetadataTimer = setInterval(() => runFilelistMetadataQueue().catch(error => console.error('FileList collection enrichment:', error)), 15_000);
+filelistMetadataTimer.unref();
 const commentBackfillTimer = setInterval(() => {
   try { runCommentBackfillQueue(); }
   catch (error) { console.error('Historical comment expansion:', error); }
@@ -12669,12 +15591,16 @@ const shutdownGraceMs = Math.max(1_000, Number(process.env.YOURTUBE_SHUTDOWN_TIM
 function shutdownWorkPending() {
   return Boolean(jobs.size || downloadStartingIds.size || mediaFolderImports.size || mediaFolderImportJobs.size ||
     integrityVerificationJobs.size || activeChildProcesses.size || commentJobs.size || remoteImageInFlight.size ||
-    mediaFolderScanPromise || offlinePreparationTask || downloadedMetadataWorkerRunning || backgroundDurationLookupRunning ||
-    commentBackfillWorkerRunning || playlistDownloadQueueRunning ||
-    [...channelLookups.values()].some(lookup => lookup.status === 'loading'));
+    mediaFolderScanPromise || offlinePreparationTask || downloadedMetadataWorkerRunning || backgroundDurationLookupRunning || keptLocalMediaWorkerRunning ||
+    commentBackfillWorkerRunning || playlistDownloadQueueRunning || torrentThumbnailBackfillRunning ||
+    mediaStorageMigrationPromise || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+    || [...channelLookups.values()].some(lookup => lookup.status === 'loading'));
 }
 
 function stopBackgroundWork() {
+  mediaStorageMigrationAbortController?.abort(Object.assign(new Error('Server shutdown interrupted the library move.'), {
+    code: 'STORAGE_MOVE_INTERRUPTED'
+  }));
   offlinePreparationRun += 1;
   if (offlinePreparation.status === 'running') {
     offlinePreparation = {
@@ -12685,20 +15611,22 @@ function stopBackgroundWork() {
     saveOfflinePreparationCheckpoint(offlinePreparation);
   }
   for (const timer of [downloadRetryTimer, finishRecoveryTimer, mediaCleanupTimer, mediaFolderPeriodicScanTimer,
-    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer]) {
+    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer, keptLocalMediaTimer,
+    mediaStorageMonitor]) {
     clearInterval(timer);
+  }
+  for (const controller of keptLocalMediaAbortControllers.values()) {
+    controller.abort(Object.assign(new Error('Server shutdown paused the local media copy.'), { code: 'KEEP_COPY_PAUSED' }));
   }
   clearInterval(livePlaybackCleanupTimer);
   for (const token of livePlaybackSessions.keys()) releaseLivePlaybackSession(token, 'server-shutdown');
   clearTimeout(mediaFolderScanTimer);
   clearTimeout(mediaFolderWatcherRetryTimer);
   mediaFolderWatcherRetryTimer = null;
-  for (const watcher of [mediaFolderWatcher, shortsMediaFolderWatcher, torrentMediaFolderWatcher]) {
+  for (const watcher of mediaFolderWatchers.values()) {
     try { watcher?.close(); } catch {}
   }
-  mediaFolderWatcher = null;
-  shortsMediaFolderWatcher = null;
-  torrentMediaFolderWatcher = null;
+  mediaFolderWatchers.clear();
   clearTimeout(torrentWorkerRestartTimer);
   torrentWorkerRestartTimer = null;
   torrentWorkerProcess = null;
@@ -12861,12 +15789,31 @@ function startTorrentFolderWorker() {
   if (serverShuttingDown || torrentWorkerProcess) return;
   const child = spawnTracked(process.execPath, [path.join(root, 'scripts', 'watch-torrents.js')], {
     cwd: root,
-    stdio: 'inherit'
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      YOURTUBE_MEDIA_DIR: mediaDirectory,
+      YOURTUBE_TORRENT_STAGING_DIR: torrentStagingDirectory,
+      YOURTUBE_MEDIA_SEARCH_DIRS: mediaStorageRoots.map(root => root.directory).join(path.delimiter),
+      YOURTUBE_EXTERNAL_MEDIA_UNAVAILABLE: externalMediaTargetUnavailable ? '1' : '0',
+      YOURTUBE_EXTERNAL_MEDIA_VOLUME_ROOT: externalStorageTarget?.volumeRoot || configuredVolumeRoot(configuredExternalMediaDirectory)
+    }
   });
   torrentWorkerProcess = child;
   const restart = (code, signal) => {
     if (torrentWorkerProcess !== child) return;
     torrentWorkerProcess = null;
+    if (torrentWorkerStorageRestart) {
+      torrentWorkerStorageRestart = false;
+      if (!serverShuttingDown) {
+        torrentWorkerRestartTimer = setTimeout(() => {
+          torrentWorkerRestartTimer = null;
+          startTorrentFolderWorker();
+        }, 500);
+        torrentWorkerRestartTimer.unref?.();
+      }
+      return;
+    }
     if (serverShuttingDown || torrentWorkerRestartTimer) return;
     console.warn(`[torrent-folder] Acquisition worker stopped${signal ? ` (${signal})` : ` with exit code ${code}`}; restarting in 5 seconds.`);
     torrentWorkerRestartTimer = setTimeout(() => {
@@ -12885,15 +15832,28 @@ function startTorrentFolderWorker() {
 server.listen(port, host, () => {
   console.log(`YourTube local feed: http://${host}:${port}`);
   console.log(`Download protections: ${downloadProtectionMode}`);
-  console.log(`Media folder: ${mediaDirectory}${mediaDirectoryIsExternal ? ' (configured separately)' : ''}`);
+  console.log(`Media folder: ${mediaDirectory}${configuredExternalMediaDirectory ? ` (USB target: ${configuredExternalMediaDirectory})` : ''}`);
+  if (configuredExternalMediaDirectory && externalMediaTargetUnavailable) {
+    console.log('[media-storage] USB target is not mounted; YourTube is using the local library and will move assets when the volume appears.');
+  }
+  if (fallbackMediaDirectories.length) console.log(`Additional media folders: ${fallbackMediaDirectories.join(', ')}`);
   handleMediaFolderChange();
   startTorrentFolderWorker();
+  mediaStorageMonitor = setInterval(() => {
+    reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Volume check failed:', error.message || error));
+  }, 5_000);
+  mediaStorageMonitor.unref?.();
+  setTimeout(() => {
+    reconcileRemovableMediaStorage().catch(error => console.error('[media-storage] Initial volume check failed:', error.message || error));
+  }, 1_000).unref?.();
   monitorInternetConnectivity().catch(error => console.error('Internet connectivity check:', error));
+  setTimeout(() => { void processKeptLocalMediaQueue(); }, 500).unref();
   resumePendingFinishRecoveries();
   setTimeout(() => scheduleBackgroundDurationLookup(), 1500).unref();
   setTimeout(() => runDownloadedMetadataQueue().catch(error => console.error('Downloaded metadata preparation:', error)), 5000).unref();
   setTimeout(() => runYouTubeSourceRechecks().catch(error => console.error('YouTube source recheck:', error)), 1500).unref();
   setTimeout(() => runTorrentMetadataQueue().catch(error => console.error('TVmaze torrent enrichment:', error)), 7000).unref();
+  setTimeout(() => backfillTorrentVideoThumbnails().catch(error => console.error('Torrent thumbnail enrichment:', error)), 9000).unref();
   if (offlinePreparationRequested && networkMode !== 'offline') {
     setTimeout(() => {
       if (offlinePreparationRequested) prepareOfflineCache().catch(error => console.error('Offline cache preparation:', error));
