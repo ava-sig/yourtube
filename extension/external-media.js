@@ -8,8 +8,15 @@
   const statusPath = /\/(?:@?[\p{L}\p{N}._-]{1,100}\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?/u;
   const postContainerSelector = '[data-testid="tweet"], article[role="article"], article';
   const playerSelector = '[data-testid="videoPlayer"], [data-testid="videoComponent"], video';
+  const videoThumbnailPattern = /(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|video_thumb)/i;
   let scanTimer = 0;
   let contextInvalidated = false;
+  let replyCaptureTimer = 0;
+  let replyCaptureInFlight = false;
+  let lastReplyCaptureSignature = '';
+  let metadataCaptureId = /^[a-f0-9-]{36}$/i.test(new URLSearchParams(location.search).get('yourtube_metadata_capture') || '')
+    ? new URLSearchParams(location.search).get('yourtube_metadata_capture') : '';
+  let metadataCaptureJobArmed = false;
 
   const postContainers = () => {
     const tweets = [...document.querySelectorAll('[data-testid="tweet"]')];
@@ -48,7 +55,15 @@
     return { sourceId: selected.sourceId, sourceUrl: statusUrl.href };
   };
 
+  function isPromotedPost(article) {
+    if (article.closest('[data-testid="placementTracking"], [data-promoted="true"]')
+      || article.querySelector('[data-testid*="promoted" i], [data-testid="placementTracking"], [data-promoted="true"]')) return true;
+    const socialContext = cleanText(article.querySelector('[data-testid="socialContext"]')?.textContent || '', 120);
+    return /^(?:promoted|sponsored|advertisement|paid partnership|ad)(?:\b|\s|$)/i.test(socialContext);
+  }
+
   function capturePost(article, player) {
+    if (!article || isPromotedPost(article)) return null;
     const identity = postUrlFrom(article);
     if (!identity) return null;
     const video = player.matches?.('video') ? player : player.querySelector('video');
@@ -57,7 +72,10 @@
     const handle = identity.sourceUrl.match(/x\.com\/([^/]+)\/status\//)?.[1] || '';
     const displayName = cleanText(userName.split(/\n|@/)[0], 200);
     const avatar = safeImage(article.querySelector('[data-testid^="UserAvatar"] img[src]')?.src || '');
-    const poster = safeImage(video?.poster || player.querySelector('img[src]')?.src || '');
+    const playerImage = player.matches?.('img[src]') ? player.src : player.querySelector('img[src]')?.src;
+    const videoThumbnail = [...article.querySelectorAll('img[src]')]
+      .find(image => videoThumbnailPattern.test(image.currentSrc || image.src || ''))?.src;
+    const poster = safeImage(video?.poster || playerImage || videoThumbnail || '');
     const durationSeconds = Number(video?.duration);
     return {
       ...identity,
@@ -68,6 +86,293 @@
       thumbnail: poster,
       durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.floor(durationSeconds) : 0
     };
+  }
+
+  function videoSurfaceFrom(article) {
+    const explicit = article.querySelector(playerSelector);
+    if (explicit) return explicit;
+
+    // X has changed the player wrapper several times. Some feed cards expose
+    // a play control or a video poster before they attach a <video> element.
+    const labeledControl = [...article.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+      .find(element => /\b(?:play|watch)\s+(?:this\s+)?video\b|\bvideo player\b/i.test(element.getAttribute('aria-label') || ''));
+    if (labeledControl) return labeledControl;
+
+    const accessibleSurface = [...article.querySelectorAll('[aria-label]')]
+      .find(element => /\bembedded video\b|\bvideo player\b/i.test(element.getAttribute('aria-label') || ''));
+    if (accessibleSurface) return accessibleSurface;
+
+    const markedSurface = [...article.querySelectorAll('[data-testid]')]
+      .find(element => /video|amplify/i.test(element.getAttribute('data-testid') || ''));
+    if (markedSurface) return markedSurface;
+
+    const poster = [...article.querySelectorAll('img[src]')]
+      .find(image => videoThumbnailPattern.test(image.currentSrc || image.src || ''));
+    return poster || null;
+  }
+
+  function xPostScanSignals(article) {
+    const testIds = [...article.querySelectorAll('[data-testid]')]
+      .map(element => element.getAttribute('data-testid') || '')
+      .filter(value => /video|amplify/i.test(value))
+      .slice(0, 6);
+    const playControls = [...article.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+      .map(element => cleanText(element.getAttribute('aria-label'), 80))
+      .filter(value => /\b(?:play|watch)\s+(?:this\s+)?video\b|\bvideo player\b/i.test(value))
+      .slice(0, 3);
+    const videoThumbnails = [...article.querySelectorAll('img[src]')]
+      .filter(image => videoThumbnailPattern.test(image.currentSrc || image.src || '')).length;
+    const videoRelatedLabels = [...article.querySelectorAll('[aria-label]')]
+      .map(element => cleanText(element.getAttribute('aria-label'), 80))
+      .filter(value => /video|play|player/i.test(value))
+      .slice(0, 5);
+    const mediaTestIds = [...article.querySelectorAll('[data-testid]')]
+      .map(element => element.getAttribute('data-testid') || '')
+      .filter(value => /media|photo|player|video/i.test(value))
+      .slice(0, 8);
+    return {
+      videoElements: article.querySelectorAll('video').length,
+      videoTestIds: testIds,
+      playControls,
+      videoThumbnails,
+      videoRelatedLabels,
+      mediaTestIds
+    };
+  }
+
+  function currentStatusIdentity() {
+    const match = location.pathname.match(/^\/(?:@?[\p{L}\p{N}._-]{1,100}\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?$/u);
+    if (!match) return null;
+    const sourceId = match[1];
+    const handle = location.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1] || '';
+    return {
+      sourceId,
+      sourceUrl: handle && handle.toLowerCase() !== 'i'
+        ? `https://x.com/${encodeURIComponent(handle)}/status/${sourceId}`
+        : `https://x.com/i/web/status/${sourceId}`
+    };
+  }
+
+  function parsedActionCount(article, selectors) {
+    const button = article.querySelector(selectors);
+    const value = cleanText(`${button?.getAttribute('aria-label') || ''} ${button?.innerText || ''}`, 120);
+    const match = value.match(/([\d,.]+\s*[KMB]?)\s*\b(?:likes?|repl(?:y|ies))\b/i)
+      || value.match(/\b(?:likes?|repl(?:y|ies))\s*([\d,.]+\s*[KMB]?)/i);
+    if (!match) return 0;
+    const text = String(match[1] || match[2] || '').replace(/\s/g, '').replace(/,/g, '');
+    const count = Number.parseFloat(text);
+    if (!Number.isFinite(count)) return 0;
+    const multiplier = /m$/i.test(text) ? 1_000_000 : /k$/i.test(text) ? 1_000 : /b$/i.test(text) ? 1_000_000_000 : 1;
+    return Math.max(0, Math.floor(count * multiplier));
+  }
+
+  function replyCountIsExplicitlyZero(article) {
+    const button = article.querySelector('[data-testid="reply"]');
+    const value = cleanText(`${button?.getAttribute('aria-label') || ''} ${button?.innerText || ''}`, 120);
+    return /\b(?:0|no)\s+repl(?:y|ies)\b|\brepl(?:y|ies)\s*(?:0|none)\b/i.test(value);
+  }
+
+  function threadPostIdentity(article, rootIdentity) {
+    const links = [...article.querySelectorAll('a[href*="/status/"]')]
+      .filter(link => link.closest(postContainerSelector) === article);
+    const candidates = links.flatMap(link => {
+      let url;
+      try { url = new URL(link.href, location.href); } catch { return []; }
+      const match = url.pathname.match(statusPath);
+      if (!match || url.protocol !== 'https:' || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)) return [];
+      return [{ sourceId: match[1], url }];
+    });
+    const selected = candidates.find(candidate => candidate.sourceId === rootIdentity.sourceId)
+      || candidates.find(candidate => links.some(link => link.querySelector('time') && link.href === candidate.url.href))
+      || candidates[0];
+    if (!selected) {
+      return article.querySelector(playerSelector) ? rootIdentity : null;
+    }
+    const handle = selected.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1] || '';
+    return {
+      sourceId: selected.sourceId,
+      sourceUrl: handle && handle.toLowerCase() !== 'i'
+        ? `https://x.com/${encodeURIComponent(handle)}/status/${selected.sourceId}`
+        : `https://x.com/i/web/status/${selected.sourceId}`
+    };
+  }
+
+  function readXThreadReplies() {
+    const rootIdentity = currentStatusIdentity();
+    if (!rootIdentity) return null;
+    const articles = postContainers();
+    const posts = [];
+    for (const article of articles) {
+      if (article.parentElement?.closest('[data-testid="tweet"]')) continue;
+      if (isPromotedPost(article)) continue;
+      const identity = threadPostIdentity(article, rootIdentity);
+      if (!identity?.sourceId) continue;
+      const tweetText = article.querySelector('[data-testid="tweetText"]');
+      const text = cleanText(tweetText?.innerText || '', 4000);
+      if (!text) continue;
+      const userName = cleanText(article.querySelector('[data-testid="User-Name"]')?.innerText || '', 400);
+      const handle = userName.match(/@([\p{L}\p{N}._-]{1,100})/u)?.[1]
+        || identity.sourceUrl.match(/x\.com\/([^/]+)\/status\//)?.[1] || '';
+      const displayName = cleanText(userName.split(/\n|@/)[0], 200);
+      const profileLink = [...(article.querySelector('[data-testid="User-Name"]')?.querySelectorAll('a[href]') || [])]
+        .find(link => {
+          try {
+            const url = new URL(link.href, location.href);
+            return ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)
+              && !/\/status\/|^\/(?:home|explore|search|i)(?:\/|$)/i.test(url.pathname);
+          } catch { return false; }
+        });
+      const authorUrl = handle
+        ? `https://x.com/${encodeURIComponent(handle)}`
+        : profileLink ? new URL(profileLink.href, location.href).href : '';
+      const publishedElement = article.querySelector('time[datetime]');
+      const published = cleanText(publishedElement?.innerText || '', 100);
+      const parsedTime = Date.parse(publishedElement?.getAttribute('datetime') || '');
+      const fullText = cleanText(article.innerText || '', 1800);
+      const tweetPosition = tweetText ? String(article.innerText || '').indexOf(tweetText.innerText || '') : -1;
+      const replyContext = article.querySelector('[data-testid="replyingTo"]');
+      const contextText = cleanText(replyContext?.innerText || (tweetPosition >= 0 ? String(article.innerText || '').slice(0, tweetPosition) : fullText), 500);
+      const replyToHandle = contextText.match(/replying\s+to\s+@([\p{L}\p{N}._-]{1,100})/iu)?.[1] || '';
+      const avatar = safeImage(article.querySelector('[data-testid^="UserAvatar"] img[src]')?.src || '');
+      posts.push({
+        id: identity.sourceId,
+        sourceUrl: identity.sourceUrl,
+        author: displayName || (handle ? `@${handle}` : 'X user'),
+        authorId: handle,
+        authorUrl,
+        authorThumbnail: avatar,
+        text,
+        likes: parsedActionCount(article, '[data-testid="like"], [data-testid="unlike"]'),
+        replyCount: parsedActionCount(article, '[data-testid="reply"]'),
+        replyCountKnownZero: replyCountIsExplicitlyZero(article),
+        published,
+        timestamp: Number.isFinite(parsedTime) ? Math.floor(parsedTime / 1000) : null,
+        replyToHandle
+      });
+    }
+
+    const root = posts.find(post => post.id === rootIdentity.sourceId);
+    if (!root) return null;
+    const threadPosts = posts.slice(posts.indexOf(root)).filter((post, index, list) => list.findIndex(item => item.id === post.id) === index);
+    const knownAuthors = new Map([[String(root.authorId || '').toLowerCase(), root.id]]);
+    const comments = threadPosts.map(post => {
+      let parent = '';
+      if (post.id !== root.id) {
+        const mentionedParent = post.replyToHandle ? knownAuthors.get(post.replyToHandle.toLowerCase()) : '';
+        parent = mentionedParent || root.id;
+      }
+      const comment = {
+        id: post.id,
+        parent,
+        author: post.author,
+        authorId: post.authorId,
+        authorUrl: post.authorUrl,
+        authorThumbnail: post.authorThumbnail,
+        text: post.text,
+        likes: post.likes,
+        replyCount: post.replyCount,
+        published: post.published,
+        timestamp: post.timestamp
+      };
+      if (post.authorId) knownAuthors.set(post.authorId.toLowerCase(), post.id);
+      return comment;
+    });
+    const signature = JSON.stringify(comments.map(comment => [comment.id, comment.parent, comment.text, comment.likes, comment.replyCount, comment.authorThumbnail]));
+    return { ...rootIdentity, comments, signature };
+  }
+
+  async function captureXThreadReplies(force = false, assignedCaptureId = '') {
+    const snapshot = readXThreadReplies();
+    if (!snapshot || replyCaptureInFlight || (!force && snapshot.signature === lastReplyCaptureSignature)) return;
+    replyCaptureInFlight = true;
+    let accepted = false;
+    try {
+      const result = await sendRuntimeMessage({
+        type: 'yourtube:capture-x-replies',
+        sourceUrl: snapshot.sourceUrl,
+        comments: snapshot.comments,
+        ...(assignedCaptureId ? { captureId: assignedCaptureId } : {})
+      });
+      if (result?.ok) {
+        lastReplyCaptureSignature = snapshot.signature;
+        accepted = true;
+        if (result.captured) console.info('[YourTube acquisition][X replies] Snapshot saved.', {
+          sourceId: snapshot.sourceId, captured: result.capturedCount, stored: result.count, version: result.version
+        });
+        else if (result.retry) console.info('[YourTube acquisition][X replies] Page had not rendered replies; queued for retry.', {
+          sourceId: snapshot.sourceId, message: result.message || ''
+        });
+      } else if (result?.error) {
+        console.warn('[YourTube acquisition][X replies] Capture failed.', { sourceId: snapshot.sourceId, error: result.error });
+      }
+    } catch (error) {
+      console.warn('[YourTube acquisition][X replies] Capture failed.', { sourceId: snapshot.sourceId, error: error?.message || String(error) });
+    } finally {
+      replyCaptureInFlight = false;
+      const latest = accepted && !assignedCaptureId ? readXThreadReplies() : null;
+      if (latest && latest.signature !== lastReplyCaptureSignature) scheduleXReplyCapture();
+    }
+  }
+
+  function scheduleXReplyCapture() {
+    if (!currentStatusIdentity()) return;
+    if (metadataCaptureId && !metadataCaptureJobArmed) return;
+    clearTimeout(replyCaptureTimer);
+    replyCaptureTimer = setTimeout(() => { void captureXThreadReplies(false, metadataCaptureJobArmed ? metadataCaptureId : ''); }, 900);
+  }
+
+  function expandVisibleReplies() {
+    const candidates = [...document.querySelectorAll('button, [role="button"]')];
+    let expanded = 0;
+    for (const button of candidates) {
+      if (expanded >= 4) break;
+      const text = cleanText(`${button.innerText || ''} ${button.getAttribute('aria-label') || ''}`, 200);
+      if (!/\b(?:show|view|load|see)\b.*\brepl(?:y|ies)\b|\brepl(?:y|ies)\b.*\b(?:show|view|load|see)\b/i.test(text)) continue;
+      const rect = button.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1 || rect.bottom < 0 || rect.top > innerHeight) continue;
+      button.click();
+      expanded += 1;
+    }
+    return expanded;
+  }
+
+  async function runQueuedXReplyCapture(captureId, sourceId) {
+    const startedAt = Date.now();
+    let snapshot = null;
+    let previousSignature = '';
+    let stableAtBottom = 0;
+    for (let round = 0; round < 18 && Date.now() - startedAt < 30_000; round += 1) {
+      const identity = currentStatusIdentity();
+      if (!identity || identity.sourceId !== sourceId || metadataCaptureId !== captureId) return;
+      expandVisibleReplies();
+      snapshot = readXThreadReplies();
+      if (snapshot?.comments[0]?.replyCountKnownZero === true || snapshot?.comments.length >= 1000) {
+        await captureXThreadReplies(true, captureId);
+        return;
+      }
+      const root = document.scrollingElement || document.documentElement;
+      const currentY = Math.max(window.scrollY || 0, root.scrollTop || 0);
+      const documentHeight = Math.max(root.scrollHeight || 0, document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+      const atBottom = currentY + innerHeight >= documentHeight - 48;
+      if (snapshot?.signature && snapshot.signature === previousSignature && atBottom) stableAtBottom += 1;
+      else stableAtBottom = 0;
+      if (snapshot?.signature) previousSignature = snapshot.signature;
+      if (atBottom && stableAtBottom >= 2) {
+        if (snapshot) await captureXThreadReplies(true, captureId);
+        else await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
+          message: 'X did not render the assigned status thread or its replies within 30 seconds.' });
+        return;
+      }
+      const nextY = Math.min(Math.max(0, documentHeight), currentY + Math.max(500, Math.floor(innerHeight * 0.75)));
+      if (nextY > currentY) window.scrollTo({ top: nextY, behavior: 'instant' });
+      await wait(900);
+    }
+    snapshot = readXThreadReplies();
+    if (snapshot) await captureXThreadReplies(true, captureId);
+    else {
+      await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
+        message: 'X did not render the assigned status thread or its replies within 30 seconds.' });
+    }
   }
 
   function sendRuntimeMessage(message) {
@@ -194,6 +499,7 @@
     try {
       const result = await sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: state.capture });
       if (!result?.ok) throw new Error(result?.error || 'Could not queue this X post.');
+      if (currentStatusIdentity()?.sourceId === sourceId) await captureXThreadReplies(true);
       if (result.download?.status === 'ready') {
         setState(sourceId, {
           status: 'ready', localId: result.id, progress: 100,
@@ -308,12 +614,354 @@
       }
       position(control);
     }
+    scheduleXReplyCapture();
   }
 
   function scheduleScan() {
     if (scanTimer) return;
     scanTimer = setTimeout(scan, 350);
   }
+
+  const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+  function isNonTopicTrendLine(value) {
+    const text = String(value || '').replace(/^\s*\d+\s*[·.)-]\s*/, '').trim();
+    return !text
+      // Explore cards can briefly expose their rank separator before the
+      // topic label arrives. Never treat punctuation or an icon as a query.
+      || !/[\p{L}\p{N}]/u.test(text)
+      || /^\d+(?:[.,]\d+)?$/.test(text)
+      || /^(?:trending(?:\s+in)?\b|only on x\b|\d[\d,.]*\s*(?:posts?|tweets?)\b|posts?\s*:?|what'?s happening|show more|more)$/i.test(text)
+      || /\b(?:posts?|tweets?)\b/i.test(text)
+      || /\btrending\s*$/i.test(text)
+      || /^promoted$/i.test(text);
+  }
+
+  function readXTrendingTopics(limit = 30) {
+    if (!/^\/explore\/tabs\/trending\/?$/i.test(location.pathname)) {
+      return { ok: false, error: 'Open X Explore → Trending before reading the trend list.' };
+    }
+    const containers = [...document.querySelectorAll('[data-testid="trend"], [data-testid="trendContainer"]')];
+    const trendLinks = [...document.querySelectorAll('a[href*="/search?q="]')];
+    // X sometimes moves the clickable search link outside the visible trend
+    // card wrapper. Keep those links as candidates too, while avoiding a
+    // second entry for links already covered by a trend container.
+    const standaloneLinks = trendLinks.filter(link => !containers.some(container => container.contains(link)));
+    const candidates = containers.length ? [...containers, ...standaloneLinks] : trendLinks;
+    const topics = [];
+    const seen = new Set();
+    for (const container of candidates) {
+      const rawText = String(container.innerText || container.textContent || '')
+        .replace(/\r/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim();
+      const text = cleanText(rawText, 600);
+      if (!text || /\b(promoted|sponsored|advertisement)\b/i.test(text)) continue;
+      const lines = rawText.split(/\n+/).map(line => cleanText(line, 180)).filter(Boolean);
+      const searchLink = container.matches?.('a[href*="/search?q="]')
+        ? container : container.querySelector?.('a[href*="/search?q="]');
+      let query = '';
+      let searchUrl = '';
+      try {
+        const linked = new URL(searchLink?.href || '', location.href);
+        const linkedQuery = linked.searchParams.get('q');
+        if (linked.protocol === 'https:' && ['x.com', 'www.x.com'].includes(linked.hostname)
+          && linked.pathname === '/search' && linkedQuery && !isNonTopicTrendLine(linkedQuery)) {
+          query = cleanText(linkedQuery.replace(/\bfilter:videos\b/ig, ''), 180);
+          const trendUrl = new URL('https://x.com/search');
+          trendUrl.searchParams.set('q', query);
+          trendUrl.searchParams.set('src', 'trend_click');
+          trendUrl.searchParams.set('vertical', 'trends');
+          searchUrl = trendUrl.href;
+        }
+      } catch {}
+      const visibleLabel = lines
+        .map(line => line.replace(/^\s*\d+\s*[·.)-]\s*/, '').trim())
+        .find(line => !isNonTopicTrendLine(line));
+      const label = (query.replace(/^"|"$/g, '') || visibleLabel || '').slice(0, 140);
+      if (!label || label.length > 140) continue;
+      if (!query) query = label;
+      const normalized = label.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      topics.push({ label, query, searchUrl, depth: 0, path: [label] });
+      if (topics.length >= Math.max(1, Math.min(30, Number(limit) || 30))) break;
+    }
+    return topics.length
+      ? { ok: true, topics, count: topics.length, url: location.href }
+      : {
+        ok: false,
+        error: 'X Explore is open, but its trend cards have not rendered yet.',
+        diagnostic: {
+          path: location.pathname,
+          pageTitle: cleanText(document.title, 120),
+          trendCardCount: containers.length,
+          trendLinkCount: trendLinks.length
+        }
+      };
+  }
+
+  function waitForXTrendingTopics(limit = 30, timeoutMs = 35_000) {
+    const first = readXTrendingTopics(limit);
+    const minimumTopics = Math.min(3, Math.max(1, Number(limit) || 30));
+    if (first.ok && first.count >= minimumTopics) return Promise.resolve(first);
+    return new Promise(resolve => {
+      let settled = false;
+      let lastCheckAt = 0;
+      const finish = result => {
+        if (settled) return;
+        settled = true;
+        clearInterval(intervalId);
+        clearTimeout(timeoutId);
+        observer.disconnect();
+        resolve(result);
+      };
+      const check = () => {
+        const now = Date.now();
+        if (now - lastCheckAt < 300) return;
+        lastCheckAt = now;
+        const result = readXTrendingTopics(limit);
+        if (result.ok && result.count >= minimumTopics) finish(result);
+        else if (result.ok) {
+          lastResult = {
+            ...result,
+            ok: false,
+            error: `X Explore exposed only ${result.count} usable trend topic(s); waiting for at least ${minimumTopics}.`,
+            diagnostic: { ...result.diagnostic, usableTopicCount: result.count, minimumTopics }
+          };
+        } else lastResult = result;
+      };
+      let lastResult = first;
+      const observer = new MutationObserver(check);
+      observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
+      const intervalId = setInterval(check, 750);
+      const timeoutId = setTimeout(() => finish({
+        ...lastResult,
+        error: `X Explore did not render trend topics within ${Math.round(timeoutMs / 1000)} seconds.`
+      }), timeoutMs);
+      check();
+    });
+  }
+
+  function discoverXHashtagTopics(captures, acquisitionDepth = 0, acquisitionPath = [], limit = 3) {
+    if (acquisitionDepth >= 2) return [];
+    const ignored = new Set(['fyp', 'viral', 'trending', 'video', 'videos', 'shorts', 'x', 'twitter', 'news', 'live', 'follow', 'explore', 'subscribe']);
+    const known = new Set((Array.isArray(acquisitionPath) ? acquisitionPath : [])
+      .flatMap(part => String(part || '').toLocaleLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) || []));
+    const topics = [];
+    const seen = new Set();
+    for (const capture of captures) {
+      const text = String(capture?.title || capture?.description || '');
+      for (const match of text.matchAll(/#([\p{L}\p{N}_]{3,50})/gu)) {
+        const tag = String(match[1] || '').trim();
+        const normalized = tag.toLocaleLowerCase();
+        if (!normalized || ignored.has(normalized) || known.has(normalized) || seen.has(normalized)) continue;
+        seen.add(normalized);
+        topics.push({ label: `#${tag}`, query: `#${tag}`, sourceId: String(capture?.sourceId || '') });
+        if (topics.length >= Math.max(1, Math.min(3, Number(limit) || 3))) return topics;
+      }
+    }
+    return topics;
+  }
+
+  async function runAutomaticXAcquisition(limit = 10, acquisitionTopic = '', acquisitionDepth = 0, acquisitionPath = [], acquisition = {}) {
+    const startedAt = Date.now();
+    const acquisitionLog = (...details) => console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}]`, ...details);
+    if (!['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(location.hostname)) {
+      throw new Error('Automatic X acquisition must run on an X page.');
+    }
+    const query = new URLSearchParams(location.search).get('q') || '';
+    const params = new URLSearchParams(location.search);
+    const trendClickSearch = params.get('src') === 'trend_click' && params.get('vertical') === 'trends';
+    const videoSearch = query.includes('filter:videos');
+    if (acquisitionTopic && (location.pathname !== '/search' || (!trendClickSearch && !videoSearch))) {
+      throw new Error('The selected X trend did not open its trend search results.');
+    }
+    acquisitionLog('Started.', { url: location.href, readyState: document.readyState, limit });
+    const capturesById = new Map();
+    const scannedPostIds = new Set();
+    const postsWithVideoSignal = new Set();
+    const statusPostsWithVideoSignal = new Set();
+    const promotedVideoPosts = new Set();
+    const statusLinkIds = new Set();
+    const diagnosticSamples = new Map();
+    const scanTarget = Math.min(50, Math.max(limit, limit * 5));
+    let previousCount = 0;
+    let previousPostCount = 0;
+    let stableRounds = 0;
+    let latestPostCount = 0;
+    for (let round = 0; round < 30; round += 1) {
+      const posts = postContainers();
+      latestPostCount = posts.length;
+      for (let postIndex = 0; postIndex < posts.length; postIndex += 1) {
+        const article = posts[postIndex];
+        const identity = postUrlFrom(article);
+        if (identity?.sourceId) scannedPostIds.add(identity.sourceId);
+        for (const link of article.querySelectorAll('a[href*="/status/"]')) {
+          try {
+            const match = new URL(link.href, location.href).pathname.match(statusPath);
+            if (match) statusLinkIds.add(match[1]);
+          } catch {}
+        }
+        const key = identity?.sourceId || `unidentified-${postIndex}`;
+        const signals = xPostScanSignals(article);
+        if (diagnosticSamples.size < 8 && !diagnosticSamples.has(key)) {
+          diagnosticSamples.set(key, { sourceId: identity?.sourceId || '', ...signals });
+        }
+        const player = videoSurfaceFrom(article);
+        if (!player) continue;
+        postsWithVideoSignal.add(key);
+        if (identity?.sourceId) statusPostsWithVideoSignal.add(identity.sourceId);
+        if (isPromotedPost(article)) promotedVideoPosts.add(key);
+        const capture = capturePost(article, player);
+        if (capture?.sourceId && !capturesById.has(capture.sourceId)) capturesById.set(capture.sourceId, capture);
+      }
+      if (capturesById.size >= scanTarget) break;
+      stableRounds = capturesById.size === previousCount && scannedPostIds.size === previousPostCount
+        ? stableRounds + 1 : 0;
+      previousCount = capturesById.size;
+      previousPostCount = scannedPostIds.size;
+      // X search is a client-rendered infinite feed. A few empty polls at the
+      // top are not evidence that the selected trend has no media; keep the
+      // timeline moving long enough for its first result batches to hydrate.
+      // Count newly observed posts too, so text-only results above a video do
+      // not make the scan look falsely idle.
+      if (stableRounds >= 5 && round >= 12) break;
+      const root = document.scrollingElement || document.documentElement;
+      const currentY = window.scrollY || root.scrollTop || 0;
+      const nextY = Math.min(root.scrollHeight, currentY + Math.max(600, Math.floor(window.innerHeight * 0.82)));
+      if (nextY <= currentY) { await wait(1100); continue; }
+      window.scrollTo({ top: nextY, behavior: 'instant' });
+      await wait(1100);
+    }
+
+    const candidates = [...capturesById.values()].slice(0, scanTarget);
+    const safeDepth = Math.max(0, Math.min(2, Number(acquisitionDepth) || 0));
+    const safePath = Array.isArray(acquisitionPath)
+      ? acquisitionPath.map(part => cleanText(part, 100)).filter(Boolean).slice(0, 3)
+      : [];
+    const discoveredTopics = discoverXHashtagTopics(candidates, safeDepth, safePath, 3);
+    const diagnostics = {
+      renderedPosts: latestPostCount,
+      scannedPosts: scannedPostIds.size,
+      statusLinks: statusLinkIds.size,
+      postsWithVideoSignal: postsWithVideoSignal.size,
+      statusPostsWithVideoSignal: statusPostsWithVideoSignal.size,
+      promotedVideoPosts: promotedVideoPosts.size,
+      videoSignalSamples: [...diagnosticSamples.values()]
+    };
+    acquisitionLog('Page scan finished.', {
+      found: capturesById.size,
+      ...diagnostics,
+      candidates: candidates.length,
+      limit,
+      discoveredTopics: discoveredTopics.map(topic => topic.label),
+      ids: candidates.map(capture => capture.sourceId),
+      scrollY: window.scrollY,
+      scrollHeight: (document.scrollingElement || document.documentElement).scrollHeight
+    });
+    if (!candidates.length) {
+      const error = latestPostCount
+        ? postsWithVideoSignal.size
+          ? 'X rendered video posts, but their status IDs could not be matched to the video cards.'
+          : 'The selected X trend search loaded posts but no video media was found after scrolling the results.'
+        : 'The selected X trend search did not render posts. Check sign-in, consent, or whether X changed its search layout.';
+      acquisitionLog('The video scan needs investigation; leaving this trend pending for retry.', {
+        error, url: location.href, scannedPosts: scannedPostIds.size,
+        renderedPosts: latestPostCount, postsWithVideoSignal: postsWithVideoSignal.size,
+        statusPostsWithVideoSignal: statusPostsWithVideoSignal.size,
+        promotedVideoPosts: promotedVideoPosts.size,
+        videoSignalSamples: [...diagnosticSamples.values()]
+      });
+      return {
+        ok: false,
+        count: 0,
+        message: error,
+        error,
+        discoveredTopics: [],
+        diagnostics
+      };
+    }
+    let acquired = 0;
+    let updated = 0;
+    let alreadyKnown = 0;
+    const issues = [];
+    for (const capture of candidates) {
+      if (acquired >= limit) break;
+      try {
+        acquisitionLog('Submitting metadata-only capture.', { sourceId: capture.sourceId });
+        const result = await sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: { ...capture, metadataOnly: true, acquisitionTopic } });
+        if (!result?.ok) throw new Error(result?.error || 'YourTube did not save the X stub.');
+        if (result.duplicate) {
+          alreadyKnown += 1;
+          acquisitionLog('Already saved; skipped.', { sourceId: capture.sourceId });
+        } else if (result.updated) {
+          updated += 1;
+          acquisitionLog('Existing capture enriched.', { sourceId: capture.sourceId });
+        } else {
+          acquired += 1;
+          acquisitionLog('New capture saved.', { sourceId: capture.sourceId, localId: result.id || '' });
+        }
+      } catch (error) {
+        const message = String(error?.message || error).slice(0, 180);
+        issues.push(message);
+        acquisitionLog('Capture failed.', { sourceId: capture.sourceId, message });
+      }
+    }
+    const notes = [];
+    if (alreadyKnown) notes.push(`${alreadyKnown} already-saved post${alreadyKnown === 1 ? '' : 's'} skipped`);
+    if (updated) notes.push(`${updated} saved post${updated === 1 ? '' : 's'} enriched`);
+    if (issues.length) notes.push(`${issues.length} item(s) could not be saved${issues[0] ? ` · ${issues[0]}` : ''}`);
+    if (!notes.length) notes.push('metadata-only; no media was downloaded');
+    const savedOrKnown = acquired + updated + alreadyKnown;
+    const result = {
+      ok: savedOrKnown > 0,
+      count: acquired,
+      message: notes.join(' · '),
+      error: savedOrKnown > 0 ? '' : (issues[0] || 'X video posts were found, but none could be saved to YourTube.'),
+      discoveredTopics,
+      diagnostics
+    };
+    acquisitionLog('Finished.', { ...result, updated, alreadyKnown, errors: issues.length, elapsedMs: Date.now() - startedAt });
+    return result;
+  }
+
+  try {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === 'yourtube:start-metadata-capture' && message.provider === 'x') {
+        const captureId = String(message.captureId || '');
+        const sourceId = String(message.sourceId || '');
+        const route = currentStatusIdentity();
+        const assigned = new URLSearchParams(location.search).get('yourtube_metadata_capture') || '';
+        if (!/^[a-f0-9-]{36}$/i.test(captureId) || assigned !== captureId || route?.sourceId !== sourceId) {
+          sendResponse({ ok: false, error: 'This page is not the assigned X status capture.' });
+          return;
+        }
+        metadataCaptureId = captureId;
+        metadataCaptureJobArmed = true;
+        clearTimeout(replyCaptureTimer);
+        console.info('[YourTube acquisition][X replies] Assigned metadata job started.', { sourceId, captureId });
+        void runQueuedXReplyCapture(captureId, sourceId);
+        sendResponse({ ok: true });
+        return;
+      }
+      if (message?.type === 'yourtube:read-x-trending-topics') {
+        waitForXTrendingTopics(message.limit)
+          .then(sendResponse)
+          .catch(error => sendResponse({ ok: false, error: error?.message || 'X trending topics could not be read.' }));
+        return true;
+      }
+      if (message?.type !== 'yourtube:auto-acquire' || message.provider !== 'x') return;
+      runAutomaticXAcquisition(
+        Math.max(1, Math.min(10, Number(message.limit) || 10)),
+        cleanText(message.acquisitionTopic || '', 160),
+        Math.max(0, Math.min(2, Number(message.acquisitionDepth) || 0)),
+        Array.isArray(message.acquisitionPath) ? message.acquisitionPath : [],
+        { runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId }
+      )
+        .then(sendResponse)
+        .catch(error => sendResponse({ ok: false, error: error?.message || 'Automatic X acquisition failed.' }));
+      return true;
+    });
+  } catch {}
 
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.documentElement, { childList: true, subtree: true });

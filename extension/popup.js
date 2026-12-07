@@ -128,18 +128,35 @@ function renderList(selector, rows, emptyMessage, renderRow) {
 function render(data) {
   currentMode = data.server?.mode || data.extensionMode || 'preparing';
   currentCaptureSettings = data.captureSettings || currentCaptureSettings;
+  const autoAcquisition = data.autoAcquisition || { enabled: false, status: 'unavailable', message: 'Extension worker unavailable.' };
   $('#version').textContent = `v${data.extensionVersion || chrome.runtime.getManifest().version}`;
   $('#page-badge').textContent = data.currentPage || '—';
   const captureLimit = Math.max(1, Math.min(5, Number(currentCaptureSettings.maxTabs) || 2));
   const commentLimit = serverLimit(data, captureLimit);
   $('#capture-toggle').textContent = currentCaptureSettings.paused ? 'Resume' : 'Pause';
-  $('#capture-toggle').title = currentCaptureSettings.paused ? 'Resume opening video-length capture tabs' : 'Pause opening new video-length capture tabs';
+  $('#capture-toggle').title = currentCaptureSettings.paused ? 'Resume browser metadata capture tabs' : 'Pause opening new browser metadata capture tabs';
   $('#capture-limit').value = String(captureLimit);
   $('#capture-toggle').disabled = Boolean(data.workerUnavailable);
   $('#capture-limit').disabled = Boolean(data.workerUnavailable);
+  const autoToggle = $('#auto-acquisition-toggle');
+  autoToggle.setAttribute('aria-checked', String(autoAcquisition.enabled === true));
+  autoToggle.setAttribute('aria-label', autoAcquisition.enabled ? 'Pause automatic source acquisition' : 'Resume automatic source acquisition');
+  autoToggle.title = autoAcquisition.enabled ? 'Pause automatic source acquisition' : 'Start automatic source acquisition';
+  autoToggle.disabled = Boolean(data.workerUnavailable);
+  $('#auto-acquisition-status').textContent = autoAcquisition.enabled
+    ? `${autoAcquisition.message || 'Automatic discovery is enabled.'} YouTube and both Yahoo Finance video catalogues continue every five minutes; X processes one trending topic every 24 hours, then follows hashtag subtopics found in captured videos. Temporary source tabs close after each capture.`
+    : 'Off · when enabled, YouTube and both Yahoo Finance video catalogues run every five minutes. X processes one of 30 trending topics each day, then follows up to two levels of video hashtags. Temporary source tabs close after each capture.';
+  const acquisitionSchedule = Array.isArray(autoAcquisition.schedule) ? autoAcquisition.schedule : [];
+  $('#auto-acquisition-schedule').textContent = acquisitionSchedule.map(job => {
+    const dueText = job.status === 'running' ? 'running now' : `next ${timeUntil(job.nextRunAt)}`;
+    const idText = job.acquisitionId ? ` · acquisition ${job.acquisitionId.slice(0, 8)}…` : '';
+    const runText = job.runId ? ` · run ${job.runId.slice(0, 8)}…` : '';
+    const message = job.lastMessage ? ` · ${job.lastMessage}` : '';
+    return `${job.label}: ${job.status} · ${dueText}${idText}${runText}${message}`;
+  }).join('\n');
   $('#capture-control-note').textContent = currentCaptureSettings.paused
-    ? `New video-length tabs paused · ${data.captures?.length || 0} existing tab${data.captures?.length === 1 ? '' : 's'} continue. Comment expansion continues in the background while you browse.`
-    : `Video-length captures · up to ${captureLimit} tabs. Comment expansion runs in the background while you browse, up to ${commentLimit} at once; new batches start about once a minute.`;
+    ? `New metadata capture tabs paused · ${data.captures?.length || 0} existing tab${data.captures?.length === 1 ? '' : 's'} continue. Comment expansion continues in the background while you browse.`
+    : `Browser metadata captures · up to ${captureLimit} tabs shared by YouTube lookups and provider replies. Comment expansion runs in the background while you browse, up to ${commentLimit} at once; new batches start about once a minute.`;
   const connection = $('#connection');
   const server = data.server;
   if (!data.serverReachable) {
@@ -156,7 +173,7 @@ function render(data) {
     $('#length-total').textContent = '—';
     $('#length-breakdown').textContent = 'Queue counts unavailable';
     $('#capture-count').textContent = data.workerUnavailable ? `—/${captureLimit}` : `${data.captures?.length || 0}/${captureLimit}`;
-    $('#capture-detail').textContent = data.workerUnavailable ? 'Extension worker unavailable' : currentCaptureSettings.paused ? 'New captures paused' : 'Video-length capture tabs';
+    $('#capture-detail').textContent = data.workerUnavailable ? 'Extension worker unavailable' : currentCaptureSettings.paused ? 'New captures paused' : 'Provider metadata tabs';
     $('#media-active').textContent = '—';
     $('#media-detail').textContent = 'Local server unavailable';
     $('#sync-count').textContent = data.workerUnavailable ? '—' : number(data.syncRetries?.length);
@@ -179,7 +196,7 @@ function render(data) {
       ? 'Browser captures and new discovery are paused.'
       : mode === 'preparing'
         ? `${server.preparation?.message || 'Finishing the Offline transition.'}`
-        : 'The extension can open YouTube pages to collect missing details.';
+        : 'The extension can open supported provider pages to collect missing metadata.';
     $('#mode').dataset.mode = mode;
     $('#mode').textContent = mode === 'preparing' ? 'Preparing…' : mode === 'offline' ? 'Go Online' : 'Go Offline';
     $('#mode').disabled = mode === 'preparing' || Boolean(data.workerUnavailable);
@@ -195,7 +212,7 @@ function render(data) {
     $('#capture-detail').textContent = data.workerUnavailable
       ? 'Extension worker unavailable'
       : data.captures?.length
-      ? data.captures.map(capture => capture.challenge ? 'Waiting for YouTube verification' : capture.redirected ? 'YouTube redirected · waiting' : capture.tabStatus).join(' · ')
+      ? data.captures.map(capture => `${capture.provider === 'x' ? 'X replies' : 'YouTube metadata'} · ${capture.challenge ? 'waiting for verification' : capture.redirected ? 'redirected · waiting' : capture.tabStatus}`).join(' · ')
       : data.metadataQueueBusy
         ? `Queue worker checking for ${data.metadataQueueBusyForSeconds || 0}s · ${data.metadataQueueState?.message || 'reading queue'}`
         : currentCaptureSettings.paused
@@ -221,6 +238,12 @@ function render(data) {
     $('#local-metadata-detail').textContent = data.diagnosticsPartial
       ? 'Detailed queue endpoint unavailable'
       : `${number(localMetadata.active)} active · ${number(localMetadata.waitingExtension)} waiting extension · ${number(localMetadata.queued)} queued`;
+    const providerMetadata = server.browserMetadataCapture || {};
+    const providerMetadataPending = Number(providerMetadata.queued || 0) + Number(providerMetadata.active || 0) + Number(providerMetadata.retrying || 0);
+    $('#provider-metadata-count').textContent = data.diagnosticsPartial ? '—' : number(providerMetadataPending);
+    $('#provider-metadata-detail').textContent = data.diagnosticsPartial
+      ? 'Detailed queue endpoint unavailable'
+      : `${number(providerMetadata.active)} active · ${number(providerMetadata.queued)} queued · ${number(providerMetadata.retrying)} retrying`;
 
     const noProgress = data.workerUnavailable
       ? `The extension background worker did not answer. Reload YourTube Local Feed in Chrome’s Extensions page to restore capture and local queue diagnostics.${data.diagnosticsPartial ? ' The server is reachable, but its detailed diagnostics endpoint is unavailable; restart the YourTube server.' : ''}`
@@ -230,8 +253,8 @@ function render(data) {
       ? `${number(lengths.waitingExtension)} items are marked “waiting for extension”. That work is paused in Offline mode; switch Online to let the extension open YouTube capture pages.`
       : mode === 'preparing'
         ? 'New browser captures wait until the Offline transition finishes.'
-        : lengths.waitingExtension > 0 && !(data.captures?.length)
-          ? 'The server has work for the extension, but no capture tabs are open. Use “Try next capture” to ask the extension to claim the next item.'
+        : (lengths.waitingExtension > 0 || providerMetadata.queued > 0 || providerMetadata.retrying > 0) && !(data.captures?.length)
+          ? 'The server has metadata work for the extension, but no capture tabs are open. Use “Start captures” to claim the next item.'
           : '';
     setNotice('#offline-note', noProgress);
     const workerState = data.metadataQueueState;
@@ -243,7 +266,7 @@ function render(data) {
         : `Last queue check ${timeAgo(workerState?.checkedAt)}: ${workerState?.message || 'No capture tab is active.'}`
       : '';
     setWorkerNotice(workerNote, workerState?.status === 'error' || Boolean(data.metadataQueueBusy && (data.metadataQueueBusyForSeconds || 0) > 45));
-    $('#nudge').disabled = mode !== 'online' || data.metadataQueueBusy || !lengths.waitingExtension || Boolean(data.workerUnavailable) || currentCaptureSettings.paused;
+    $('#nudge').disabled = mode !== 'online' || data.metadataQueueBusy || !(lengths.waitingExtension || providerMetadata.queued || providerMetadata.retrying) || Boolean(data.workerUnavailable) || currentCaptureSettings.paused;
     $('#channel-summary').textContent = data.diagnosticsPartial
       ? 'Details unavailable'
       : `${number(server.channelCaptures?.active)} active · ${number(server.channelCaptures?.queued)} queued${Number(server.channelCaptures?.stale) ? ` · ${number(server.channelCaptures.stale)} historical stalls` : ''}`;
@@ -254,13 +277,13 @@ function render(data) {
       title: item.title,
       status: item.tabStatus,
       message: item.challengeMessage || (item.redirected
-        ? `YouTube changed this capture URL; keeping the tab open · ${item.videoId} · ${item.ageSeconds}s`
-        : `Video ${item.videoId} · running for ${item.ageSeconds}s`),
-      meta: 'Background YouTube tab'
+        ? `${item.provider === 'x' ? 'X' : 'YouTube'} changed this capture URL; keeping the tab open · ${item.videoId} · ${item.ageSeconds}s`
+        : `${item.provider === 'x' ? 'X reply' : 'YouTube'} capture · ${item.videoId} · running for ${item.ageSeconds}s`),
+      meta: `Background ${item.provider === 'x' ? 'X' : 'YouTube'} tab · ${item.objective || 'video metadata'}`
     });
   });
 
-  renderList('#queue-items', server?.videoLengthSamples, data.diagnosticsPartial ? 'The server does not expose detailed queue diagnostics yet.' : data.serverReachable ? 'No video-length work is queued.' : 'Queue details need a local connection.', (container, item) => {
+  renderList('#queue-items', server?.videoLengthSamples, data.diagnosticsPartial ? 'The server does not expose detailed queue diagnostics yet.' : data.serverReachable ? 'No YouTube video-length work is queued.' : 'Queue details need a local connection.', (container, item) => {
     const attemptText = item.attempts ? ` · attempt ${item.attempts}/3` : '';
     appendItem(container, {
       title: item.title || item.videoId,
@@ -306,10 +329,15 @@ function render(data) {
         : event.kind === 'capture-challenge' ? 'YouTube verification needed'
           : event.kind === 'capture-redirect' ? 'Capture page redirected'
         : event.kind === 'sync-error' ? 'Sync retry queued'
-          : event.kind === 'capture-started' ? 'Capture started' : 'Capture completed',
+          : event.kind === 'auto-acquisition-job-started' ? 'Source acquisition started'
+            : event.kind === 'auto-acquisition-completed' ? 'Source acquisition completed'
+              : event.kind === 'auto-acquisition-error' ? 'Source acquisition failed'
+                : event.kind === 'auto-acquisition-interrupted' ? 'Source acquisition interrupted'
+                  : event.kind === 'auto-acquisition-paused-offline' ? 'Acquisition paused offline'
+                    : event.kind === 'capture-started' ? 'Capture started' : 'Capture completed',
       status: event.kind,
       message: event.message,
-      meta: `${event.videoId ? `${event.videoId} · ` : ''}${timeAgo(event.at)}`
+      meta: `${event.videoId ? `${event.videoId} · ` : ''}${event.acquisitionId ? `acquisition ${event.acquisitionId} · ` : ''}${event.acquisitionRunId ? `run ${event.acquisitionRunId} · ` : ''}${timeAgo(event.at)}`
     });
   });
   $('#updated').textContent = `Last checked ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
@@ -418,8 +446,8 @@ async function saveCaptureSettings(settings) {
     if (!result.ok) throw new Error(result.error || 'Capture settings could not be saved.');
     currentCaptureSettings = result.settings || currentCaptureSettings;
     setNotice('#action-feedback', currentCaptureSettings.paused
-      ? 'New video-length capture tabs paused. Any open tabs will continue.'
-      : `Video-length captures resumed, with up to ${currentCaptureSettings.maxTabs} tabs.`);
+      ? 'New browser metadata capture tabs paused. Any open tabs will continue.'
+      : `Browser metadata captures resumed, with up to ${currentCaptureSettings.maxTabs} shared tabs.`);
   } catch (error) {
     setNotice('#action-feedback', error.message);
   }
@@ -431,6 +459,20 @@ $('#capture-toggle').addEventListener('click', () => {
 });
 $('#capture-limit').addEventListener('change', event => {
   void saveCaptureSettings({ maxTabs: Number(event.currentTarget.value) });
+});
+$('#auto-acquisition-toggle').addEventListener('click', async () => {
+  const button = $('#auto-acquisition-toggle');
+  const enabled = button.getAttribute('aria-checked') !== 'true';
+  button.disabled = true;
+  setNotice('#action-feedback', enabled ? 'Starting automatic discovery across YouTube, X, and Yahoo Finance…' : 'Pausing automatic discovery…');
+  try {
+    const result = await sendMessage({ type: 'yourtube:set-auto-acquisition', enabled });
+    if (!result.ok) throw new Error(result.error || 'Automatic acquisition could not be updated.');
+    setNotice('#action-feedback', '');
+  } catch (error) {
+    setNotice('#action-feedback', error.message);
+  }
+  await refreshDiagnostics();
 });
 $('#mode').addEventListener('click', async () => {
   if (currentMode === 'preparing') return;
@@ -449,11 +491,11 @@ $('#mode').addEventListener('click', async () => {
 
 $('#nudge').addEventListener('click', async () => {
   $('#nudge').disabled = true;
-  setNotice('#action-feedback', 'Asking the extension to start available video-length captures…');
+  setNotice('#action-feedback', 'Asking the extension to start available browser metadata captures…');
   try {
     const result = await sendMessage({ type: 'yourtube:nudge-capture-queue' });
     if (!result.ok) throw new Error(result.error || 'The queue could not be started.');
-    setNotice('#action-feedback', `Queue checked. Up to ${currentCaptureSettings.maxTabs} available items can open in background YouTube tabs.`);
+    setNotice('#action-feedback', `Queue checked. Up to ${currentCaptureSettings.maxTabs} available provider pages can open in background tabs.`);
   } catch (error) {
     setNotice('#action-feedback', error.message);
   }

@@ -1,3 +1,5 @@
+importScripts('acquisition-scheduler.js');
+
 const RETRY_KEY = 'yourtubeSyncRetryQueue';
 const RETRY_ALARM = 'yourtube-sync-retry';
 const RETRY_DELAYS_MINUTES = [1, 5, 15, 60, 240, 720, 1440];
@@ -20,6 +22,36 @@ const DEFAULT_METADATA_CAPTURE_LIMIT = 2;
 const MAX_METADATA_CAPTURE_TABS = 5;
 const MAX_METADATA_CAPTURE_LIMIT = MAX_METADATA_CAPTURE_TABS; // Compatibility alias for the settings field name.
 const METADATA_CAPTURE_MAX_AGE_MS = 10 * 60_000;
+const AUTO_ACQUISITION_ENABLED_KEY = 'yourtubeAutoAcquisitionEnabled';
+const AUTO_ACQUISITION_STATE_KEY = 'yourtubeAutoAcquisitionState';
+const AUTO_ACQUISITION_SCHEDULE_KEY = 'yourtubeAutoAcquisitionSchedule';
+const AUTO_ACQUISITION_LEDGER_QUEUE_KEY = 'yourtubeAutoAcquisitionLedgerQueue';
+const AUTO_ACQUISITION_ACTIVE_TAB_KEY = 'yourtubeAutoAcquisitionActiveTab';
+const AUTO_ACQUISITION_TABS_KEY = 'yourtubeAutoAcquisitionTabs';
+const AUTO_ACQUISITION_X_TREND_CYCLE_KEY = 'yourtubeAutoAcquisitionXTrendCycle';
+const autoAcquisitionTabStorage = chrome.storage.session || chrome.storage.local;
+const AUTO_ACQUISITION_ALARM = 'yourtube-auto-acquisition';
+const AUTO_ACQUISITION_X_TREND_LIMIT = 30;
+const AUTO_ACQUISITION_X_MAX_TOPIC_DEPTH = 2;
+const AUTO_ACQUISITION_X_MAX_TOPIC_COUNT = 210;
+const AUTO_ACQUISITION_SOURCES = [
+  { id: 'youtube-home', provider: 'youtube', url: 'https://www.youtube.com/?yourtube_auto_acquire=1', label: 'YouTube', limit: 50 },
+  { id: 'yahoo-videos', provider: 'yahoo', url: 'https://finance.yahoo.com/videos/', label: 'Yahoo Finance', limit: 10 },
+  { id: 'yahoo-latest', provider: 'yahoo', url: 'https://finance.yahoo.com/videos/latest/', label: 'Yahoo Finance Latest', limit: 10 }
+];
+const AUTO_ACQUISITION_X_SOURCE = { id: 'x-trends', provider: 'x', url: 'https://x.com/explore/tabs/trending', label: 'X trending', limit: 5 };
+const FILELIST_SIGNIN_STATE_KEY = 'yourtubeFilelistSigninState';
+const FILELIST_RESPONSE_COOKIES_KEY = 'yourtubeFilelistResponseCookies';
+const FILELIST_REQUEST_COOKIES_KEY = 'yourtubeFilelistRequestCookies';
+const FILELIST_SESSION_COOKIE_NAMES = ['pass', 'PHPSESSID', 'uid'];
+const FILELIST_COOKIE_ORIGINS = ['https://filelist.io/*', 'https://*.filelist.io/*'];
+const FILELIST_COOKIE_URLS = ['https://filelist.io/', 'https://www.filelist.io/'];
+const filelistTemporaryStorage = chrome.storage.session || chrome.storage.local;
+let filelistSessionCapturePromise = null;
+let filelistSessionCaptureQueued = false;
+let filelistCookieListenerAttached = false;
+let filelistWebRequestListenerAttached = false;
+let filelistRequestCookieListenerAttached = false;
 let metadataCapturePaused = false;
 let metadataCaptureLimit = DEFAULT_METADATA_CAPTURE_LIMIT;
 // Fail closed until the localhost server reports its persisted mode.
@@ -33,6 +65,9 @@ let homepageCategoryCaptureStarting = false;
 let metadataCaptureStartedAt = 0;
 let metadataQueueState = { status: 'idle', message: 'Waiting for the next queue check.', checkedAt: '' };
 let localAvailabilityCache = { ids: [], expiresAt: 0 };
+let autoAcquisitionRunning = false;
+let autoAcquisitionCancelRequested = false;
+let autoAcquisitionLastState = { enabled: false, status: 'off', message: 'Automatic acquisition is off.', updatedAt: '' };
 
 function isYouTubePageSender(sender) {
   try {
@@ -55,6 +90,428 @@ function isYahooPageSender(sender) {
   } catch { return false; }
 }
 
+function isYourTubeAppPageSender(sender) {
+  try {
+    const url = new URL(sender.url || '');
+    return url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname)
+      && url.port === '4173';
+  } catch { return false; }
+}
+
+function localYourTubeAppOrigin(sender) {
+  try {
+    const url = new URL(sender.url || '');
+    if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname)) return '';
+    return url.origin;
+  } catch { return ''; }
+}
+
+async function sendFilelistSigninState(appTabId, state, error = '') {
+  if (!Number.isInteger(appTabId)) return;
+  try {
+    await chrome.tabs.sendMessage(appTabId, { type: 'yourtube:filelist-signin-state', state, error });
+  } catch {}
+}
+
+function isFilelistCookieDomain(domain) {
+  const hostname = String(domain || '').replace(/^\./, '').toLowerCase();
+  return hostname === 'filelist.io' || hostname.endsWith('.filelist.io');
+}
+
+function parseFilelistSetCookieHeader(headerValue) {
+  const parts = String(headerValue || '').split(';');
+  const firstEquals = parts[0]?.indexOf('=') ?? -1;
+  if (firstEquals <= 0) return null;
+  const name = parts[0].slice(0, firstEquals).trim();
+  if (!FILELIST_SESSION_COOKIE_NAMES.includes(name)) return null;
+  const value = parts[0].slice(firstEquals + 1).trim();
+  const attributes = new Map(parts.slice(1).map(part => {
+    const separator = part.indexOf('=');
+    const key = (separator < 0 ? part : part.slice(0, separator)).trim().toLowerCase();
+    const attributeValue = separator < 0 ? '' : part.slice(separator + 1).trim();
+    return [key, attributeValue];
+  }));
+  const maxAge = Number(attributes.get('max-age'));
+  const expires = Date.parse(attributes.get('expires') || '');
+  const expired = value === '' || (Number.isFinite(maxAge) && maxAge <= 0)
+    || (Number.isFinite(expires) && expires <= Date.now());
+  return { name, value, expired };
+}
+
+function parseFilelistCookieHeader(headerValue) {
+  const cookies = {};
+  for (const part of String(headerValue || '').split(';')) {
+    const separator = part.indexOf('=');
+    if (separator <= 0) continue;
+    const name = part.slice(0, separator).trim();
+    if (!FILELIST_SESSION_COOKIE_NAMES.includes(name)) continue;
+    const value = part.slice(separator + 1).trim();
+    if (value) cookies[name] = value;
+  }
+  return cookies;
+}
+
+async function captureFilelistRequestCookies(details) {
+  if (!Number.isInteger(details?.tabId) || details.tabId < 0) return;
+  const stored = await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY);
+  const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+  if (signin?.signinTabId !== details.tabId) return;
+  const cookieHeader = (details.requestHeaders || [])
+    .find(header => String(header.name || '').toLowerCase() === 'cookie')?.value;
+  const captured = parseFilelistCookieHeader(cookieHeader);
+  if (!Object.keys(captured).length) return;
+
+  const previous = (await filelistTemporaryStorage.get(FILELIST_REQUEST_COOKIES_KEY))[FILELIST_REQUEST_COOKIES_KEY];
+  const cookies = previous?.signinTabId === details.tabId ? { ...(previous.cookies || {}) } : {};
+  Object.assign(cookies, captured);
+  await filelistTemporaryStorage.set({
+    [FILELIST_REQUEST_COOKIES_KEY]: { signinTabId: details.tabId, cookies }
+  });
+}
+
+function onFilelistBeforeSendHeaders(details) {
+  void captureFilelistRequestCookies(details).catch(() => {});
+}
+
+async function captureFilelistResponseCookies(details) {
+  if (!Number.isInteger(details?.tabId) || details.tabId < 0 || details.statusCode >= 400) return;
+  const stored = await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY);
+  const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+  if (signin?.signinTabId !== details.tabId) return;
+  const setCookieHeaders = (details.responseHeaders || [])
+    .filter(header => String(header.name || '').toLowerCase() === 'set-cookie')
+    .map(header => header.value)
+    .filter(Boolean);
+  if (!setCookieHeaders.length) return;
+
+  const previous = (await filelistTemporaryStorage.get(FILELIST_RESPONSE_COOKIES_KEY))[FILELIST_RESPONSE_COOKIES_KEY];
+  const cookies = previous?.signinTabId === details.tabId ? { ...(previous.cookies || {}) } : {};
+  let changed = false;
+  for (const header of setCookieHeaders) {
+    const parsed = parseFilelistSetCookieHeader(header);
+    if (!parsed) continue;
+    if (parsed.expired) delete cookies[parsed.name];
+    else cookies[parsed.name] = parsed.value;
+    changed = true;
+  }
+  if (changed) {
+    await filelistTemporaryStorage.set({
+      [FILELIST_RESPONSE_COOKIES_KEY]: { signinTabId: details.tabId, cookies }
+    });
+  }
+}
+
+function onFilelistResponseHeadersReceived(details) {
+  void captureFilelistResponseCookies(details).catch(() => {});
+}
+
+function attachFilelistWebRequestListener() {
+  if (!chrome.webRequest) return;
+  if (!filelistWebRequestListenerAttached && chrome.webRequest.onHeadersReceived?.addListener) {
+    try {
+      chrome.webRequest.onHeadersReceived.addListener(
+        onFilelistResponseHeadersReceived,
+        { urls: FILELIST_COOKIE_ORIGINS },
+        ['responseHeaders', 'extraHeaders']
+      );
+      filelistWebRequestListenerAttached = true;
+    } catch {}
+  }
+  if (!filelistRequestCookieListenerAttached && chrome.webRequest.onBeforeSendHeaders?.addListener) {
+    try {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        onFilelistBeforeSendHeaders,
+        { urls: FILELIST_COOKIE_ORIGINS },
+        ['requestHeaders', 'extraHeaders']
+      );
+      filelistRequestCookieListenerAttached = true;
+    } catch {}
+  }
+}
+
+// Try synchronously during worker startup so Chrome can restore this listener
+// after service-worker suspension. Before consent, registration simply fails
+// closed; the permission event and sign-in button retry it after FileList access.
+attachFilelistWebRequestListener();
+
+chrome.permissions.onAdded?.addListener(permissions => {
+  if (permissions.permissions?.includes('webRequest')) attachFilelistWebRequestListener();
+});
+void chrome.permissions.contains({ permissions: ['webRequest'], origins: FILELIST_COOKIE_ORIGINS })
+  .then(granted => { if (granted) attachFilelistWebRequestListener(); })
+  .catch(() => {});
+
+async function captureFilelistSessionIfReadyImpl() {
+  const stored = await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY);
+  const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+  if (!signin || !Number.isInteger(signin.appTabId) || !Number.isInteger(signin.signinTabId)) return;
+  const hasCookiePermission = await chrome.permissions.contains({ permissions: ['cookies'], origins: FILELIST_COOKIE_ORIGINS });
+  const hasWebRequestPermission = await chrome.permissions.contains({
+    permissions: ['webRequest'], origins: FILELIST_COOKIE_ORIGINS
+  });
+  if (!hasCookiePermission && !hasWebRequestPermission) {
+    await sendFilelistSigninState(signin.appTabId, 'error', 'Allow YourTube cookie or FileList response access, then start sign-in again.');
+    return;
+  }
+  const responseCapture = (await filelistTemporaryStorage.get(FILELIST_RESPONSE_COOKIES_KEY))[FILELIST_RESPONSE_COOKIES_KEY];
+  const responseCookies = responseCapture?.signinTabId === signin.signinTabId ? responseCapture.cookies || {} : {};
+  const requestCapture = (await filelistTemporaryStorage.get(FILELIST_REQUEST_COOKIES_KEY))[FILELIST_REQUEST_COOKIES_KEY];
+  const requestCookies = requestCapture?.signinTabId === signin.signinTabId ? requestCapture.cookies || {} : {};
+  const cookieApiAvailable = typeof chrome.cookies?.getAll === 'function';
+  if (!cookieApiAvailable && !Object.keys(responseCookies).length) {
+    throw new Error('Chrome did not expose cookies, and no FileList sign-in response cookies have been captured yet.');
+  }
+  let signinUrl;
+  try { signinUrl = new URL((await chrome.tabs.get(signin.signinTabId)).url || ''); }
+  catch {
+    if (!signin.signedInPageSeen || !signin.lastSeenUrl) return;
+    try { signinUrl = new URL(signin.lastSeenUrl); } catch { return; }
+  }
+  if (signinUrl.protocol !== 'https:' || !isFilelistCookieDomain(signinUrl.hostname) || /\/login\.php$/i.test(signinUrl.pathname)) {
+    await sendFilelistSigninState(signin.appTabId, 'waiting', 'Finish signing in to FileList. YourTube will save the session after FileList confirms sign-in.');
+    return;
+  }
+  const cookieUrls = [...new Set([...FILELIST_COOKIE_URLS, `${signinUrl.origin}/`])];
+  const cookieDomains = [...new Set(['filelist.io', signinUrl.hostname])];
+  let stores = [];
+  try { if (typeof chrome.cookies.getAllCookieStores === 'function') stores = await chrome.cookies.getAllCookieStores(); } catch {}
+  const matchingStores = stores.filter(store => store.tabIds?.includes(signin.signinTabId));
+  const storeIds = matchingStores.length ? matchingStores.map(store => store.id) : [null];
+  const storeDescription = matchingStores.length ? 'the FileList tab store' : 'the default store';
+  const queries = [...cookieUrls.map(url => ({ url })), ...cookieDomains.map(domain => ({ domain }))];
+  let partitionKey = null;
+  let partitionDescription = typeof chrome.cookies.getPartitionKey === 'function'
+    ? 'tab partition key unavailable' : 'partition key API unavailable';
+  try {
+    if (typeof chrome.cookies.getPartitionKey === 'function') {
+      const detected = await chrome.cookies.getPartitionKey({ tabId: signin.signinTabId, frameId: 0 });
+      if (detected && Object.keys(detected).length) {
+        partitionKey = detected;
+        partitionDescription = 'tab partition key detected';
+      }
+    }
+  } catch { partitionDescription = 'tab partition key unavailable'; }
+  const storeQueries = storeIds.flatMap(storeId => queries.map(query => ({ storeId, query })));
+  const cookieApiErrors = cookieApiAvailable ? [] : ['cookies.getAll unavailable'];
+  const cookieLists = cookieApiAvailable ? await Promise.all(storeQueries.map(({ storeId, query }) => chrome.cookies.getAll({
+    ...query, ...(storeId ? { storeId } : {})
+  }).catch(error => {
+    cookieApiErrors.push(String(error?.message || error || 'Cookie query failed').slice(0, 120));
+    return [];
+  }))) : [];
+  if (partitionKey && cookieApiAvailable) {
+    try {
+      const partitionLists = await Promise.all(storeQueries.map(({ storeId, query }) => chrome.cookies.getAll({
+        ...query, partitionKey, ...(storeId ? { storeId } : {})
+      }).catch(error => {
+        cookieApiErrors.push(String(error?.message || error || 'Partition cookie query failed').slice(0, 120));
+        return [];
+      })));
+      cookieLists.push(...partitionLists);
+      partitionDescription = 'partition query supported';
+    } catch (error) {
+      partitionDescription = /partitionKey|unexpected property|invalid value/i.test(String(error?.message || error || ''))
+        ? 'this Chrome build rejects partitionKey queries' : 'partition query failed';
+    }
+  }
+  const cookies = [...new Map(cookieLists.flat().map(cookie => [
+    `${cookie.name}\u0000${cookie.domain}\u0000${cookie.path}\u0000${cookie.storeId || ''}\u0000${JSON.stringify(cookie.partitionKey || {})}`, cookie
+  ])).values()].filter(cookie => isFilelistCookieDomain(cookie.domain));
+  const browserSelected = Object.fromEntries(FILELIST_SESSION_COOKIE_NAMES.map(name => [
+    name,
+    cookies.find(cookie => cookie.name === name && cookie.domain.replace(/^\./, '').toLowerCase() === signinUrl.hostname)?.value
+      || cookies.find(cookie => cookie.name === name && cookie.domain.replace(/^\./, '').toLowerCase() === 'filelist.io')?.value
+      || cookies.find(cookie => cookie.name === name)?.value || ''
+  ]));
+  const selected = Object.fromEntries(FILELIST_SESSION_COOKIE_NAMES.map(name => [
+    name, browserSelected[name] || requestCookies[name] || responseCookies[name] || ''
+  ]));
+  const requestFallbackUsed = FILELIST_SESSION_COOKIE_NAMES.filter(name => !browserSelected[name] && requestCookies[name]);
+  const responseFallbackUsed = FILELIST_SESSION_COOKIE_NAMES.filter(name => !browserSelected[name] && !requestCookies[name] && responseCookies[name]);
+  const missing = FILELIST_SESSION_COOKIE_NAMES.filter(name => !selected[name]);
+  if (missing.length) {
+    const visible = FILELIST_SESSION_COOKIE_NAMES.filter(name => selected[name]);
+    const observed = [...new Set(cookies.map(cookie => `${cookie.name}@${cookie.domain}`))].slice(0, 12);
+    await sendFilelistSigninState(signin.appTabId, 'waiting',
+      `Waiting for FileList session cookies. Missing: ${missing.join(', ')}. `
+      + `Visible: ${visible.join(', ') || 'none'}. Other cookies: ${observed.join(', ') || `none for ${signinUrl.hostname}`}. `
+      + `Cookie store: ${storeDescription}. getAll: ${cookies.length} matching cookies across ${storeQueries.length} queries${cookieApiErrors.length ? ` (${cookieApiErrors.length} query errors)` : ''}. `
+      + `Request fallback: ${Object.keys(requestCookies).join(', ') || 'none'}. `
+      + `Response fallback: ${Object.keys(responseCookies).join(', ') || 'none'}. Partition check: ${partitionDescription}.`);
+    return;
+  }
+  const response = await fetch(new URL('/api/torrents/filelist/session', signin.appOrigin || 'http://127.0.0.1:4173'), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cookies: selected })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `YourTube returned HTTP ${response.status}.`);
+  await filelistTemporaryStorage.remove([FILELIST_RESPONSE_COOKIES_KEY, FILELIST_REQUEST_COOKIES_KEY]);
+  await chrome.storage.local.remove(FILELIST_SIGNIN_STATE_KEY);
+  const fallbackUsed = [...requestFallbackUsed, ...responseFallbackUsed];
+  await sendFilelistSigninState(signin.appTabId, 'saved', fallbackUsed.length
+    ? `FileList session saved securely on this device (network fallback used for ${fallbackUsed.join(', ')}).`
+    : 'FileList session saved securely on this device.');
+}
+
+function captureFilelistSessionIfReady() {
+  if (filelistSessionCapturePromise) {
+    filelistSessionCaptureQueued = true;
+    return filelistSessionCapturePromise;
+  }
+  filelistSessionCapturePromise = (async () => {
+    do {
+      filelistSessionCaptureQueued = false;
+      await captureFilelistSessionIfReadyImpl();
+    } while (filelistSessionCaptureQueued);
+  })().finally(() => { filelistSessionCapturePromise = null; });
+  return filelistSessionCapturePromise;
+}
+
+async function resumeFilelistSessionCapture() {
+  const stored = await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY);
+  const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+  if (!signin || !Number.isInteger(signin.signinTabId)) return;
+  try { await captureFilelistSessionIfReady(); }
+  catch (error) {
+    await sendFilelistSigninState(signin.appTabId, 'error', error?.message || 'YourTube could not save the FileList session.');
+  }
+}
+
+async function startFilelistSignin(sender) {
+  const appOrigin = localYourTubeAppOrigin(sender);
+  if (!appOrigin || sender.frameId !== 0 || !Number.isInteger(sender.tab?.id)) {
+    throw new Error('Start FileList sign-in from the Home Cinema page in YourTube.');
+  }
+  const existing = (await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY))[FILELIST_SIGNIN_STATE_KEY];
+  if (Number.isInteger(existing?.signinTabId)) {
+    try {
+      await chrome.tabs.update(existing.signinTabId, { active: true });
+      await chrome.storage.local.set({ [FILELIST_SIGNIN_STATE_KEY]: { ...existing, appTabId: sender.tab.id, appOrigin } });
+      try { await captureFilelistSessionIfReady(); }
+      catch (error) { await sendFilelistSigninState(sender.tab.id, 'error', error?.message || 'FileList session could not be saved.'); }
+      return { ok: true, state: 'opened', existingTab: true };
+    } catch {}
+  }
+  if (Number.isInteger(existing?.connectTabId)) {
+    try {
+      await chrome.tabs.update(existing.connectTabId, { active: true });
+      await chrome.storage.local.set({ [FILELIST_SIGNIN_STATE_KEY]: { ...existing, appTabId: sender.tab.id, appOrigin } });
+      return { ok: true, state: 'permission' };
+    } catch {}
+  }
+  const tab = await chrome.tabs.create({ url: chrome.runtime.getURL('filelist-connect.html'), active: false });
+  await chrome.storage.local.set({
+    [FILELIST_SIGNIN_STATE_KEY]: { appTabId: sender.tab.id, appOrigin, connectTabId: tab.id, startedAt: Date.now() }
+  });
+  await chrome.tabs.update(tab.id, { active: true });
+  await sendFilelistSigninState(sender.tab.id, 'permission', 'Confirm FileList access in the tab that just opened.');
+  return { ok: true, state: 'permission' };
+}
+
+async function finishFilelistSignin(sender) {
+  let senderUrl;
+  try { senderUrl = new URL(sender.url || ''); } catch {}
+  const extensionUrl = new URL(chrome.runtime.getURL('filelist-connect.html'));
+  if (!senderUrl || !isExtensionPageSender(sender) || senderUrl.origin !== extensionUrl.origin
+    || senderUrl.pathname !== extensionUrl.pathname || !Number.isInteger(sender.tab?.id)) {
+    throw new Error('Continue FileList sign-in from the YourTube permission page.');
+  }
+  const signin = (await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY))[FILELIST_SIGNIN_STATE_KEY];
+  if (!signin || signin.connectTabId !== sender.tab.id || !Number.isInteger(signin.appTabId)) {
+    throw new Error('This FileList sign-in request expired. Start again from Home Cinema.');
+  }
+  const cookiePermissionGranted = await chrome.permissions.contains({
+    permissions: ['cookies'], origins: FILELIST_COOKIE_ORIGINS
+  });
+  const webRequestGranted = await chrome.permissions.contains({
+    permissions: ['webRequest'], origins: FILELIST_COOKIE_ORIGINS
+  });
+  if (!cookiePermissionGranted && !webRequestGranted) throw new Error('Allow FileList access first, then continue.');
+  if (typeof chrome.cookies?.getAll !== 'function' && !webRequestGranted) {
+    throw new Error('This browser needs FileList response access because its cookies API is unavailable.');
+  }
+  if (webRequestGranted) {
+    attachFilelistWebRequestListener();
+    if (!filelistWebRequestListenerAttached && !filelistRequestCookieListenerAttached) {
+      throw new Error('Chrome granted FileList network access but did not activate its cookie capture listeners. Reload the extension and try again.');
+    }
+  }
+  if (cookiePermissionGranted && typeof chrome.cookies?.getAll === 'function') attachFilelistCookieListener();
+  await filelistTemporaryStorage.remove([FILELIST_RESPONSE_COOKIES_KEY, FILELIST_REQUEST_COOKIES_KEY]);
+  await chrome.storage.local.set({
+    [FILELIST_SIGNIN_STATE_KEY]: { ...signin, connectTabId: null, signinTabId: sender.tab.id }
+  });
+  await chrome.tabs.update(sender.tab.id, { url: 'https://filelist.io/login.php', active: true });
+  await sendFilelistSigninState(signin.appTabId, 'opened', 'Sign in to FileList in the tab that just opened.');
+  return { ok: true };
+}
+
+function onFilelistCookiesChanged(changeInfo) {
+  if (!isFilelistCookieDomain(changeInfo.cookie?.domain)) return;
+  captureFilelistSessionIfReady().catch(async error => {
+    const signin = (await chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY))[FILELIST_SIGNIN_STATE_KEY];
+    await sendFilelistSigninState(signin?.appTabId, 'error', error?.message || 'FileList session could not be saved.');
+  });
+}
+
+function attachFilelistCookieListener() {
+  if (filelistCookieListenerAttached || !chrome.cookies?.onChanged?.addListener) return;
+  try {
+    chrome.cookies.onChanged.addListener(onFilelistCookiesChanged);
+    filelistCookieListenerAttached = true;
+  } catch {}
+}
+
+attachFilelistCookieListener();
+void resumeFilelistSessionCapture().catch(() => {});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' && !changeInfo.url) return;
+  chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY).then(async stored => {
+    const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+    if (signin?.signinTabId !== tabId) return;
+    const pageUrl = changeInfo.url || tab?.url || '';
+    const nextSignin = { ...signin };
+    if (pageUrl) {
+      try {
+        const parsed = new URL(pageUrl);
+        nextSignin.lastSeenUrl = parsed.href;
+        nextSignin.signedInPageSeen = parsed.protocol === 'https:'
+          && isFilelistCookieDomain(parsed.hostname)
+          && !/\/login\.php$/i.test(parsed.pathname);
+      } catch {}
+    }
+    await chrome.storage.local.set({ [FILELIST_SIGNIN_STATE_KEY]: nextSignin });
+    if (changeInfo.status !== 'complete') return;
+    try { await captureFilelistSessionIfReady(); }
+    catch (error) { await sendFilelistSigninState(signin.appTabId, 'error', error?.message || 'YourTube could not save the FileList session.'); }
+  }).catch(() => {});
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  chrome.storage.local.get(FILELIST_SIGNIN_STATE_KEY).then(async stored => {
+    const signin = stored[FILELIST_SIGNIN_STATE_KEY];
+    if (signin?.connectTabId === tabId) {
+      await chrome.storage.local.remove(FILELIST_SIGNIN_STATE_KEY);
+      await sendFilelistSigninState(signin.appTabId, 'cancelled', 'FileList sign-in was closed before it started.');
+      return;
+    }
+    if (signin?.signinTabId !== tabId) return;
+    if (!signin.signedInPageSeen) {
+      await filelistTemporaryStorage.remove([FILELIST_RESPONSE_COOKIES_KEY, FILELIST_REQUEST_COOKIES_KEY]);
+      await chrome.storage.local.remove(FILELIST_SIGNIN_STATE_KEY);
+      await sendFilelistSigninState(signin.appTabId, 'cancelled', 'FileList sign-in tab closed before YourTube could confirm sign-in.');
+      return;
+    }
+    try { await captureFilelistSessionIfReady(); }
+    catch (error) { await sendFilelistSigninState(signin.appTabId, 'error', error?.message || 'YourTube could not save the FileList session after the tab closed.'); }
+  }).catch(() => {});
+});
+
+function isExtensionPageSender(sender) {
+  return String(sender.url || '').startsWith(`chrome-extension://${chrome.runtime.id}/`);
+}
+
 function parseExternalStatusUrl(value) {
   try {
     const url = new URL(String(value || ''));
@@ -75,11 +532,48 @@ async function queueExternalMedia(message, sender) {
   const response = await fetch('http://127.0.0.1:4173/api/external-media', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...capture, sourceUrl })
+    body: JSON.stringify({ ...capture, sourceUrl, metadataOnly: capture.metadataOnly === true })
   });
   const result = await response.json().catch(() => ({}));
   if (result.mode) await saveMode(result.mode);
   if (!response.ok && response.status !== 202) throw new Error(result.error || `YourTube returned HTTP ${response.status}`);
+  // /api/external-media returns the capture record directly (without an
+  // `ok` envelope for Yahoo). Normalize that HTTP success into the contract
+  // expected by yahoo-media.js so a saved stub is not reported as a failure.
+  return { ...result, ok: result.ok ?? (response.ok || response.status === 202) };
+}
+
+async function captureXReplies(message, sender) {
+  if (!isXPageSender(sender) || sender.tab?.id === undefined) throw new Error('Reply capture only works on an X or Twitter page.');
+  const sourceUrl = parseExternalStatusUrl(message?.sourceUrl);
+  const sourceId = sourceUrl?.match(/\/status\/(\d+)(?:\/video\/\d+)?(?:[?#]|$)/)?.[1] || '';
+  const comments = Array.isArray(message?.comments) ? message.comments.slice(0, 1000) : [];
+  if (!sourceUrl || !sourceId || !comments.length) throw new Error('The captured X thread is empty or its post URL is invalid.');
+  const captureId = String(message?.captureId || '');
+  if (captureId) {
+    const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
+    const active = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.captureId === captureId);
+    if (!active || active.provider !== 'x' || active.tabId !== sender.tab.id || active.sourceId !== sourceId) {
+      throw new Error('This X reply capture is not assigned to the current tab.');
+    }
+  }
+  const response = await fetch('http://127.0.0.1:4173/api/external-media/replies', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sourceUrl, comments, ...(captureId ? { captureId } : {}) })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `YourTube returned HTTP ${response.status}`);
+  if (captureId) {
+    const active = metadataCaptureEntries((await chrome.storage.local.get(METADATA_CAPTURE_KEY))[METADATA_CAPTURE_KEY])
+      .find(item => item.captureId === captureId);
+    await removeMetadataCapture(active?.videoId || '', sender.tab.id, captureId);
+    if (result.captured) await recordExtensionEvent('capture-completed', 'X reply thread snapshot saved to the local metadata library.', active?.videoId || '');
+    else if (result.retry) await recordExtensionEvent('capture-retry', result.message || 'X did not render replies yet; the metadata job was rescheduled.', active?.videoId || '');
+    else await recordExtensionEvent('capture-cancelled', result.message || 'The saved X source is no longer available for reply capture.', active?.videoId || '');
+    try { await removeTabUnlessLocalhost(sender.tab.id); } catch {}
+    if (extensionMode === 'online') setTimeout(() => pollMetadataCaptureQueue(), 1500);
+  }
   return result;
 }
 
@@ -106,7 +600,7 @@ async function queueYahooMedia(message, sender) {
   const response = await fetch('http://127.0.0.1:4173/api/external-media', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...capture, provider: 'yahoo', sourceId, sourceUrl })
+    body: JSON.stringify({ ...capture, provider: 'yahoo', sourceId, sourceUrl, metadataOnly: capture.metadataOnly === true })
   });
   const result = await response.json().catch(() => ({}));
   if (result.mode) await saveMode(result.mode);
@@ -160,8 +654,56 @@ async function readDownloadProgress(id) {
 }
 
 function metadataCaptureEntries(value) {
-  if (Array.isArray(value)) return value.filter(item => item?.videoId);
-  return value?.videoId ? [value] : [];
+  const valid = item => item?.videoId && (!item.provider || ['youtube', 'x'].includes(item.provider));
+  if (Array.isArray(value)) return value.filter(valid);
+  return valid(value) ? [value] : [];
+}
+
+const browserMetadataCaptureAdapters = {
+  youtube: {
+    buildUrl(job) {
+      const url = new URL(`https://www.youtube.com/watch?v=${encodeURIComponent(job.videoId)}`);
+      url.searchParams.set('yourtube_metadata_capture', job.videoId);
+      const fields = Array.isArray(job.fields) ? job.fields.map(String).filter(field => ['channel', 'duration'].includes(field)) : ['duration'];
+      url.searchParams.set('yourtube_metadata_fields', fields.join(','));
+      return url.href;
+    },
+    matchesUrl(value, capture) {
+      try {
+        const url = new URL(value || '');
+        return ['www.youtube.com', 'm.youtube.com'].includes(url.hostname) && url.pathname === '/watch'
+          && url.searchParams.get('v') === capture.videoId;
+      } catch { return false; }
+    },
+    startMessage(capture) { return { type: 'yourtube:start-metadata-capture', provider: 'youtube', videoId: capture.videoId }; }
+  },
+  x: {
+    buildUrl(job) {
+      const url = new URL(job.sourceUrl || '');
+      if (url.protocol !== 'https:' || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)
+        || !/^\/(?:@?[\p{L}\p{N}._-]{1,100}\/status\/|i\/(?:web\/)?status\/)\d+(?:\/video\/\d+)?\/?$/u.test(url.pathname)) {
+        throw new Error('The X metadata job did not include a valid status URL.');
+      }
+      url.searchParams.set('yourtube_metadata_capture', job.captureId);
+      return url.href;
+    },
+    matchesUrl(value, capture) {
+      try {
+        const url = new URL(value || '');
+        return ['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)
+          && url.searchParams.get('yourtube_metadata_capture') === capture.captureId
+          && url.pathname.includes(`/status/${capture.sourceId}`);
+      } catch { return false; }
+    },
+    startMessage(capture) {
+      return { type: 'yourtube:start-metadata-capture', provider: 'x', videoId: capture.videoId,
+        sourceId: capture.sourceId, captureId: capture.captureId };
+    }
+  }
+};
+
+function metadataCaptureAdapter(capture) {
+  return browserMetadataCaptureAdapters[capture?.provider || 'youtube'] || null;
 }
 
 async function readMetadataCaptureSettings() {
@@ -172,12 +714,8 @@ async function readMetadataCaptureSettings() {
   return { paused: metadataCapturePaused, maxTabs: metadataCaptureLimit };
 }
 
-function isMetadataCaptureWatchUrl(value, videoId) {
-  try {
-    const url = new URL(value || '');
-    return ['www.youtube.com', 'm.youtube.com'].includes(url.hostname) &&
-      url.pathname === '/watch' && url.searchParams.get('v') === videoId;
-  } catch { return false; }
+function isMetadataCaptureWatchUrl(value, capture) {
+  return Boolean(metadataCaptureAdapter(capture)?.matchesUrl(value, capture));
 }
 
 function isMetadataVerificationUrl(value) {
@@ -190,18 +728,22 @@ function isMetadataVerificationUrl(value) {
   } catch { return false; }
 }
 
-async function startMetadataCaptureInTab(tabId, videoId) {
+async function startMetadataCaptureInTab(tabId, capture) {
   try {
-    const result = await chrome.tabs.sendMessage(tabId, { type: 'yourtube:start-metadata-capture', videoId });
+    const result = await chrome.tabs.sendMessage(tabId, metadataCaptureAdapter(capture)?.startMessage(capture));
     return result?.ok === true;
   } catch { return false; }
 }
 
-function recordExtensionEvent(kind, message, videoId = '') {
+function recordExtensionEvent(kind, message, videoId = '', acquisition = {}) {
   const task = diagnosticMutation.then(async () => {
     const stored = await chrome.storage.local.get(DIAGNOSTICS_KEY);
     const events = Array.isArray(stored[DIAGNOSTICS_KEY]) ? stored[DIAGNOSTICS_KEY] : [];
-    events.unshift({ kind, message: String(message || '').replace(/[\r\n]+/g, ' ').slice(0, 400), videoId, at: new Date().toISOString() });
+    events.unshift({
+      kind, message: String(message || '').replace(/[\r\n]+/g, ' ').slice(0, 400), videoId,
+      acquisitionRunId: String(acquisition.runId || ''), acquisitionId: String(acquisition.acquisitionId || ''),
+      at: new Date().toISOString()
+    });
     await chrome.storage.local.set({ [DIAGNOSTICS_KEY]: events.slice(0, 12) });
   });
   diagnosticMutation = task.catch(() => {});
@@ -217,10 +759,12 @@ async function updateMetadataQueueState(status, message) {
   await chrome.storage.local.set({ [METADATA_QUEUE_STATE_KEY]: metadataQueueState }).catch(() => {});
 }
 
-async function removeMetadataCapture(videoId, tabId) {
+async function removeMetadataCapture(videoId, tabId, captureId = '') {
   const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
   const entries = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY])
-    .filter(item => item.videoId !== videoId || (tabId !== undefined && item.tabId !== tabId));
+    .filter(item => captureId
+      ? item.captureId !== captureId || (tabId !== undefined && item.tabId !== tabId)
+      : item.videoId !== videoId || (tabId !== undefined && item.tabId !== tabId));
   await saveMetadataCaptureEntries(entries);
 }
 
@@ -229,6 +773,19 @@ async function saveMode(mode) {
   const previousMode = extensionMode;
   extensionMode = mode;
   await chrome.storage.local.set({ [MODE_KEY]: mode });
+  if (mode !== 'online' && previousMode !== mode) {
+    await chrome.alarms.clear(AUTO_ACQUISITION_ALARM);
+    if (autoAcquisitionRunning) {
+      autoAcquisitionCancelRequested = true;
+      const active = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_ACTIVE_TAB_KEY).catch(() => ({}));
+      const tabId = Number(active[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.tabId);
+      const provider = String(active[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.provider || '');
+      if (Number.isInteger(tabId)) {
+        await closeAutomaticAcquisitionTab(provider, tabId, `YourTube switched to ${mode}`);
+        await autoAcquisitionTabStorage.remove(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+      }
+    }
+  }
   if (mode === 'preparing' || mode === 'offline' && previousMode !== mode) await pauseActiveChannelCaptureForOffline(mode);
   if (mode !== previousMode) {
     try {
@@ -242,6 +799,7 @@ async function saveMode(mode) {
     drainRetryQueue();
     launchNextChannelCapture();
     pollMetadataCaptureQueue();
+    void runAutomaticAcquisition('online');
   }
 }
 
@@ -253,12 +811,797 @@ async function refreshMode() {
   return extensionMode;
 }
 
-async function reportMetadataCaptureFailure(videoId, message) {
-  await recordExtensionEvent('error', message, videoId);
+async function readAutomaticAcquisitionState() {
+  const stored = await chrome.storage.local.get([AUTO_ACQUISITION_ENABLED_KEY, AUTO_ACQUISITION_STATE_KEY, AUTO_ACQUISITION_SCHEDULE_KEY]);
+  const saved = stored[AUTO_ACQUISITION_STATE_KEY] && typeof stored[AUTO_ACQUISITION_STATE_KEY] === 'object'
+    ? stored[AUTO_ACQUISITION_STATE_KEY] : {};
+  const schedule = YourTubeAcquisitionScheduler.normalize(stored[AUTO_ACQUISITION_SCHEDULE_KEY], Date.now(), saved);
+  autoAcquisitionLastState = {
+    enabled: stored[AUTO_ACQUISITION_ENABLED_KEY] === true,
+    status: saved.status || (stored[AUTO_ACQUISITION_ENABLED_KEY] === true ? 'scheduled' : 'off'),
+    message: saved.message || (stored[AUTO_ACQUISITION_ENABLED_KEY] === true ? 'Waiting for the next acquisition cycle.' : 'Automatic acquisition is off.'),
+    updatedAt: saved.updatedAt || '',
+    lastRunAt: saved.lastRunAt || '',
+    acquisitionRunId: saved.acquisitionRunId || '',
+    lastAcquisitionRunId: saved.lastAcquisitionRunId || saved.acquisitionRunId || '',
+    activeAcquisitionId: saved.activeAcquisitionId || '',
+    lastXTrendRunAt: saved.lastXTrendRunAt || '',
+    lastXTrendAttemptAt: saved.lastXTrendAttemptAt || saved.lastXTrendRunAt || '',
+    schedule: YourTubeAcquisitionScheduler.summary(schedule),
+    results: Array.isArray(saved.results) ? saved.results : []
+  };
+  if (autoAcquisitionRunning) autoAcquisitionLastState.status = 'running';
+  return { ...autoAcquisitionLastState, running: autoAcquisitionRunning };
+}
+
+function newAcquisitionUuid() {
+  return crypto.randomUUID();
+}
+
+async function saveAcquisitionSchedule(schedule) {
+  const normalized = YourTubeAcquisitionScheduler.normalize(schedule, Date.now());
+  await chrome.storage.local.set({ [AUTO_ACQUISITION_SCHEDULE_KEY]: normalized });
+  return normalized;
+}
+
+async function armAutomaticAcquisitionAlarm(schedule, enabled, online) {
+  await chrome.alarms.clear(AUTO_ACQUISITION_ALARM);
+  if (!enabled || !online) return null;
+  const plan = YourTubeAcquisitionScheduler.reconcile(schedule, Date.now(), { enabled, online });
+  if (!Number.isFinite(plan.nextAlarmAt)) return null;
+  const when = Math.max(Date.now() + YourTubeAcquisitionScheduler.minAlarmDelayMs, plan.nextAlarmAt);
+  await chrome.alarms.create(AUTO_ACQUISITION_ALARM, { when });
+  return when;
+}
+
+async function flushAutomaticAcquisitionLedgerQueue() {
+  const stored = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_QUEUE_KEY);
+  const pending = Array.isArray(stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY])
+    ? stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY] : [];
+  if (!pending.length) return 0;
+  const remaining = [];
+  let saved = 0;
+  for (let index = 0; index < pending.length; index += 1) {
+    const entry = pending[index];
+    try {
+      const response = await fetch('http://127.0.0.1:4173/api/extension/acquisition-event', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(entry)
+      });
+      if (!response.ok) throw new Error(`YourTube returned HTTP ${response.status}`);
+      await response.json().catch(() => ({}));
+      saved += 1;
+    } catch (error) {
+      console.warn(`[YourTube acquisition][ledger] Could not persist ${entry.acquisitionId || entry.runId}: ${error?.message || error}`);
+      remaining.push(...pending.slice(index));
+      break;
+    }
+  }
+  await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_QUEUE_KEY]: remaining.slice(-1000) });
+  return saved;
+}
+
+async function recordAutomaticAcquisitionLedgerEntry(entry) {
+  const stored = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_QUEUE_KEY);
+  const queue = Array.isArray(stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY]) ? stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY] : [];
+  queue.push({ ...entry, eventUuid: entry.eventUuid || newAcquisitionUuid(), occurredAt: entry.occurredAt || new Date().toISOString() });
+  await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_QUEUE_KEY]: queue.slice(-1000) });
+  await flushAutomaticAcquisitionLedgerQueue();
+}
+
+async function logInterruptedAcquisitionJobs(jobs = []) {
+  for (const job of jobs) {
+    const context = { runId: job.runId || '', acquisitionId: job.acquisitionId || '', jobId: job.id, provider: job.provider };
+    const message = `${job.id} acquisition ${job.acquisitionId || '(unknown id)'} lost its worker lease after ${job.lastAttemptAt || 'an unknown start time'}; the scheduler is reconciling it.`;
+    await recordExtensionEvent('auto-acquisition-interrupted', message, '', context);
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(context.runId)
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(context.acquisitionId)) {
+      await recordAutomaticAcquisitionLedgerEntry({
+        ...context, action: 'acquisition.job.interrupted', outcome: 'interrupted', reasonCode: 'worker-lease-expired',
+        sourceComponent: 'extension-acquisition-scheduler', details: { lastAttemptAt: job.lastAttemptAt || '' }
+      });
+    }
+  }
+}
+
+async function publishAutomaticAcquisitionState(state = null) {
+  const current = state || await readAutomaticAcquisitionState();
   try {
-    await fetch('http://127.0.0.1:4173/api/extension/video-metadata', {
+    const appTabs = await chrome.tabs.query({ url: ['http://localhost:4173/*', 'http://127.0.0.1:4173/*'] });
+    await Promise.all(appTabs.filter(tab => Number.isInteger(tab.id)).map(tab =>
+      chrome.tabs.sendMessage(tab.id, { type: 'yourtube:auto-acquisition-state', state: current }).catch(() => {})
+    ));
+  } catch {}
+  return current;
+}
+
+async function saveAutomaticAcquisitionState(changes = {}) {
+  const prior = await readAutomaticAcquisitionState();
+  autoAcquisitionLastState = { ...prior, ...changes, enabled: changes.enabled ?? prior.enabled, updatedAt: new Date().toISOString() };
+  await chrome.storage.local.set({ [AUTO_ACQUISITION_STATE_KEY]: autoAcquisitionLastState });
+  await publishAutomaticAcquisitionState({ ...autoAcquisitionLastState, running: autoAcquisitionRunning });
+  return { ...autoAcquisitionLastState, running: autoAcquisitionRunning };
+}
+
+function automaticAcquisitionControlAllowed(sender) {
+  const extensionUrl = `chrome-extension://${chrome.runtime.id}/`;
+  if (String(sender.url || '').startsWith(extensionUrl)) return true;
+  try {
+    const url = new URL(sender.url || '');
+    return url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname) && url.port === '4173';
+  } catch { return false; }
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 30_000) {
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const timeout = setTimeout(() => finish(new Error('The automatic acquisition page did not finish loading in time.')), timeoutMs);
+    const onUpdated = (changedTabId, changeInfo) => {
+      if (changedTabId === tabId && changeInfo.status === 'complete') finish();
+    };
+    const finish = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      error ? reject(error) : resolve();
+    };
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId).then(tab => {
+      if (tab.status === 'complete') finish();
+    }).catch(finish);
+  });
+}
+
+function isLocalhostTabUrl(value) {
+  try {
+    const hostname = new URL(value || '').hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return hostname === 'localhost' || hostname.endsWith('.localhost')
+      || hostname === '::1' || hostname === '0.0.0.0'
+      || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+  } catch { return false; }
+}
+
+async function removeTabUnlessLocalhost(tabId) {
+  let tab;
+  try { tab = await chrome.tabs.get(tabId); }
+  catch (error) {
+    console.warn(`[YourTube extension] Could not inspect tab ${tabId} before closing it.`, error?.message || error);
+    return false;
+  }
+  if (!tab?.url) {
+    console.warn(`[YourTube extension] Refusing to close tab ${tabId} because its URL could not be verified.`);
+    return false;
+  }
+  if (isLocalhostTabUrl(tab.url)) {
+    console.warn(`[YourTube extension] Preserving localhost tab ${tabId}.`);
+    return false;
+  }
+  await chrome.tabs.remove(tabId);
+  return true;
+}
+
+function automaticAcquisitionOwnedTabs(value) {
+  if (Array.isArray(value)) return value.filter(item => Number.isInteger(Number(item?.tabId)));
+  // Read the old provider -> tabId map written by the diagnostics-tab version.
+  if (value && typeof value === 'object') {
+    return Object.entries(value).map(([provider, tabId]) => ({ provider, tabId: Number(tabId) }))
+      .filter(item => Number.isInteger(item.tabId));
+  }
+  return [];
+}
+
+function isRecognizableLegacyAcquisitionTab(provider, value) {
+  try {
+    const url = new URL(value || '');
+    if (provider === 'youtube') {
+      return ['www.youtube.com', 'm.youtube.com'].includes(url.hostname)
+        && url.searchParams.get('yourtube_auto_acquire') === '1';
+    }
+    if (provider === 'yahoo') return url.hostname === 'finance.yahoo.com' && url.pathname.startsWith('/videos');
+    if (provider === 'x') {
+      return ['x.com', 'www.x.com', 'mobile.x.com'].includes(url.hostname)
+        && (url.pathname === '/explore/tabs/trending' || url.pathname === '/search');
+    }
+    return false;
+  } catch { return false; }
+}
+
+async function rememberAutomaticAcquisitionTab(provider, tabId) {
+  const stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_TABS_KEY);
+  const tabs = automaticAcquisitionOwnedTabs(stored[AUTO_ACQUISITION_TABS_KEY])
+    .filter(item => Number(item.tabId) !== tabId);
+  tabs.push({ provider, tabId, openedAt: Date.now() });
+  await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_TABS_KEY]: tabs });
+}
+
+async function forgetAutomaticAcquisitionTab(provider, tabId) {
+  const stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_TABS_KEY);
+  const tabs = automaticAcquisitionOwnedTabs(stored[AUTO_ACQUISITION_TABS_KEY])
+    .filter(item => !(Number(item.tabId) === tabId && (!provider || item.provider === provider)));
+  await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_TABS_KEY]: tabs });
+}
+
+async function closeAutomaticAcquisitionTab(provider, tabId, reason = 'acquisition finished') {
+  if (!Number.isInteger(tabId)) return false;
+  let stored;
+  try { stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_TABS_KEY); }
+  catch (error) {
+    console.warn(`[YourTube acquisition] Cannot verify ownership of tab ${tabId}; leaving it open.`, error?.message || error);
+    return false;
+  }
+  const ownership = automaticAcquisitionOwnedTabs(stored[AUTO_ACQUISITION_TABS_KEY])
+    .find(item => Number(item.tabId) === tabId && (!provider || item.provider === provider));
+  if (!ownership) {
+    console.warn(`[YourTube acquisition] Refusing to close unowned tab ${tabId}.`);
+    return false;
+  }
+
+  let tab;
+  try { tab = await chrome.tabs.get(tabId); }
+  catch (error) {
+    console.warn(`[YourTube acquisition] Could not inspect owned tab ${tabId}; keeping it tracked for cleanup.`, error?.message || error);
+    return false;
+  }
+  if (isLocalhostTabUrl(tab.url)) {
+    console.warn(`[YourTube acquisition] Preserving localhost tab ${tabId}; it will never be closed as an acquisition tab.`);
+    await forgetAutomaticAcquisitionTab(provider, tabId).catch(() => {});
+    return false;
+  }
+  if (!Number.isFinite(Number(ownership.openedAt)) && !isRecognizableLegacyAcquisitionTab(provider || ownership.provider, tab.url)) {
+    console.warn(`[YourTube acquisition] Preserving legacy tab ${tabId}; its current page cannot be verified as an acquisition tab.`);
+    await forgetAutomaticAcquisitionTab(provider, tabId).catch(() => {});
+    return false;
+  }
+  try {
+    const removed = await removeTabUnlessLocalhost(tabId);
+    if (!removed) return false;
+    console.info(`[YourTube acquisition] Closed extension-opened ${provider || 'source'} tab ${tabId} after ${reason}.`);
+  } catch (error) {
+    console.warn(`[YourTube acquisition] Could not close owned tab ${tabId}; it remains tracked for cleanup.`, error?.message || error);
+    return false;
+  }
+  await forgetAutomaticAcquisitionTab(provider, tabId).catch(error =>
+    console.warn(`[YourTube acquisition] Could not clear closed tab ${tabId} from ownership storage.`, error?.message || error));
+  return true;
+}
+
+async function closeStaleAutomaticAcquisitionTabs() {
+  const stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_TABS_KEY);
+  for (const item of automaticAcquisitionOwnedTabs(stored[AUTO_ACQUISITION_TABS_KEY])) {
+    try { await closeAutomaticAcquisitionTab(item.provider, Number(item.tabId), 'stale acquisition cleanup'); }
+    catch (error) { console.warn('[YourTube acquisition] Stale-tab cleanup failed:', error?.message || error); }
+  }
+}
+
+async function openAutomaticAcquisitionTab(source) {
+  let sourceUrl;
+  try { sourceUrl = new URL(source.url); } catch { throw new Error(`Invalid ${source.label} acquisition URL.`); }
+  if (sourceUrl.protocol !== 'https:' || isLocalhostTabUrl(sourceUrl.href)) {
+    throw new Error(`Refusing to navigate a local or non-HTTPS tab for ${source.label} acquisition.`);
+  }
+  const tab = await chrome.tabs.create({ url: source.url, active: false });
+  try {
+    await rememberAutomaticAcquisitionTab(source.provider, tab.id);
+    const openedAt = Date.now();
+    console.info(`[YourTube acquisition] Opened temporary ${source.label} tab ${tab.id}: ${source.url}`);
+    try {
+      await waitForTabComplete(tab.id);
+    } catch (error) {
+      console.warn(`[YourTube acquisition] ${source.label} tab ${tab.id} did not finish loading in time; attempting capture anyway.`, error?.message || error);
+    }
+    const loadedTab = await chrome.tabs.get(tab.id).catch(() => null);
+    console.info(`[YourTube acquisition] ${source.label} tab ${tab.id} reached capture handoff after ${Date.now() - openedAt}ms.`, {
+      status: loadedTab?.status || 'missing', url: loadedTab?.url || '(unavailable)'
+    });
+    return { id: tab.id, reused: false };
+  } catch (error) {
+    const currentTab = await chrome.tabs.get(tab.id).catch(() => null);
+    if (currentTab && !isLocalhostTabUrl(currentTab.url)) await removeTabUnlessLocalhost(tab.id).catch(() => {});
+    await forgetAutomaticAcquisitionTab(source.provider, tab.id).catch(() => {});
+    throw error;
+  }
+}
+
+async function navigateAutomaticAcquisitionTab(provider, tabId, destination) {
+  let targetUrl;
+  try { targetUrl = new URL(destination); } catch { throw new Error(`Invalid ${provider} acquisition destination.`); }
+  if (provider !== 'x' || targetUrl.protocol !== 'https:' || !['x.com', 'www.x.com'].includes(targetUrl.hostname)
+    || targetUrl.pathname !== '/search' || !targetUrl.searchParams.get('q')) {
+    throw new Error(`Refusing an unverified acquisition destination for ${provider}.`);
+  }
+  const stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_TABS_KEY);
+  const owned = automaticAcquisitionOwnedTabs(stored[AUTO_ACQUISITION_TABS_KEY])
+    .some(item => Number(item.tabId) === tabId && item.provider === provider);
+  if (!owned) throw new Error(`Refusing to navigate a tab not opened by ${provider} acquisition.`);
+  const current = await chrome.tabs.get(tabId);
+  if (isLocalhostTabUrl(current.url)) throw new Error('Refusing to navigate a localhost tab for acquisition.');
+  console.info(`[YourTube acquisition][X] Following the selected trend link in owned tab ${tabId}.`, { destination: targetUrl.href });
+  await chrome.tabs.update(tabId, { url: targetUrl.href });
+  await waitForTabComplete(tabId, 45_000);
+  const landed = await chrome.tabs.get(tabId);
+  let landedUrl;
+  try { landedUrl = new URL(landed.url || ''); } catch {}
+  const landedQuery = landedUrl?.searchParams.get('q') || '';
+  if (!landedUrl || !['x.com', 'www.x.com'].includes(landedUrl.hostname) || landedUrl.pathname !== '/search'
+    || landedQuery !== targetUrl.searchParams.get('q')) {
+    throw new Error(`X did not land on the selected trend search. Expected ${targetUrl.href}; got ${landed.url || '(unknown URL)'}.`);
+  }
+  console.info(`[YourTube acquisition][X] Trend search loaded in tab ${tabId}.`, { url: landed.href, status: landed.status || 'complete' });
+  return landed;
+}
+
+function sendAcquisitionCommand(tabId, message, timeoutMs = 45_000) {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`The acquisition page did not respond within ${Math.round(timeoutMs / 1000)} seconds.`)), timeoutMs);
+    let attempts = 0;
+    const send = () => {
+      attempts += 1;
+      try {
+        // YouTube has embedded frames which also receive extension messages.
+        // Target the top-level page so only the homepage capture listener
+        // keeps this asynchronous response channel open.
+        chrome.tabs.sendMessage(tabId, message, { frameId: 0 }, response => {
+          const error = chrome.runtime.lastError;
+          if (error && attempts < 8 && /receiving end|could not establish connection|no matching message handler/i.test(error.message || '')) {
+            setTimeout(send, 450);
+            return;
+          }
+          clearTimeout(timeout);
+          if (error) reject(new Error(error.message || 'The acquisition page could not be reached.'));
+          else resolve(response || {});
+        });
+      } catch (error) {
+        if (attempts < 8) { setTimeout(send, 450); return; }
+        clearTimeout(timeout);
+        reject(error);
+      }
+    };
+    send();
+  });
+}
+
+function isMeaningfulXTrendQuery(value) {
+  const query = String(value || '').replace(/\bfilter:videos\b/ig, '').replace(/^"|"$/g, '').trim();
+  return Boolean(query) && /[\p{L}\p{N}]/u.test(query) && !/^\d+(?:[.,]\d+)?$/.test(query)
+    && !/^(?:trending(?:\s+in)?\b|only on x\b|posts?\s*:?|what'?s happening|more)$/i.test(query);
+}
+
+function isXTrendClickSearchUrl(value) {
+  try {
+    const trendUrl = new URL(String(value || ''));
+    if (trendUrl.protocol === 'https:' && ['x.com', 'www.x.com'].includes(trendUrl.hostname)
+      && trendUrl.pathname === '/search' && isMeaningfulXTrendQuery(trendUrl.searchParams.get('q'))
+      && trendUrl.searchParams.get('src') === 'trend_click' && trendUrl.searchParams.get('vertical') === 'trends') return true;
+  } catch {}
+  return false;
+}
+
+function automaticXTopicSearchUrl(topic) {
+  if (isXTrendClickSearchUrl(topic?.searchUrl)) return new URL(topic.searchUrl).href;
+
+  const queryText = String(topic?.query || topic?.label || '').replace(/\bfilter:videos\b/ig, '').trim();
+  const depth = Math.max(0, Number(topic?.depth) || 0);
+  const url = new URL('https://x.com/search');
+  // A root topic should follow the same route as clicking its item in X's
+  // Trending list. Descendant queries are YourTube's own video-only branches.
+  url.searchParams.set('q', depth === 0 ? queryText : `${queryText} filter:videos`);
+  if (depth === 0) {
+    url.searchParams.set('src', 'trend_click');
+    url.searchParams.set('vertical', 'trends');
+  } else {
+    url.searchParams.set('src', 'typed_query');
+    url.searchParams.set('f', 'live');
+  }
+  return url.href;
+}
+
+async function prepareAutomaticXTrendTopic(reuseTabId = null, acquisition = {}) {
+  const stored = await chrome.storage.local.get(AUTO_ACQUISITION_X_TREND_CYCLE_KEY);
+  let cycle = stored[AUTO_ACQUISITION_X_TREND_CYCLE_KEY];
+  if (cycle && Array.isArray(cycle.topics) && Number(cycle.nextIndex) < cycle.topics.length) {
+    const index = Math.max(0, Number(cycle.nextIndex) || 0);
+    const topic = cycle.topics[index];
+    const depth = Math.max(0, Number(topic?.depth) || 0);
+    const query = topic?.query || topic?.label;
+    const invalidTopic = !isMeaningfulXTrendQuery(query);
+    const isLegacyRootTopic = depth === 0 && !isXTrendClickSearchUrl(topic?.searchUrl);
+    if (invalidTopic || isLegacyRootTopic) {
+      console.info('[YourTube acquisition][X] Refreshing the saved trend cycle because its next topic is invalid or lacks a native trend-click route.', {
+        cycleNumber: cycle.cycleNumber, index, label: topic?.label || '', query: String(query || ''), searchUrl: topic?.searchUrl || ''
+      });
+    } else {
+      return {
+        cycleNumber: Number(cycle.cycleNumber) || 1,
+        index,
+        total: cycle.topics.length,
+        topic: {
+          ...topic,
+          label: String(topic?.label || topic?.query || 'X trending topic'),
+          query: String(query || ''),
+          depth,
+          path: Array.isArray(topic?.path) && topic.path.length ? topic.path : [String(topic?.label || topic?.query || 'X trending topic')]
+        }
+      };
+    }
+  }
+
+  const source = AUTO_ACQUISITION_X_SOURCE;
+  const tab = Number.isInteger(reuseTabId)
+    ? { id: reuseTabId, reused: true }
+    : await openAutomaticAcquisitionTab(source);
+  try {
+    await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_ACTIVE_TAB_KEY]: { tabId: tab.id, provider: 'x', startedAt: Date.now() } });
+    console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}] Waiting for rendered trends in tab ${tab.id}.`);
+    const response = await sendAcquisitionCommand(tab.id, {
+      type: 'yourtube:read-x-trending-topics', limit: AUTO_ACQUISITION_X_TREND_LIMIT
+    }, 45_000);
+    if (!response?.ok) throw new Error(response?.error || 'X trending topics could not be read after waiting for the page to render.');
+    const topics = (Array.isArray(response.topics) ? response.topics : [])
+      .filter(topic => isMeaningfulXTrendQuery(topic?.query || topic?.label))
+      .slice(0, AUTO_ACQUISITION_X_TREND_LIMIT);
+    if (!topics.length) throw new Error('X opened, but no trending topics were recognized before the temporary tab closed.');
+    const nextCycle = {
+      cycleNumber: (Number(cycle?.cycleNumber) || 0) + 1,
+      topics,
+      nextIndex: 0,
+      startedAt: new Date().toISOString(),
+      completedAt: ''
+    };
+    await chrome.storage.local.set({ [AUTO_ACQUISITION_X_TREND_CYCLE_KEY]: nextCycle });
+    console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}] Saved trend cycle ${nextCycle.cycleNumber} with ${topics.length} topics.`, topics.map(topic => ({ label: topic.label, url: topic.searchUrl || '' })));
+    return { cycleNumber: nextCycle.cycleNumber, index: 0, total: topics.length, topic: topics[0] };
+  } finally {
+    if (!tab.reused) {
+      try { await closeAutomaticAcquisitionTab('x', tab.id, 'trend-topic discovery'); }
+      finally { await autoAcquisitionTabStorage.remove(AUTO_ACQUISITION_ACTIVE_TAB_KEY); }
+    }
+  }
+}
+
+async function completeAutomaticXTrendTopic(topicRun, discoveredTopics = []) {
+  const stored = await chrome.storage.local.get(AUTO_ACQUISITION_X_TREND_CYCLE_KEY);
+  const cycle = stored[AUTO_ACQUISITION_X_TREND_CYCLE_KEY];
+  if (!cycle || Number(cycle.cycleNumber) !== topicRun.cycleNumber || Number(cycle.nextIndex) !== topicRun.index) return;
+  const topics = Array.isArray(cycle.topics) ? [...cycle.topics] : [];
+  const normalizeQuery = value => String(value || '').replace(/\bfilter:videos\b/ig, '').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  const knownQueries = new Set(topics.map(topic => normalizeQuery(topic?.query || topic?.label)).filter(Boolean));
+  const parentDepth = Math.max(0, Number(topicRun.topic?.depth) || 0);
+  const parentPath = Array.isArray(topicRun.topic?.path) && topicRun.topic.path.length
+    ? topicRun.topic.path : [String(topicRun.topic?.label || '')];
+  let addedTopics = 0;
+  if (parentDepth < AUTO_ACQUISITION_X_MAX_TOPIC_DEPTH) {
+    for (const suggestion of (Array.isArray(discoveredTopics) ? discoveredTopics : []).slice(0, 3)) {
+      const label = String(suggestion?.label || '').trim().slice(0, 100);
+      const query = String(suggestion?.query || label).trim().slice(0, 120);
+      const normalizedQuery = normalizeQuery(query);
+      if (!label || !normalizedQuery || knownQueries.has(normalizedQuery) || topics.length >= AUTO_ACQUISITION_X_MAX_TOPIC_COUNT) continue;
+      knownQueries.add(normalizedQuery);
+      topics.push({
+        label,
+        query,
+        depth: parentDepth + 1,
+        parentLabel: String(topicRun.topic?.label || ''),
+        path: [...parentPath, label],
+        discoveredFrom: String(suggestion?.sourceId || '')
+      });
+      addedTopics += 1;
+    }
+  }
+  const nextIndex = topicRun.index + 1;
+  const completed = nextIndex >= topics.length;
+  await chrome.storage.local.set({
+    [AUTO_ACQUISITION_X_TREND_CYCLE_KEY]: {
+      ...cycle,
+      topics,
+      nextIndex,
+      lastTopic: topicRun.topic.label,
+      lastTopicPath: parentPath,
+      lastTopicCompletedAt: new Date().toISOString(),
+      completedAt: completed ? new Date().toISOString() : '',
+      lastDiscoveredTopicCount: addedTopics
+    }
+  });
+}
+
+async function runAutomaticAcquisition(reason = 'scheduled') {
+  if (autoAcquisitionRunning) return { ok: true, skipped: true, reason: 'already-running' };
+  // Claim the worker synchronously before the first await. Several wake-up
+  // sources (startup, online transition, and the one-shot alarm) can arrive in
+  // the same turn; reading storage before taking this lock let them all start
+  // duplicate runs.
+  autoAcquisitionRunning = true;
+  let settings;
+  try {
+    settings = await readAutomaticAcquisitionState();
+  } catch (error) {
+    autoAcquisitionRunning = false;
+    throw error;
+  }
+  if (!settings.enabled) {
+    autoAcquisitionRunning = false;
+    await chrome.alarms.clear(AUTO_ACQUISITION_ALARM);
+    return { ok: true, skipped: true, reason: 'disabled' };
+  }
+  autoAcquisitionCancelRequested = false;
+  const runId = newAcquisitionUuid();
+  const lastRunAt = new Date().toISOString();
+  const reclaimWorkerState = ['worker-start', 'browser-startup', 'extension-update', 'extension-installed'].includes(reason);
+  let lastXTrendRunAt = settings.lastXTrendRunAt || '';
+  let lastXTrendAttemptAt = settings.lastXTrendAttemptAt || settings.lastXTrendRunAt || '';
+  let schedule = null;
+  const results = [];
+  let outcome = 'completed';
+  let cycleError = '';
+
+  try {
+    await refreshMode();
+    if (extensionMode !== 'online') {
+      outcome = 'paused-offline';
+      const stored = await chrome.storage.local.get(AUTO_ACQUISITION_SCHEDULE_KEY);
+      const plan = YourTubeAcquisitionScheduler.reconcile(stored[AUTO_ACQUISITION_SCHEDULE_KEY], Date.now(), {
+        enabled: true, online: false, legacy: settings, forceInterrupted: reclaimWorkerState
+      });
+      await logInterruptedAcquisitionJobs(plan.interruptedJobs);
+      await saveAcquisitionSchedule(plan.schedule);
+      await armAutomaticAcquisitionAlarm(plan.schedule, true, false);
+      await saveAutomaticAcquisitionState({ status: 'paused-offline', message: 'Automatic acquisition is enabled and will resume when YourTube is Online.', acquisitionRunId: '', lastAcquisitionRunId: runId, lastRunAt, results: [] });
+      await recordExtensionEvent('auto-acquisition-paused-offline', `Scheduler run ${runId} paused because YourTube is Offline.`, '', { runId });
+      await recordAutomaticAcquisitionLedgerEntry({
+        runId, action: 'acquisition.run.paused', outcome: 'paused', reasonCode: 'network-offline',
+        sourceComponent: 'extension-acquisition-scheduler'
+      });
+      return { ok: true, skipped: true, reason: 'offline' };
+    }
+
+    const storedSchedule = await chrome.storage.local.get(AUTO_ACQUISITION_SCHEDULE_KEY);
+    let plan = YourTubeAcquisitionScheduler.reconcile(storedSchedule[AUTO_ACQUISITION_SCHEDULE_KEY], Date.now(), {
+      enabled: true, online: true, legacy: settings, forceInterrupted: reclaimWorkerState
+    });
+    await logInterruptedAcquisitionJobs(plan.interruptedJobs);
+    schedule = plan.schedule;
+    await saveAcquisitionSchedule(schedule);
+    if (!plan.dueJobs.length) {
+      outcome = 'no-due-jobs';
+      await armAutomaticAcquisitionAlarm(schedule, true, true);
+    }
+
+    await closeStaleAutomaticAcquisitionTabs();
+    const stale = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+    const staleTabId = Number(stale[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.tabId);
+    if (Number.isInteger(staleTabId)) console.info(`[YourTube acquisition] Cleared stale active-tab marker for tab ${staleTabId}.`);
+    await autoAcquisitionTabStorage.remove(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+    const dueJobs = plan.dueJobs;
+    const sourceById = new Map([...AUTO_ACQUISITION_SOURCES, AUTO_ACQUISITION_X_SOURCE].map(source => [source.id, source]));
+    await saveAutomaticAcquisitionState({
+      status: 'running', message: `Scheduler run ${runId} is processing ${dueJobs.length} due acquisition job${dueJobs.length === 1 ? '' : 's'}.`,
+      acquisitionRunId: runId, lastAcquisitionRunId: runId, activeAcquisitionId: '', lastRunAt,
+      lastXTrendRunAt, lastXTrendAttemptAt, schedule: YourTubeAcquisitionScheduler.summary(schedule), results: []
+    });
+    await recordExtensionEvent('auto-acquisition-started', `Scheduler run ${runId} started (${reason}); ${dueJobs.map(job => job.id).join(', ')} due.`, '', { runId });
+    await recordAutomaticAcquisitionLedgerEntry({
+      runId, action: 'acquisition.run.started', outcome: 'running', reasonCode: reason,
+      sourceComponent: 'extension-acquisition-scheduler', details: { dueJobIds: dueJobs.map(job => job.id) }
+    });
+
+    for (const job of dueJobs) {
+      if (autoAcquisitionCancelRequested || extensionMode !== 'online' || !(await readAutomaticAcquisitionState()).enabled) break;
+      const source = sourceById.get(job.id);
+      if (!source) {
+        results.push({ jobId: job.id, count: 0, message: 'Capture unavailable: no source adapter is registered for this scheduler job.' });
+        continue;
+      }
+      const acquisitionId = newAcquisitionUuid();
+      schedule = YourTubeAcquisitionScheduler.markStarted(schedule, job.id, { acquisitionId, runId });
+      await saveAcquisitionSchedule(schedule);
+      await armAutomaticAcquisitionAlarm(schedule, true, true);
+      const acquisitionContext = { runId, acquisitionId, jobId: job.id, provider: source.provider };
+      await saveAutomaticAcquisitionState({
+        status: 'running', message: `${source.label}: acquisition ${acquisitionId} is starting.`,
+        acquisitionRunId: runId, lastAcquisitionRunId: runId, activeAcquisitionId: acquisitionId,
+        lastRunAt, lastXTrendRunAt, lastXTrendAttemptAt,
+        schedule: YourTubeAcquisitionScheduler.summary(schedule), results: [...results]
+      });
+      await recordExtensionEvent('auto-acquisition-job-started', `${source.label} acquisition ${acquisitionId} started in scheduler run ${runId}.`, '', acquisitionContext);
+      await recordAutomaticAcquisitionLedgerEntry({
+        ...acquisitionContext, action: 'acquisition.job.started', outcome: 'running', reasonCode: reason,
+        sourceComponent: 'extension-acquisition-scheduler'
+      });
+      if (source.provider === 'x') {
+        lastXTrendAttemptAt = new Date().toISOString();
+        await saveAutomaticAcquisitionState({
+          status: 'running', message: 'Reading X trending topics before opening the selected video feed.',
+          lastRunAt, lastXTrendRunAt, lastXTrendAttemptAt, results: [...results], activeAcquisitionId: acquisitionId
+        });
+      }
+      let tabId = null;
+      let sourceSucceeded = false;
+      let topicRun = null;
+      const sourceStartedAt = Date.now();
+      let result = { ...acquisitionContext, count: 0, message: '' };
+      try {
+        console.info(`[YourTube acquisition][run ${runId}][acquisition ${acquisitionId}][${job.id}] Starting ${source.label}.`);
+        let acquisitionSource = source;
+        let tab;
+        if (source.provider === 'x') {
+          // Keep discovery and the native trend-click search in one owned tab.
+          // This makes the second-level navigation explicit and observable.
+          tab = await openAutomaticAcquisitionTab(source);
+          tabId = tab.id;
+          await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_ACTIVE_TAB_KEY]: { tabId, provider: source.provider, startedAt: Date.now() } });
+          topicRun = await prepareAutomaticXTrendTopic(tabId, acquisitionContext);
+          acquisitionSource = {
+            ...source,
+            url: automaticXTopicSearchUrl(topicRun.topic),
+            label: `X topic ${topicRun.index + 1}/${topicRun.total} · depth ${topicRun.topic.depth}`
+          };
+          await navigateAutomaticAcquisitionTab('x', tabId, acquisitionSource.url);
+        } else {
+          tab = await openAutomaticAcquisitionTab(acquisitionSource);
+          tabId = tab.id;
+        }
+        await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_ACTIVE_TAB_KEY]: { tabId, provider: source.provider, startedAt: Date.now() } });
+        console.info(`[YourTube acquisition] ${acquisitionSource.label} tab ${tabId} finished navigation; URL will be checked before capture.`);
+        await new Promise(resolve => setTimeout(resolve, 700));
+        const readyTab = await chrome.tabs.get(tabId).catch(() => null);
+        console.info(`[YourTube acquisition] Sending capture command to ${acquisitionSource.label} tab ${tabId}; status=${readyTab?.status || 'missing'}, URL=${readyTab?.url || '(unavailable)'}`);
+        if (topicRun) {
+          let parsedCaptureUrl;
+          try { parsedCaptureUrl = new URL(readyTab?.url || ''); } catch {}
+          const trendClickSearch = parsedCaptureUrl?.searchParams.get('src') === 'trend_click'
+            && parsedCaptureUrl?.searchParams.get('vertical') === 'trends';
+          const videoSearch = String(parsedCaptureUrl?.searchParams.get('q') || '').includes('filter:videos');
+          if (!['x.com', 'www.x.com', 'mobile.x.com'].includes(parsedCaptureUrl?.hostname)
+            || parsedCaptureUrl.pathname !== '/search' || (!trendClickSearch && !videoSearch)) {
+            throw new Error('X did not finish opening the selected trend search; the topic cursor was left unchanged.');
+          }
+        }
+        const captureStartedAt = Date.now();
+        const capture = await sendAcquisitionCommand(tabId, {
+          type: 'yourtube:auto-acquire', provider: source.provider, limit: source.limit,
+          acquisitionRunId: runId, acquisitionId, acquisitionJobId: job.id,
+          acquisitionTopic: topicRun?.topic?.path?.join(' › ') || topicRun?.topic?.label || '',
+          acquisitionDepth: topicRun?.topic?.depth || 0,
+          acquisitionPath: topicRun?.topic?.path || []
+        }, source.provider === 'yahoo' ? 90_000 : 45_000);
+        console.info(`[YourTube acquisition] ${acquisitionSource.label} tab ${tabId} returned its capture result after ${Date.now() - captureStartedAt}ms.`, capture);
+        if (!capture.ok) throw new Error(capture.error || `${acquisitionSource.label} acquisition did not complete.`);
+        if (topicRun) {
+          await completeAutomaticXTrendTopic(topicRun, capture.discoveredTopics);
+          lastXTrendRunAt = new Date().toISOString();
+        }
+        sourceSucceeded = true;
+        result = { ...acquisitionContext, provider: source.provider, count: Math.max(0, Number(capture.count) || 0), message: String(capture.message || '') };
+        if (topicRun) {
+          const subtopics = Math.max(0, Number(capture.discoveredTopics?.length) || 0);
+          result.message = `Topic ${topicRun.index + 1}/${topicRun.total}: ${(topicRun.topic.path || [topicRun.topic.label]).join(' › ')} · ${subtopics} subtopics found${result.message ? ` · ${result.message}` : ''}`;
+        }
+        console.info(`[YourTube acquisition] ${acquisitionSource.label} tab ${tabId} reported success: ${JSON.stringify(result)}`);
+        console.info(`[YourTube acquisition][run ${runId}][acquisition ${acquisitionId}][${job.id}] Completed in ${Date.now() - sourceStartedAt}ms.`);
+        results.push(result);
+        schedule = YourTubeAcquisitionScheduler.markFinished(schedule, job.id, { success: true, message: result.message });
+        await saveAcquisitionSchedule(schedule);
+        await recordExtensionEvent('auto-acquisition-completed', `${acquisitionSource.label}: ${result.count} item${result.count === 1 ? '' : 's'} captured · acquisition ${acquisitionId}${result.message ? ` · ${result.message}` : ''}.`, '', acquisitionContext);
+        await recordAutomaticAcquisitionLedgerEntry({
+          ...acquisitionContext, action: 'acquisition.job.completed', outcome: 'success',
+          sourceComponent: 'extension-acquisition-scheduler', details: {
+            count: result.count, durationMs: Date.now() - sourceStartedAt, topic: topicRun?.topic?.path || [], message: result.message
+          }
+        });
+        await saveAutomaticAcquisitionState({ status: 'running', message: `Collected ${acquisitionSource.label}; continuing with the next due job.`, lastRunAt, lastXTrendRunAt, lastXTrendAttemptAt, activeAcquisitionId: '', schedule: YourTubeAcquisitionScheduler.summary(schedule), results: [...results] });
+      } catch (error) {
+        const message = String(error?.message || error).slice(0, 300);
+        const failedTab = Number.isInteger(tabId) ? await chrome.tabs.get(tabId).catch(() => null) : null;
+        console.error(`[YourTube acquisition] ${source.label} capture failed after ${Date.now() - sourceStartedAt}ms${Number.isInteger(tabId) ? ` in temporary tab ${tabId}` : ''}; status=${failedTab?.status || 'not-open'}, URL=${failedTab?.url || source.url}: ${message}`);
+        console.error(`[YourTube acquisition][run ${runId}][acquisition ${acquisitionId}][${job.id}] Failed: ${message}`);
+        result = { ...acquisitionContext, provider: source.provider, count: 0, message: `Capture unavailable: ${message}` };
+        results.push(result);
+        schedule = YourTubeAcquisitionScheduler.markFinished(schedule, job.id, { success: false, message });
+        await saveAcquisitionSchedule(schedule);
+        await recordExtensionEvent('auto-acquisition-error', `${source.label} acquisition ${acquisitionId}: ${message}`, '', acquisitionContext);
+        await recordAutomaticAcquisitionLedgerEntry({
+          ...acquisitionContext, action: 'acquisition.job.failed', outcome: autoAcquisitionCancelRequested ? 'cancelled' : 'failure',
+          reasonCode: extensionMode !== 'online' ? 'network-offline' : autoAcquisitionCancelRequested ? 'user-paused' : 'capture-error',
+          sourceComponent: 'extension-acquisition-scheduler', details: { durationMs: Date.now() - sourceStartedAt, message }
+        });
+      } finally {
+        if (Number.isInteger(tabId)) {
+          const active = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_ACTIVE_TAB_KEY).catch(() => ({}));
+          const activeTabId = Number(active[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.tabId);
+          if (activeTabId === tabId) {
+            try { await closeAutomaticAcquisitionTab(source.provider, tabId, sourceSucceeded ? 'capture completion' : 'capture failure'); }
+            catch (error) { console.warn(`[YourTube acquisition] Cleanup for ${source.label} tab ${tabId} failed:`, error?.message || error); }
+          }
+          console.info(`[YourTube acquisition] ${source.label} tab ${tabId} lifecycle ended after ${Date.now() - sourceStartedAt}ms; success=${sourceSucceeded}.`);
+        }
+        await autoAcquisitionTabStorage.remove(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+      }
+    }
+    const storedAfterRun = await chrome.storage.local.get(AUTO_ACQUISITION_SCHEDULE_KEY);
+    plan = YourTubeAcquisitionScheduler.reconcile(storedAfterRun[AUTO_ACQUISITION_SCHEDULE_KEY] || schedule, Date.now(), {
+      enabled: true, online: extensionMode === 'online', legacy: { ...settings, lastXTrendRunAt, lastXTrendAttemptAt }
+    });
+    schedule = await saveAcquisitionSchedule(plan.schedule);
+    await armAutomaticAcquisitionAlarm(schedule, true, extensionMode === 'online');
+    await recordAutomaticAcquisitionLedgerEntry({
+      runId, action: 'acquisition.run.completed', outcome: autoAcquisitionCancelRequested ? 'cancelled' : 'completed',
+      reasonCode: reason, sourceComponent: 'extension-acquisition-scheduler',
+      details: { jobCount: results.length, capturedCount: results.reduce((sum, item) => sum + item.count, 0), jobs: results.map(({ jobId, acquisitionId, provider, count, message }) => ({ jobId, acquisitionId, provider, count, message })) }
+    });
+    return { ok: true, results };
+  } catch (error) {
+    outcome = 'error';
+    cycleError = String(error?.message || error).slice(0, 300);
+    results.push({ provider: 'system', count: 0, message: `Capture unavailable: ${cycleError}` });
+    await recordExtensionEvent('auto-acquisition-error', `Scheduler run ${runId} stopped: ${cycleError}`, '', { runId }).catch(() => {});
+    await recordAutomaticAcquisitionLedgerEntry({ runId, action: 'acquisition.run.failed', outcome: 'failure', reasonCode: 'scheduler-error', sourceComponent: 'extension-acquisition-scheduler', details: { message: cycleError } }).catch(() => {});
+    return { ok: false, error: cycleError, results };
+  } finally {
+    autoAcquisitionCancelRequested = false;
+    let enabled = autoAcquisitionLastState.enabled === true;
+    try { enabled = (await readAutomaticAcquisitionState()).enabled; } catch {}
+    const count = results.reduce((sum, result) => sum + result.count, 0);
+    const failures = results.filter(result => result.message.startsWith('Capture unavailable:')).length;
+    const status = !enabled ? 'off'
+      : outcome === 'paused-offline' ? 'paused-offline'
+        : outcome === 'error' || failures > 0 && failures === results.length ? 'error' : 'scheduled';
+    const message = !enabled ? 'Automatic acquisition is off.'
+      : outcome === 'paused-offline' ? 'Automatic discovery is enabled and will resume when YourTube is Online.'
+        : outcome === 'error' ? `Automatic discovery stopped: ${cycleError}`
+          : outcome === 'no-due-jobs' ? 'No acquisition job was due; the scheduler is waiting for the next source timer.'
+            : `Scheduler run ${runId} captured ${count} item${count === 1 ? '' : 's'} across ${results.length} due job${results.length === 1 ? '' : 's'}. Each source has its own next-run timer and retry policy.`;
+    try {
+      if (!schedule) {
+        const stored = await chrome.storage.local.get(AUTO_ACQUISITION_SCHEDULE_KEY);
+        schedule = YourTubeAcquisitionScheduler.normalize(stored[AUTO_ACQUISITION_SCHEDULE_KEY], Date.now(), { ...settings, lastXTrendRunAt, lastXTrendAttemptAt });
+      }
+      await armAutomaticAcquisitionAlarm(schedule, enabled, extensionMode === 'online');
+      await saveAutomaticAcquisitionState({ status, message, acquisitionRunId: '', lastAcquisitionRunId: runId, activeAcquisitionId: '', lastRunAt, lastXTrendRunAt, lastXTrendAttemptAt, schedule: YourTubeAcquisitionScheduler.summary(schedule), results });
+      await recordExtensionEvent('auto-acquisition-finished', message, '', { runId });
+      await flushAutomaticAcquisitionLedgerQueue();
+    } catch (error) {
+      console.warn('[auto-acquisition] Could not save cycle status:', error?.message || error);
+    } finally {
+      autoAcquisitionRunning = false;
+      try { await publishAutomaticAcquisitionState(); } catch {}
+    }
+  }
+}
+
+async function setAutomaticAcquisitionEnabled(enabled) {
+  const next = enabled === true;
+  await chrome.storage.local.set({ [AUTO_ACQUISITION_ENABLED_KEY]: next });
+  if (next) {
+    const stored = await chrome.storage.local.get([AUTO_ACQUISITION_SCHEDULE_KEY, AUTO_ACQUISITION_STATE_KEY]);
+    const legacy = stored[AUTO_ACQUISITION_STATE_KEY] || {};
+    const plan = YourTubeAcquisitionScheduler.reconcile(stored[AUTO_ACQUISITION_SCHEDULE_KEY], Date.now(), { enabled: true, online: extensionMode === 'online', legacy });
+    const schedule = await saveAcquisitionSchedule(plan.schedule);
+    await armAutomaticAcquisitionAlarm(schedule, true, extensionMode === 'online');
+    await saveAutomaticAcquisitionState({ enabled: true, status: 'scheduled', message: 'Independent source schedules are active; each source runs and retries on its own timer.', schedule: YourTubeAcquisitionScheduler.summary(schedule) });
+    void runAutomaticAcquisition('enabled');
+  } else {
+    autoAcquisitionCancelRequested = true;
+    await chrome.alarms.clear(AUTO_ACQUISITION_ALARM);
+    const stored = await autoAcquisitionTabStorage.get(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+    const tabId = Number(stored[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.tabId);
+    const provider = String(stored[AUTO_ACQUISITION_ACTIVE_TAB_KEY]?.provider || '');
+    if (Number.isInteger(tabId)) await closeAutomaticAcquisitionTab(provider, tabId, 'acquisition paused');
+    await autoAcquisitionTabStorage.remove(AUTO_ACQUISITION_ACTIVE_TAB_KEY);
+    await saveAutomaticAcquisitionState({ enabled: false, status: 'off', message: 'Automatic acquisition is off.', acquisitionRunId: '', activeAcquisitionId: '' });
+  }
+  return readAutomaticAcquisitionState();
+}
+
+async function reportMetadataCaptureFailure(captureOrVideoId, message) {
+  const capture = captureOrVideoId && typeof captureOrVideoId === 'object'
+    ? captureOrVideoId : { provider: 'youtube', videoId: String(captureOrVideoId || '') };
+  await recordExtensionEvent('error', message, capture.videoId);
+  try {
+    const xAdapter = capture.provider === 'x';
+    await fetch(`http://127.0.0.1:4173/api/extension/${xAdapter ? 'metadata-capture-result' : 'video-metadata'}`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ videoId, failed: true, message: String(message || '').slice(0, 400) })
+      body: JSON.stringify(xAdapter
+        ? { captureId: capture.captureId, failed: true, message: String(message || '').slice(0, 400) }
+        : { videoId: capture.videoId, failed: true, message: String(message || '').slice(0, 400) })
     });
   } catch {}
 }
@@ -281,14 +1624,14 @@ async function pollMetadataCaptureQueue() {
       if (capture.tabId === undefined || capture.tabId === null) {
         if (Date.now() - (capture.startedAt || Date.now()) < 30_000) continue;
         active = active.filter(item => item.videoId !== capture.videoId);
-        await reportMetadataCaptureFailure(capture.videoId, 'Chrome did not finish opening the metadata capture tab.');
+        await reportMetadataCaptureFailure(capture, 'Chrome did not finish opening the metadata capture tab.');
         continue;
       }
       try {
         const tab = await chrome.tabs.get(capture.tabId);
         const currentUrl = tab.url || tab.pendingUrl || '';
         const ageMs = Date.now() - (capture.startedAt || Date.now());
-        if (ageMs < METADATA_CAPTURE_MAX_AGE_MS && isMetadataCaptureWatchUrl(currentUrl, capture.videoId)) {
+        if (ageMs < METADATA_CAPTURE_MAX_AGE_MS && isMetadataCaptureWatchUrl(currentUrl, capture)) {
           if (capture.challenge || capture.redirected) {
             delete capture.challenge;
             delete capture.challengeMessage;
@@ -297,7 +1640,7 @@ async function pollMetadataCaptureQueue() {
             await saveMetadataCaptureEntries(active);
           }
           if (tab.status === 'complete' && !capture.contentScriptNotified) {
-            if (await startMetadataCaptureInTab(capture.tabId, capture.videoId)) {
+            if (await startMetadataCaptureInTab(capture.tabId, capture)) {
               capture.contentScriptNotified = true;
               await saveMetadataCaptureEntries(active);
             }
@@ -318,15 +1661,15 @@ async function pollMetadataCaptureQueue() {
           }
           continue;
         }
-        try { await chrome.tabs.remove(capture.tabId); } catch {}
+        try { await removeTabUnlessLocalhost(capture.tabId); } catch {}
         active = active.filter(item => item.videoId !== capture.videoId);
-        await reportMetadataCaptureFailure(capture.videoId, capture.challenge
-          ? 'YouTube verification was not completed within ten minutes.'
-          : 'The YouTube capture page did not finish within ten minutes.');
+        await reportMetadataCaptureFailure(capture, capture.challenge
+          ? 'Provider verification was not completed within ten minutes.'
+          : 'The provider capture page did not finish within ten minutes.');
       }
       catch {
         active = active.filter(item => item.videoId !== capture.videoId);
-        await reportMetadataCaptureFailure(capture.videoId, 'The extension capture tab closed before metadata arrived.');
+        await reportMetadataCaptureFailure(capture, 'The extension capture tab closed before metadata arrived.');
       }
     }
     await saveMetadataCaptureEntries(active);
@@ -343,35 +1686,38 @@ async function pollMetadataCaptureQueue() {
         break;
       }
       if (!result.job?.videoId) {
-        await updateMetadataQueueState('empty', 'The server returned no eligible video-length job.');
+        await updateMetadataQueueState('empty', 'The server returned no eligible browser metadata job.');
         break;
       }
       const videoId = String(result.job.videoId);
       if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-        await updateMetadataQueueState('error', 'The server returned a malformed video ID for capture.');
+        await updateMetadataQueueState('error', 'The server returned a malformed local media ID for capture.');
+        break;
+      }
+      const provider = String(result.job.provider || 'youtube');
+      if (!browserMetadataCaptureAdapters[provider]) {
+        await updateMetadataQueueState('error', `No browser metadata adapter is registered for ${provider}.`);
         break;
       }
       if (active.some(item => item.videoId === videoId)) {
         await updateMetadataQueueState('error', `The server offered ${videoId}, which is already active in this browser.`);
         break;
       }
-      const capture = { videoId, tabId: null, startedAt: Date.now() };
+      const capture = { ...result.job, provider, videoId, tabId: null, startedAt: Date.now() };
       active = [...active, capture];
       await saveMetadataCaptureEntries(active);
       try {
-        const captureUrl = new URL(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`);
-        captureUrl.searchParams.set('yourtube_metadata_capture', videoId);
-        const requestedFields = Array.isArray(result.job.fields) ? result.job.fields.map(String).filter(field => ['channel', 'duration'].includes(field)) : ['duration'];
-        captureUrl.searchParams.set('yourtube_metadata_fields', requestedFields.join(','));
-        const tab = await chrome.tabs.create({ url: captureUrl.href, active: false });
-        active = active.map(item => item.videoId === videoId ? { ...item, tabId: tab.id, startedAt: Date.now() } : item);
+        const captureUrl = browserMetadataCaptureAdapters[provider].buildUrl(capture);
+        const tab = await chrome.tabs.create({ url: captureUrl, active: false });
+        active = active.map(item => item.captureId === capture.captureId || (!capture.captureId && item.videoId === videoId)
+          ? { ...item, tabId: tab.id, startedAt: Date.now() } : item);
         await saveMetadataCaptureEntries(active);
-        await recordExtensionEvent('capture-started', 'Opened a background YouTube tab for video-length capture.', videoId);
-        await updateMetadataQueueState('active', `Opened a capture tab for ${videoId}.`);
+        await recordExtensionEvent('capture-started', `Opened a background ${provider} tab for ${capture.objective || 'video metadata'} capture.`, videoId);
+        await updateMetadataQueueState('active', `Opened a ${provider} capture tab for ${videoId}.`);
       } catch (error) {
-        active = active.filter(item => item.videoId !== videoId);
+        active = active.filter(item => item.captureId !== capture.captureId && item.videoId !== videoId);
         await saveMetadataCaptureEntries(active);
-        await reportMetadataCaptureFailure(videoId, 'Chrome could not open the extension metadata capture tab.');
+        await reportMetadataCaptureFailure(capture, `Chrome could not open the ${provider} metadata capture tab.`);
         console.warn('[YourTube] Browser metadata capture could not start:', error?.message || error);
       }
     }
@@ -437,7 +1783,7 @@ async function launchHomepageCategoryCapture(categories) {
     if (active?.captureId && Date.now() - (Number(active.startedAt) || 0) < 10 * 60_000) {
       try { await chrome.tabs.get(active.tabId); return; } catch {}
     }
-    if (active?.tabId !== undefined) try { await chrome.tabs.remove(active.tabId); } catch {}
+    if (active?.tabId !== undefined) try { await removeTabUnlessLocalhost(active.tabId); } catch {}
     await chrome.storage.local.set({ [HOMEPAGE_CATEGORY_CAPTURE_KEY]: null });
     const captureId = crypto.randomUUID();
     const captureUrl = new URL('https://www.youtube.com/');
@@ -506,6 +1852,7 @@ async function extensionDiagnosticsSnapshot() {
   let server = null;
   let serverError = '';
   const captureSettings = await readMetadataCaptureSettings();
+  const autoAcquisition = await readAutomaticAcquisitionState();
   try {
     await refreshMode();
     const diagnosticsUrl = new URL('http://127.0.0.1:4173/api/extension/diagnostics');
@@ -524,9 +1871,13 @@ async function extensionDiagnosticsSnapshot() {
   ]);
   const active = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]);
   const captures = await Promise.all(active.map(async capture => {
-    const sample = server?.videoLengthSamples?.find(item => item.videoId === capture.videoId);
+    const provider = capture.provider || 'youtube';
+    const sample = provider === 'youtube'
+      ? server?.videoLengthSamples?.find(item => item.videoId === capture.videoId)
+      : server?.browserMetadataCapture?.samples?.find(item => item.videoId === capture.videoId && item.provider === provider);
     const item = {
-      videoId: capture.videoId, title: sample?.title || capture.videoId,
+      videoId: capture.videoId, provider, objective: capture.objective || 'video metadata',
+      title: sample?.title || capture.videoId,
       startedAt: capture.startedAt || 0,
       ageSeconds: Math.max(0, Math.floor((Date.now() - (capture.startedAt || Date.now())) / 1000)),
       challenge: capture.challenge === true,
@@ -538,17 +1889,17 @@ async function extensionDiagnosticsSnapshot() {
       try {
         const tab = await chrome.tabs.get(capture.tabId);
         item.title = sample?.title || tab.title || item.title;
-        item.tabStatus = tab.status === 'complete' ? 'YouTube page loaded' : 'YouTube page loading';
+        item.tabStatus = tab.status === 'complete' ? `${provider === 'youtube' ? 'YouTube' : 'X'} page loaded` : `${provider === 'youtube' ? 'YouTube' : 'X'} page loading`;
         try {
           const parsed = new URL(tab.pendingUrl || tab.url || '');
-          if (!['www.youtube.com', 'm.youtube.com'].includes(parsed.hostname) || parsed.searchParams.get('v') !== capture.videoId) {
-            item.tabStatus = 'Unexpected YouTube redirect';
+          if (!isMetadataCaptureWatchUrl(parsed.href, capture)) {
+            item.tabStatus = `Unexpected ${provider} redirect`;
           }
         } catch { item.tabStatus = 'Tab URL unavailable'; }
       } catch { item.tabStatus = 'Capture tab is missing'; }
     }
-    if (item.challenge) item.tabStatus = 'Waiting for YouTube verification';
-    else if (item.redirected) item.tabStatus = 'YouTube redirected · waiting';
+    if (item.challenge) item.tabStatus = 'Waiting for provider verification';
+    else if (item.redirected) item.tabStatus = `${provider === 'youtube' ? 'YouTube' : 'X'} redirected · waiting`;
     return item;
   }));
   let currentPage = 'Page URL unavailable';
@@ -579,6 +1930,7 @@ async function extensionDiagnosticsSnapshot() {
     metadataQueueBusy: metadataCaptureStarting,
     metadataQueueBusyForSeconds: metadataCaptureStarting ? Math.floor((Date.now() - metadataCaptureStartedAt) / 1000) : 0,
     captureSettings,
+    autoAcquisition,
     channel: { active: stored[CHANNEL_ACTIVE_KEY] || null, queued: channelQueue.length, paused: stored[CHANNEL_PAUSED_KEY] === true },
     events
   };
@@ -718,7 +2070,7 @@ async function finishChannelCapture(captureId, senderTabId) {
   if (senderTabId !== undefined && senderTabId !== null) {
     try {
       const currentTab = await chrome.tabs.get(senderTabId);
-      if (isAssignedChannelCaptureTab(currentTab, active)) await chrome.tabs.remove(senderTabId);
+      if (isAssignedChannelCaptureTab(currentTab, active)) await removeTabUnlessLocalhost(senderTabId);
     } catch {}
   }
   if (extensionMode === 'online') await launchNextChannelCapture();
@@ -739,7 +2091,7 @@ async function pauseChannelCapture(captureId, senderTabId, message, phase = 'off
   }
   await channelCaptureState(captureId, 'paused', phase, message);
   if (assignedTab) {
-    try { await chrome.tabs.remove(senderTabId); } catch {}
+    try { await removeTabUnlessLocalhost(senderTabId); } catch {}
   }
 }
 
@@ -759,7 +2111,7 @@ async function pauseActiveChannelCaptureForOffline(mode = 'offline') {
   if (active.tabId !== undefined && active.tabId !== null) {
     try {
       const tab = await chrome.tabs.get(active.tabId);
-      if (isAssignedChannelCaptureTab(tab, active)) await chrome.tabs.remove(active.tabId);
+      if (isAssignedChannelCaptureTab(tab, active)) await removeTabUnlessLocalhost(active.tabId);
     } catch {}
   }
 }
@@ -806,13 +2158,13 @@ async function launchNextChannelCapture() {
         const created = await chrome.tabs.create({ url: channelCaptureUrl(job), active: false });
         let latest = await chrome.storage.local.get(CHANNEL_ACTIVE_KEY);
         if (latest[CHANNEL_ACTIVE_KEY]?.captureId !== job.captureId) {
-          try { await chrome.tabs.remove(created.id); } catch {}
+          try { await removeTabUnlessLocalhost(created.id); } catch {}
           continue;
         }
         await chrome.storage.local.set({ [CHANNEL_ACTIVE_KEY]: { ...job, tabId: created.id, startedAt: Date.now() } });
         latest = await chrome.storage.local.get(CHANNEL_ACTIVE_KEY);
         if (latest[CHANNEL_ACTIVE_KEY]?.captureId !== job.captureId) {
-          try { await chrome.tabs.remove(created.id); } catch {}
+          try { await removeTabUnlessLocalhost(created.id); } catch {}
           continue;
         }
         await channelCaptureState(job.captureId, 'opening', 'opening', 'Opening this section in a background YouTube tab.');
@@ -959,8 +2311,8 @@ chrome.tabs.onRemoved.addListener(tabId => {
     }
     const metadataCapture = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.tabId === tabId);
     if (metadataCapture) {
-      await removeMetadataCapture(metadataCapture.videoId, tabId);
-      await reportMetadataCaptureFailure(metadataCapture.videoId, 'The extension capture tab closed before metadata arrived.');
+      await removeMetadataCapture(metadataCapture.videoId, tabId, metadataCapture.captureId || '');
+      await reportMetadataCaptureFailure(metadataCapture, 'The extension capture tab closed before metadata arrived.');
       if (extensionMode === 'online') setTimeout(() => pollMetadataCaptureQueue(), 1500);
     }
     const active = stored[CHANNEL_ACTIVE_KEY];
@@ -1037,6 +2389,10 @@ async function reloadYourTubeTabsAfterExtensionUpdate() {
 
 chrome.runtime.onInstalled.addListener(details => {
   drainRetryQueue();
+  chrome.storage.local.get(AUTO_ACQUISITION_ENABLED_KEY).then(async stored => {
+    if (stored[AUTO_ACQUISITION_ENABLED_KEY] !== true) return;
+    void runAutomaticAcquisition(details.reason === 'update' ? 'extension-update' : 'extension-installed');
+  }).catch(() => {});
   if (details.reason === 'update') {
     // Start this immediately: stale page bridges can error as soon as Chrome
     // invalidates the previous extension context.
@@ -1068,11 +2424,20 @@ chrome.runtime.onInstalled.addListener(details => {
 chrome.runtime.onStartup.addListener(() => {
   drainRetryQueue();
   launchNextChannelCapture();
+  chrome.storage.local.get(AUTO_ACQUISITION_ENABLED_KEY).then(async stored => {
+    if (stored[AUTO_ACQUISITION_ENABLED_KEY] !== true) return;
+    void runAutomaticAcquisition('browser-startup');
+  }).catch(() => {});
 });
 chrome.alarms.create(MODE_ALARM, { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === MODE_ALARM) refreshMode(); });
 chrome.alarms.create(METADATA_CAPTURE_ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === METADATA_CAPTURE_ALARM) pollMetadataCaptureQueue(); });
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === AUTO_ACQUISITION_ALARM) void runAutomaticAcquisition('scheduler-timer'); });
+chrome.storage.local.get(AUTO_ACQUISITION_ENABLED_KEY).then(async stored => {
+  if (stored[AUTO_ACQUISITION_ENABLED_KEY] !== true) return;
+  void runAutomaticAcquisition('worker-start');
+}).catch(() => {});
 refreshMode().then(() => pollMetadataCaptureQueue());
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url && changeInfo.status !== 'complete') return;
@@ -1080,7 +2445,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const active = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.tabId === tabId);
     if (!active?.videoId) return;
     const currentUrl = tab.url || tab.pendingUrl || '';
-    if (isMetadataCaptureWatchUrl(currentUrl, active.videoId)) {
+    if (isMetadataCaptureWatchUrl(currentUrl, active)) {
       if (active.challenge || active.redirected) {
         delete active.challenge;
         delete active.challengeMessage;
@@ -1088,7 +2453,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         delete active.redirectedUrl;
         await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
       }
-      if (changeInfo.status === 'complete' && !active.contentScriptNotified && await startMetadataCaptureInTab(tabId, active.videoId)) {
+      if (changeInfo.status === 'complete' && !active.contentScriptNotified && await startMetadataCaptureInTab(tabId, active)) {
         active.contentScriptNotified = true;
         await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
       }
@@ -1096,7 +2461,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
     if (isMetadataVerificationUrl(currentUrl) && !active.challenge) {
       active.challenge = true;
-      active.challengeMessage = 'Waiting for YouTube verification; this tab is being left open.';
+      active.challengeMessage = 'Waiting for provider verification; this tab is being left open.';
       await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
       await recordExtensionEvent('capture-challenge', active.challengeMessage, active.videoId);
       return;
@@ -1105,12 +2470,44 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       active.redirected = true;
       active.redirectedUrl = currentUrl.slice(0, 300);
       await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
-      await recordExtensionEvent('capture-redirect', 'YouTube changed the capture page URL; keeping the tab open while it settles.', active.videoId);
+      await recordExtensionEvent('capture-redirect', `${active.provider || 'youtube'} changed the capture page URL; keeping the tab open while it settles.`, active.videoId);
     }
   });
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'yourtube:start-filelist-signin') {
+    startFilelistSignin(sender).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open FileList sign-in.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:finish-filelist-signin') {
+    finishFilelistSignin(sender).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not continue FileList sign-in.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:get-auto-acquisition-state') {
+    if (!automaticAcquisitionControlAllowed(sender)) {
+      sendResponse({ ok: false, error: 'Automatic acquisition settings are available from YourTube or the extension panel.' });
+      return;
+    }
+    readAutomaticAcquisitionState().then(state => sendResponse({ ok: true, state }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not read automatic acquisition settings.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:set-auto-acquisition') {
+    if (!automaticAcquisitionControlAllowed(sender)) {
+      sendResponse({ ok: false, error: 'Automatic acquisition can only be controlled from YourTube or the extension panel.' });
+      return;
+    }
+    (async () => {
+      const current = await readAutomaticAcquisitionState();
+      const enabled = typeof message.enabled === 'boolean' ? message.enabled : !current.enabled;
+      return setAutomaticAcquisitionEnabled(enabled);
+    })().then(state => sendResponse({ ok: true, state }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not update automatic acquisition.' }));
+    return true;
+  }
   if (message?.type === 'yourtube:get-share-link') {
     if (!sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/`)) {
       sendResponse({ ok: false, error: 'Share links can only be requested from the YourTube extension panel.' });
@@ -1198,6 +2595,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(error => sendResponse({ ok: false, error: error?.message || 'Could not queue this X download.' }));
     return true;
   }
+  if (message?.type === 'yourtube:metadata-capture-failed' && message.provider === 'x') {
+    const captureId = String(message.captureId || '');
+    if (!isXPageSender(sender) || !/^[a-f0-9-]{36}$/i.test(captureId) || sender.tab?.id === undefined) {
+      sendResponse({ ok: false, error: 'Invalid X metadata capture failure report.' });
+      return;
+    }
+    (async () => {
+      const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
+      const capture = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.captureId === captureId && item.provider === 'x' && item.tabId === sender.tab.id);
+      if (!capture) throw new Error('This X metadata capture is no longer active.');
+      const detail = String(message.message || 'X did not render its replies.').replace(/[\r\n]+/g, ' ').slice(0, 400);
+      await reportMetadataCaptureFailure(capture, detail);
+      await recordExtensionEvent('capture-retry', detail, capture.videoId);
+      await removeMetadataCapture(capture.videoId, sender.tab.id, captureId);
+      try { await removeTabUnlessLocalhost(sender.tab.id); } catch {}
+      if (extensionMode === 'online') setTimeout(() => pollMetadataCaptureQueue(), 1500);
+      sendResponse({ ok: true });
+    })().catch(error => sendResponse({ ok: false, error: error?.message || 'X metadata capture could not be rescheduled.' }));
+    return true;
+  }
+  if (message?.type === 'yourtube:capture-x-replies') {
+    captureXReplies(message, sender).then(result => sendResponse({ ok: true, ...result }))
+      .catch(error => {
+        (async () => {
+          const captureId = String(message?.captureId || '');
+          if (captureId && sender.tab?.id !== undefined) {
+            const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
+            const capture = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.captureId === captureId && item.tabId === sender.tab.id);
+            if (capture) {
+              await reportMetadataCaptureFailure(capture, error?.message || 'Could not save X replies.');
+              await removeMetadataCapture(capture.videoId, sender.tab.id, captureId);
+              try { await removeTabUnlessLocalhost(sender.tab.id); } catch {}
+              if (extensionMode === 'online') setTimeout(() => pollMetadataCaptureQueue(), 1500);
+            }
+          }
+          sendResponse({ ok: false, error: error?.message || 'Could not save X replies.' });
+        })().catch(() => sendResponse({ ok: false, error: error?.message || 'Could not save X replies.' }));
+      });
+    return true;
+  }
   if (message?.type === 'yourtube:get-external-download-progress') {
     const id = String(message.videoId || '');
     if (!isXPageSender(sender) || !/^[A-Za-z0-9_-]{11}$/.test(id)) {
@@ -1259,6 +2696,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === 'yourtube:nudge-capture-queue') {
+    if (!isYourTubeAppPageSender(sender) && !isExtensionPageSender(sender)) {
+      sendResponse({ ok: false, error: 'Only the YourTube app or extension popup can start metadata captures.' });
+      return;
+    }
     (async () => {
       await refreshMode();
       if (extensionMode !== 'online') return { ok: false, error: 'Set YourTube Online before starting browser captures.' };
@@ -1344,7 +2785,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: error.message || 'Could not deliver the captured browser metadata.' });
       } finally {
         await removeMetadataCapture(videoId, sender.tab.id);
-        try { await chrome.tabs.remove(sender.tab.id); } catch {}
+        try { await removeTabUnlessLocalhost(sender.tab.id); } catch {}
         setTimeout(() => pollMetadataCaptureQueue(), 1500);
         setTimeout(() => launchNextChannelCapture(), 1800);
       }
@@ -1411,7 +2852,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       await recordExtensionEvent(message.error ? 'category-capture-error' : 'category-capture-completed',
         message.error || `Captured ${Math.max(0, Number(message.completedCount) || 0)} homepage categories.`);
-      await chrome.tabs.remove(sender.tab.id).catch(() => {});
+      await removeTabUnlessLocalhost(sender.tab.id).catch(() => {});
       sendResponse({ ok: true, closed: true });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not finish homepage category capture.' }));
     return true;
@@ -1491,7 +2932,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const active = activeCaptures.find(capture => capture.playlistId === playlistId);
       if (active) {
         await chrome.storage.local.set({ [PLAYLIST_CAPTURE_KEY]: activeCaptures });
-        await Promise.all(staleTabIds.map(tabId => chrome.tabs.remove(tabId).catch(() => {})));
+        await Promise.all(staleTabIds.map(tabId => removeTabUnlessLocalhost(tabId).catch(() => {})));
         sendResponse({ ok: true, existing: true, tabId: active.tabId, requestId: active.requestId });
         return;
       }
@@ -1502,7 +2943,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tab = await chrome.tabs.create({ url: captureUrl.href, active: false });
       activeCaptures.push({ playlistId, requestId: captureId, tabId: tab.id, appTabId: sender.tab.id, startedAt: Date.now() });
       await chrome.storage.local.set({ [PLAYLIST_CAPTURE_KEY]: activeCaptures });
-      await Promise.all(staleTabIds.map(tabId => chrome.tabs.remove(tabId).catch(() => {})));
+      await Promise.all(staleTabIds.map(tabId => removeTabUnlessLocalhost(tabId).catch(() => {})));
       sendResponse({ ok: true, tabId: tab.id, requestId: captureId });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the background YouTube playlist tab.' }));
     return true;
@@ -1534,7 +2975,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }).catch(() => {});
       }
       await chrome.storage.local.set({ [PLAYLIST_CAPTURE_KEY]: activeCaptures.filter(capture => capture.tabId !== senderTabId) });
-      await chrome.tabs.remove(senderTabId).catch(() => {});
+      await removeTabUnlessLocalhost(senderTabId).catch(() => {});
       sendResponse({ ok: true, closed: true });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Playlist capture could not be closed cleanly.' }));
     return true;
@@ -1602,7 +3043,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const stateResponse = await fetch(`http://127.0.0.1:4173/api/search-sessions/${encodeURIComponent(message.searchId)}`);
             const state = stateResponse.ok ? await stateResponse.json() : null;
             if (state?.status === 'displayed') {
-              await chrome.tabs.remove(sender.tab.id);
+              await removeTabUnlessLocalhost(sender.tab.id);
               tabClosed = true;
               displayed = true;
               break;
@@ -1611,7 +3052,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await new Promise(resolve => setTimeout(resolve, 350));
         }
         if (!displayed) {
-          try { await chrome.tabs.remove(sender.tab.id); tabClosed = true; } catch {}
+          try { tabClosed = await removeTabUnlessLocalhost(sender.tab.id); } catch {}
         }
       }
       sendResponse({ ok: true, ...result, tabClosed });
@@ -1654,7 +3095,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await enqueueFailedSync(request, error.message);
         let tabClosed = false;
         if (request.isChannel && request.complete && /^https:\/\/(www\.)?youtube\.com\//.test(sender.url || '') && sender.tab?.id !== undefined) {
-          try { await chrome.tabs.remove(sender.tab.id); tabClosed = true; } catch {}
+          try { tabClosed = await removeTabUnlessLocalhost(sender.tab.id); } catch {}
         }
         sendResponse({ ok: false, queued: true, tabClosed, error: `${error.message}. Saved for automatic retry.` });
       } catch (queueError) {

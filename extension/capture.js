@@ -7,6 +7,7 @@
     { selector: 'yt-lockup-view-model, ytd-rich-item-renderer', kind: 'playlist', allowWatchList: true, requirePlaylistCue: true }
   ];
   let pending = 0;
+  let automaticCaptureActive = false;
   let lastSent = '';
   let lastPlaylistSignature = '';
   const playlistSyncInFlight = new Set();
@@ -14,6 +15,7 @@
   const expandedControls = new WeakSet();
   const observedAvatarImages = new WeakSet();
   const initialSearchUrl = new URL(location.href);
+  const automaticAcquisitionPage = initialSearchUrl.searchParams.get('yourtube_auto_acquire') === '1';
   const playlistCaptureId = /^[a-f0-9-]{36}$/i.test(initialSearchUrl.searchParams.get('yourtube_playlist_capture') || '')
     ? initialSearchUrl.searchParams.get('yourtube_playlist_capture') : '';
   const playlistCapturePlaylistId = initialSearchUrl.searchParams.get('list') || '';
@@ -1617,7 +1619,7 @@
 
   function capture(searchComplete = false) {
     pending = 0;
-    if (extensionContextUnavailable) return;
+    if (extensionContextUnavailable || automaticAcquisitionPage) return;
     cleanupDetachedThumbnailControls();
     if (homepageCategoryCaptureId) {
       startHomepageCategoryScan();
@@ -1706,14 +1708,98 @@
   }
 
   function scheduleCapture() {
-    if (extensionContextUnavailable) return;
+    if (extensionContextUnavailable || automaticCaptureActive || automaticAcquisitionPage) return;
     if (pending) clearTimeout(pending);
     pending = setTimeout(capture, 800);
+  }
+
+  async function runAutomaticHomepageCapture(limit = 50, acquisition = {}) {
+    const startedAt = Date.now();
+    const acquisitionLog = (...details) => console.info(`[YourTube acquisition][YouTube][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}]`, ...details);
+    if (location.pathname !== '/' || trackedSearch() || trackedChannel() || new URL(location.href).searchParams.has('list')) {
+      throw new Error('Automatic YouTube stub capture requires the homepage.');
+    }
+    acquisitionLog('Started.', { url: location.href, readyState: document.readyState, limit });
+    automaticCaptureActive = true;
+    if (pending) clearTimeout(pending);
+    pending = 0;
+    try {
+      expandMoreControls();
+      const videosById = new Map();
+      let previousCount = 0;
+      let quietBottomRounds = 0;
+      let rounds = 0;
+      for (let round = 0; round < 40; round += 1) {
+        rounds = round + 1;
+        for (const card of document.querySelectorAll(cardSelector)) {
+          const video = readCard(card);
+          if (video && !videosById.has(video.id)) videosById.set(video.id, video);
+        }
+        if (videosById.size >= limit) break;
+        const countChanged = videosById.size !== previousCount;
+        previousCount = videosById.size;
+        const root = document.scrollingElement || document.documentElement;
+        const currentY = window.scrollY || root.scrollTop || 0;
+        const maxScrollY = Math.max(0, root.scrollHeight - window.innerHeight);
+        const atBottom = currentY >= maxScrollY - 100;
+        if (atBottom) {
+          quietBottomRounds = countChanged ? 0 : quietBottomRounds + 1;
+          if (quietBottomRounds >= 3) break;
+          await wait(1200);
+          continue;
+        }
+        quietBottomRounds = 0;
+        const nextY = Math.min(maxScrollY, currentY + Math.max(600, Math.floor(window.innerHeight * 0.8)));
+        if (nextY <= currentY) { await wait(1200); continue; }
+        window.scrollTo({ top: nextY, behavior: 'instant' });
+        await wait(1100);
+      }
+      const videos = [...videosById.values()].slice(0, limit).map((video, position) => ({ ...video, position }));
+      acquisitionLog('Page scan finished.', {
+        rounds,
+        found: videosById.size,
+        selected: videos.length,
+        ids: videos.map(video => video.id),
+        scrollY: window.scrollY,
+        scrollHeight: (document.scrollingElement || document.documentElement).scrollHeight
+      });
+      if (videos.length) {
+        const result = await new Promise((resolve, reject) => {
+          sendRuntimeMessage({
+            type: 'yourtube:sync', videos, subscriptions: [], provisionCategory: 'homepage',
+            sourceContext: captureSourceContext(), extensionVersion: chrome.runtime.getManifest().version
+          }, (response, error) => error ? reject(error) : resolve(response || {}));
+        });
+        if (!result?.ok) {
+          acquisitionLog('Server rejected the stub sync.', result);
+          throw new Error(result?.error || 'YourTube did not save the collected YouTube stubs.');
+        }
+        acquisitionLog('Stub sync completed.', result);
+      } else {
+        acquisitionLog('No eligible video cards were found on the YouTube homepage.');
+      }
+      const result = { ok: true, count: videos.length, message: 'homepage stubs saved; media was not downloaded' };
+      acquisitionLog('Finished.', { ...result, elapsedMs: Date.now() - startedAt });
+      return result;
+    } catch (error) {
+      acquisitionLog('Failed.', { message: error?.message || String(error), elapsedMs: Date.now() - startedAt });
+      throw error;
+    } finally {
+      automaticCaptureActive = false;
+    }
   }
 
   const messageRuntime = extensionRuntime();
   if (messageRuntime?.onMessage && typeof messageRuntime.onMessage.addListener === 'function') {
     messageRuntime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === 'yourtube:auto-acquire' && message.provider === 'youtube') {
+      runAutomaticHomepageCapture(Math.max(1, Math.min(100, Number(message.limit) || 50)), {
+        runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId
+      })
+        .then(sendResponse)
+        .catch(error => sendResponse({ ok: false, error: error?.message || 'YouTube stub capture failed.' }));
+      return true;
+    }
     if (message?.type === 'yourtube:start-metadata-capture') {
       const videoId = String(message.videoId || '');
       if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || location.pathname !== '/watch' || new URLSearchParams(location.search).get('v') !== videoId) {
@@ -1848,9 +1934,9 @@
       updateActiveThumbnailControls();
     });
   }, true);
-  refreshLocalAvailability(true);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshLocalAvailability(); });
-  setInterval(() => { if (!document.hidden) refreshLocalAvailability(); }, 20_000);
+  if (!automaticAcquisitionPage) refreshLocalAvailability(true);
+  if (!automaticAcquisitionPage) document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshLocalAvailability(); });
+  if (!automaticAcquisitionPage) setInterval(() => { if (!document.hidden) refreshLocalAvailability(); }, 20_000);
   if (homepageCategoryCaptureId) setTimeout(startHomepageCategoryScan, 1200);
   scheduleCapture();
   scheduleMetadataPageCapture();

@@ -72,6 +72,11 @@
           <strong id="local-metadata-count" class="metric-value">—</strong>
           <div id="local-metadata-detail" class="metric-breakdown">Comments and images</div>
         </article>
+        <article class="metric-card">
+          <span class="metric-label">Provider metadata</span>
+          <strong id="provider-metadata-count" class="metric-value">—</strong>
+          <div id="provider-metadata-detail" class="metric-breakdown">Replies and source details</div>
+        </article>
       </div>
       <div id="offline-note" class="notice hidden"></div>
       <div id="worker-note" class="notice hidden"></div>
@@ -85,21 +90,23 @@
         <div class="browser-capture-controls">
           <button id="capture-toggle" class="capture-control-button" type="button" disabled>Pause</button>
           <label class="capture-limit-label" for="capture-limit">Tabs
-            <select id="capture-limit" aria-label="Maximum simultaneous video length capture tabs" disabled>
+            <select id="capture-limit" aria-label="Maximum simultaneous metadata capture tabs" disabled>
               <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
             </select>
           </label>
         </div>
       </div>
       <div class="browser-work-meta">
-        <div id="capture-control-note" class="capture-control-note">Controls for new video-length capture tabs</div>
+        <div id="capture-control-note" class="capture-control-note">Controls for new browser metadata capture tabs</div>
         <span id="channel-summary" class="section-meta"></span>
       </div>
       <div id="capture-list" class="item-list"><div class="empty-state">No browser captures are active.</div></div>
     </section>
 
     <section class="section-block compact-section">
-      <div class="section-heading"><div><div class="eyebrow">MEDIA ACQUISITION</div><h2>Download attempts</h2></div><span id="media-queue-summary" class="section-meta"></span></div>
+      <div class="section-heading"><div><div class="eyebrow">MEDIA ACQUISITION</div><h2>Download attempts</h2></div><div class="media-acquisition-actions"><span id="media-queue-summary" class="section-meta"></span><button id="auto-acquisition-toggle" class="auto-acquisition-toggle" type="button" role="switch" aria-checked="false" aria-label="Automatic source acquisition" title="Toggle automatic source acquisition" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2M20.5 12h-2M12 20.5v-2M3.5 12h2M17.9 6.1l-1.4 1.4"/></svg></button></div></div>
+      <div id="auto-acquisition-status" class="capture-control-note">Automatic source discovery is off.</div>
+      <div id="auto-acquisition-schedule" class="capture-control-note auto-acquisition-schedule" aria-live="polite"></div>
       <div id="media-items" class="item-list"><div class="empty-state">Checking local download attempts…</div></div>
     </section>
 

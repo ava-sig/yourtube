@@ -20,8 +20,10 @@
   const videoPageUrl = value => {
     try {
       const url = new URL(String(value || ''), location.href);
-      return url.protocol === 'https:' && yahooHost(url.hostname) && /^\/videos?\/.+\d(?:-[a-z]+)?\.html$/i.test(url.pathname)
-        ? url.href : '';
+      if (url.protocol !== 'https:' || !yahooHost(url.hostname) || !/^\/videos?\/.+\d(?:-[a-z]+)?\.html$/i.test(url.pathname)) return '';
+      // Yahoo's format=embed page is not a durable source URL for yt-dlp.
+      if (url.searchParams.get('format')?.toLowerCase() === 'embed') url.searchParams.delete('format');
+      return url.href;
     } catch { return ''; }
   };
 
@@ -52,20 +54,6 @@
     } catch { return ''; }
   }
 
-  function yahooStreamUrl(sourceId) {
-    if (!yahooUuid.test(String(sourceId || ''))) return '';
-    return `https://video.media.yql.yahoo.com/v1/video/sapi/hlsstreams/${sourceId}.m3u8?site=finance&region=US&lang=en-US&devtype=desktop`;
-  }
-
-  function usableYahooStreamUrl(value, sourceId) {
-    try {
-      const url = new URL(String(value || ''));
-      if (url.protocol === 'https:' && url.hostname === 'video.media.yql.yahoo.com'
-        && url.pathname.toLowerCase() === `/v1/video/sapi/hlsstreams/${sourceId}.m3u8`.toLowerCase()) return url.href;
-    } catch {}
-    return yahooStreamUrl(sourceId);
-  }
-
   function publicationDetails(input) {
     const publishingText = cleanText(input, 200);
     const parts = publishingText.split(/\s+[•·]\s+/);
@@ -91,10 +79,6 @@
         .map(value => typeof value === 'string' ? value : value?.url || '')
         .map(videoPageUrl).find(Boolean) || '';
       const rawContentUrl = typeof object.contentUrl === 'string' ? object.contentUrl : '';
-      const contentId = (() => {
-        try { return new URL(rawContentUrl, location.href).pathname.match(/\/hlsstreams\/([\da-f-]{36})\.m3u8$/i)?.[1] || ''; }
-        catch { return ''; }
-      })();
       const sourceId = sourceIdFor(object, candidateUrl || location.href, rawContentUrl);
       const articleSource = !candidateUrl && isYahooArticleUrl(location.href) && yahooUuid.test(sourceId);
       const sourceUrl = candidateUrl || (articleSource ? location.href : '');
@@ -111,7 +95,6 @@
         provider: 'yahoo',
         sourceId,
         sourceUrl,
-        contentUrl: usableYahooStreamUrl(rawContentUrl, contentId || sourceId),
         title: cleanText(object.name || '', 500),
         description: cleanText(object.description || '', 5000),
         authorName: cleanText(author, 200) || 'Yahoo Finance',
@@ -169,7 +152,7 @@
       if (capturesById.has(sourceId)) continue;
       capturesById.set(sourceId, {
         provider: 'yahoo', sourceId, sourceUrl: location.href,
-        contentUrl: yahooStreamUrl(sourceId), title: title.replace(/\s*[|–—-]\s*Yahoo Finance.*$/i, '') || `Yahoo video · ${sourceId}`,
+        title: title.replace(/\s*[|–—-]\s*Yahoo Finance.*$/i, '') || `Yahoo video · ${sourceId}`,
         description: '', authorName: 'Yahoo Finance', publishedAge: '', thumbnail,
         durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.floor(durationSeconds) : 0,
         uploadDate: ''
@@ -179,42 +162,41 @@
   }
 
   function readRelatedCaptures() {
-    const cards = new Set(document.querySelectorAll(
-      '.related-video [data-testid="storyitem"], .main.yf-1vf9xy [data-testid="storyitem"]'
-    ));
-    const catalogRoot = /^\/videos\/?$/i.test(location.pathname)
-      ? document.querySelector('.main.yf-1vf9xy') || document.querySelector('.main') || document.querySelector('main')
+    const isCatalogue = /^\/videos(?:\/latest)?\/?$/i.test(location.pathname);
+    const catalogRoot = isCatalogue
+      ? document.querySelector('.main.yf-1vf9xy') || document.querySelector('.main') || document.querySelector('main') || document.body
       : null;
     const links = new Set(document.querySelectorAll('.related-video a[href*="/video/"], .related-video a[href*="/videos/"]'));
     for (const link of catalogRoot?.querySelectorAll('a[href*="/video/"], a[href*="/videos/"]') || []) links.add(link);
+    const targetsByUrl = new Map();
     for (const link of links) {
-      cards.add(link.closest('[data-testid="storyitem"]') || link);
+      const sourceUrl = videoPageUrl(link.href);
+      if (!sourceUrl) continue;
+      const target = collectionCardForLink(link, sourceUrl);
+      const previous = targetsByUrl.get(sourceUrl);
+      const hasImage = Boolean(target.player.querySelector('img, picture'));
+      if (!previous || (!previous.hasImage && hasImage)) targetsByUrl.set(sourceUrl, { ...target, sourceUrl, hasImage });
     }
-    return [...cards].flatMap(card => {
-      const thumbnailLink = card.matches?.('a[href*="/video/"], a[href*="/videos/"]') ? card
-        : [...card.querySelectorAll('a[href*="/video/"], a[href*="/videos/"]')].find(link => link.classList.contains('thumb') || link.querySelector('img'));
-      if (!thumbnailLink) return [];
-      const sourceUrl = videoPageUrl(thumbnailLink.href);
-      if (!sourceUrl) return [];
+    return [...targetsByUrl.values()].flatMap(({ card, player, sourceUrl }) => {
       let cardMetadata = {};
-      let metadataNode = thumbnailLink;
-      for (let depth = 0; metadataNode && depth < 4 && !cardMetadata.yDestinationContentUUID; depth += 1, metadataNode = metadataNode.parentElement) {
+      let metadataNode = player;
+      for (let depth = 0; metadataNode && depth < 5 && !cardMetadata.yDestinationContentUUID; depth += 1, metadataNode = metadataNode.parentElement) {
         try { cardMetadata = JSON.parse(metadataNode.getAttribute('data-yga') || '{}'); } catch { cardMetadata = {}; }
       }
       const sourceId = String(cardMetadata.yDestinationContentUUID || sourceIdFor({}, sourceUrl) || '').trim();
       if (!/^[A-Za-z0-9_-]{8,200}$/.test(sourceId)) return [];
-      const image = thumbnailLink.querySelector('img');
-      const title = cleanText(thumbnailLink.getAttribute('title') || thumbnailLink.getAttribute('aria-label')
-        || image?.alt || card.querySelector('h3')?.textContent || '', 500);
-      const durationLabel = cleanText(card.querySelector('.play-icon')?.textContent || '', 30);
+      const image = player.querySelector('img') || card.querySelector('img');
+      const titleNode = card.querySelector('h1, h2, h3, h4, [data-testid*="title"]');
+      const title = cleanText(titleNode?.textContent || player.getAttribute('title') || player.getAttribute('aria-label')
+        || image?.alt || player.textContent || '', 500);
+      const durationLabel = cleanText(card.querySelector('.play-icon, [class*="duration"], [data-testid*="duration"]')?.textContent
+        || card.textContent.match(/\b(?:\d{1,2}:)?\d{1,2}:\d{2}\b/)?.[0] || '', 30);
       const durationSeconds = parseDuration(durationLabel) || parseClockDuration(durationLabel);
-      const { publisher, publishedAge } = publicationDetails(card.querySelector('.publishing')?.textContent || '');
-      const contentUrl = yahooStreamUrl(sourceId);
+      const { publisher, publishedAge } = publicationDetails(card.querySelector('.publishing, [class*="publishing"], [data-testid*="publish"]')?.textContent || '');
       return [{
-        player: thumbnailLink,
+        player,
         capture: {
           provider: 'yahoo', sourceId, sourceUrl,
-          contentUrl,
           title,
           description: '',
           authorName: publisher || 'Yahoo Finance',
@@ -279,15 +261,12 @@
         || card.textContent.match(/\b(?:\d{1,2}:)?\d{1,2}:\d{2}\b/)?.[0] || '', 30);
       const publicationNode = card.querySelector('.publishing, [class*="publishing"], [data-testid*="publish"]');
       const { publisher, publishedAge } = publicationDetails(publicationNode?.textContent || '');
-      const metadataStream = baseCapture.contentUrl || '';
-
       return {
         player,
         capture: {
           provider: 'yahoo',
           sourceId,
           sourceUrl,
-          contentUrl: usableYahooStreamUrl(metadataStream, sourceId),
           title: baseCapture.title || title,
           description: baseCapture.description || '',
           authorName: baseCapture.authorName || publisher || 'Yahoo Finance',
@@ -575,6 +554,178 @@
     if (scanTimer) return;
     scanTimer = setTimeout(scan, 350);
   }
+
+  const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+  function yahooCatalogueSignals() {
+    const root = document.querySelector('.main.yf-1vf9xy') || document.querySelector('.main') || document.querySelector('main');
+    const links = [...document.querySelectorAll('a[href*="/video/"], a[href*="/videos/"]')]
+      .filter(link => videoPageUrl(link.href));
+    return {
+      rootFound: Boolean(root),
+      rootTextLength: cleanText(root?.innerText || '', 5000).length,
+      videoLinks: links.length,
+      jsonLdVideos: readCaptures().length,
+      cardCaptures: readRelatedCaptures().length,
+      readyState: document.readyState
+    };
+  }
+
+  async function runAutomaticYahooAcquisition(limit = 10, acquisition = {}) {
+    const startedAt = Date.now();
+    const acquisitionLog = (...details) => console.info(`[YourTube acquisition][Yahoo Finance][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}]`, ...details);
+    if (location.hostname !== 'finance.yahoo.com' || !/^\/videos(?:\/latest)?\/?$/i.test(location.pathname)) {
+      throw new Error('Automatic Yahoo acquisition must run on the Yahoo Finance video catalogue or Latest page.');
+    }
+    acquisitionLog('Started.', { url: location.href, readyState: document.readyState, limit });
+    const capturesById = new Map();
+    const scanTarget = Math.min(50, Math.max(limit, limit * 5));
+    // tabs.onUpdated(status=complete) means the document loaded; Yahoo's
+    // catalogue is hydrated later by its client renderer. Keep the tab alive
+    // until the video rail appears or the hydration window has genuinely run.
+    let previousHydrationSignature = '';
+    let stableHydrationRounds = 0;
+    let hydrationSignals = yahooCatalogueSignals();
+    for (let round = 0; round < 36; round += 1) {
+      const signature = JSON.stringify(hydrationSignals);
+      stableHydrationRounds = signature === previousHydrationSignature ? stableHydrationRounds + 1 : 0;
+      previousHydrationSignature = signature;
+      if ((hydrationSignals.cardCaptures || hydrationSignals.jsonLdVideos) && stableHydrationRounds >= 2) break;
+      if (round < 35) {
+        await wait(500);
+        hydrationSignals = yahooCatalogueSignals();
+        if ((round + 1) % 6 === 0) {
+          acquisitionLog('Still waiting for Yahoo catalogue hydration.', {
+            elapsedMs: Date.now() - startedAt, round: round + 1, ...hydrationSignals
+          });
+        }
+      }
+    }
+    acquisitionLog('Catalogue hydration check finished.', hydrationSignals);
+
+    let previousSignature = '';
+    let quietBottomRounds = 0;
+    const scanStartedAt = Date.now();
+    for (let round = 0; round < 30; round += 1) {
+      const jsonLdCaptures = readCaptures();
+      const domCaptures = readRelatedCaptures();
+      for (const capture of jsonLdCaptures) {
+        if (capture?.sourceId && !capturesById.has(capture.sourceId)) capturesById.set(capture.sourceId, capture);
+      }
+      for (const item of domCaptures) {
+        const capture = item?.capture;
+        if (capture?.sourceId && !capturesById.has(capture.sourceId)) capturesById.set(capture.sourceId, capture);
+      }
+      if (capturesById.size >= scanTarget) break;
+      if ((round + 1) % 5 === 0) {
+        acquisitionLog('Catalogue scan progress.', {
+          round: round + 1, found: capturesById.size, target: scanTarget,
+          domCards: domCaptures.length, jsonLdVideos: jsonLdCaptures.length,
+          scrollY: window.scrollY, scrollHeight: (document.scrollingElement || document.documentElement).scrollHeight
+        });
+      }
+      const scanSignature = JSON.stringify({
+        captures: capturesById.size,
+        cards: domCaptures.length,
+        jsonLd: jsonLdCaptures.length,
+        links: yahooCatalogueSignals().videoLinks,
+        height: (document.scrollingElement || document.documentElement).scrollHeight
+      });
+      const pageChanged = scanSignature !== previousSignature;
+      previousSignature = scanSignature;
+      const root = document.scrollingElement || document.documentElement;
+      const currentY = window.scrollY || root.scrollTop || 0;
+      const maxScrollY = Math.max(0, root.scrollHeight - window.innerHeight);
+      const atBottom = currentY >= maxScrollY - 100;
+      if (atBottom) {
+        quietBottomRounds = pageChanged ? 0 : quietBottomRounds + 1;
+        if (quietBottomRounds >= 4 && Date.now() - scanStartedAt >= 8_000) break;
+        await wait(1200);
+        continue;
+      }
+      quietBottomRounds = 0;
+      const nextY = Math.min(maxScrollY, currentY + Math.max(600, Math.floor(window.innerHeight * 0.82)));
+      if (nextY <= currentY) { await wait(1200); continue; }
+      window.scrollTo({ top: nextY, behavior: 'instant' });
+      await wait(1100);
+    }
+
+    const candidates = [...capturesById.values()].slice(0, scanTarget);
+    acquisitionLog('Page scan finished.', {
+      jsonLdVideos: readCaptures().length,
+      domCards: readRelatedCaptures().length,
+      found: capturesById.size,
+      candidates: candidates.length,
+      limit,
+      hydrationSignals,
+      ids: candidates.map(capture => capture.sourceId),
+      scrollY: window.scrollY,
+      scrollHeight: (document.scrollingElement || document.documentElement).scrollHeight
+    });
+    if (!candidates.length) {
+      const pageState = { title: document.title, bodyText: cleanText(document.body?.innerText || '', 500), readyState: document.readyState };
+      acquisitionLog('No video cards recognized.', pageState);
+      return { ok: false, error: 'Yahoo Finance opened, but no video cards were recognized on its video catalogue. Check this tab for a consent, sign-in, or changed-layout screen.' };
+    }
+    let acquired = 0;
+    let updated = 0;
+    let alreadyKnown = 0;
+    let processed = 0;
+    const issues = [];
+    for (const capture of candidates) {
+      // The top cards can all be previously captured (the Live feed is often
+      // pinned there). Keep checking the bounded candidate window until this
+      // run has actually saved `limit` new stubs, rather than spending the
+      // entire quota on duplicates and starving newer cards farther down.
+      if (acquired >= limit) break;
+      processed += 1;
+      try {
+        acquisitionLog('Submitting metadata-only capture.', { sourceId: capture.sourceId, sourceUrl: capture.sourceUrl });
+        const result = await sendRuntimeMessage({ type: 'yourtube:queue-yahoo-media', capture: { ...capture, metadataOnly: true } });
+        if (!result?.ok) throw new Error(result?.error || 'YourTube did not save the Yahoo stub.');
+        if (result.duplicate) {
+          alreadyKnown += 1;
+          acquisitionLog('Already saved; skipped.', { sourceId: capture.sourceId });
+        } else if (result.updated) {
+          updated += 1;
+          acquisitionLog('Existing capture enriched.', { sourceId: capture.sourceId });
+        } else {
+          acquired += 1;
+          acquisitionLog('New capture saved.', { sourceId: capture.sourceId, localId: result.id || '' });
+        }
+      } catch (error) {
+        const message = String(error?.message || error).slice(0, 180);
+        issues.push(message);
+        acquisitionLog('Capture failed.', { sourceId: capture.sourceId, message });
+      }
+    }
+    const notes = [];
+    if (alreadyKnown) notes.push(`${alreadyKnown} already-saved video${alreadyKnown === 1 ? '' : 's'} skipped`);
+    if (updated) notes.push(`${updated} saved video${updated === 1 ? '' : 's'} enriched`);
+    if (issues.length) notes.push(`${issues.length} item(s) could not be saved${issues[0] ? ` · ${issues[0]}` : ''}`);
+    if (!notes.length) notes.push('metadata-only; no media was downloaded');
+    const savedOrKnown = acquired + updated + alreadyKnown;
+    const result = {
+      ok: savedOrKnown > 0,
+      count: acquired,
+      message: notes.join(' · '),
+      error: savedOrKnown > 0 ? '' : (issues[0] || 'Yahoo video cards were found, but none could be saved to YourTube.')
+    };
+    acquisitionLog('Finished.', { ...result, processed, updated, alreadyKnown, errors: issues.length, elapsedMs: Date.now() - startedAt });
+    return result;
+  }
+
+  try {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type !== 'yourtube:auto-acquire' || message.provider !== 'yahoo') return;
+      runAutomaticYahooAcquisition(Math.max(1, Math.min(10, Number(message.limit) || 10)), {
+        runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId
+      })
+        .then(sendResponse)
+        .catch(error => sendResponse({ ok: false, error: error?.message || 'Automatic Yahoo acquisition failed.' }));
+      return true;
+    });
+  } catch {}
 
   const observer = new MutationObserver(scheduleScan);
   observer.observe(document.documentElement, { childList: true, subtree: true });

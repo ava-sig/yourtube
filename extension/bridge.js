@@ -1,5 +1,9 @@
 (() => {
-  if (!['localhost', '127.0.0.1'].includes(location.hostname) || location.port !== '4173') return;
+  if (location.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(location.hostname)) return;
+  // FileList sign-in is the one bridge flow that also works when YourTube is
+  // exposed on a custom local port (for example Docker's localhost:4174).
+  // Keep all other extension traffic on the established 4173 endpoint.
+  const filelistOnlyBridge = location.port !== '4173';
 
   const isInvalidatedContext = error => /extension context (?:was )?invalidated/i.test(String(error?.message || error || ''));
   const postToPage = message => {
@@ -25,6 +29,7 @@
       const runtime = chrome?.runtime;
       if (!runtime?.id) {
         contextInvalidated = true;
+        notify(null, new Error('YourTube extension is unavailable. Reload the extension and refresh this page.'));
         return;
       }
       runtime.sendMessage(message, response => {
@@ -52,14 +57,45 @@
     }
   };
 
-  sendToExtension({ type: 'yourtube:get-mode' }, result => {
-    if (result?.mode) postToPage({ type: 'yourtube:mode-state', mode: result.mode });
-  });
+  if (!filelistOnlyBridge) {
+    sendToExtension({ type: 'yourtube:get-mode' }, result => {
+      if (result?.mode) postToPage({ type: 'yourtube:mode-state', mode: result.mode });
+    });
+  }
   window.addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin) return;
     const message = event.data;
+    if (filelistOnlyBridge && message?.type !== 'yourtube:filelist-signin') return;
     if (message?.type === 'yourtube:mode-change' && ['online', 'offline', 'preparing'].includes(message.mode)) {
       sendToExtension({ type: 'yourtube:set-mode-state', mode: message.mode });
+      return;
+    }
+    if (message?.type === 'yourtube:poll-metadata-capture') {
+      sendToExtension({ type: 'yourtube:nudge-capture-queue' });
+      return;
+    }
+    if (message?.type === 'yourtube:get-auto-acquisition-state') {
+      sendToExtension({ type: 'yourtube:get-auto-acquisition-state' }, (result, error) => {
+        postToPage({ type: 'yourtube:auto-acquisition-state', state: result?.state || null, error: result?.error || error?.message || '' });
+      });
+      return;
+    }
+    if (message?.type === 'yourtube:set-auto-acquisition') {
+      sendToExtension({ type: 'yourtube:set-auto-acquisition', enabled: message.enabled === true }, (result, error) => {
+        postToPage({ type: 'yourtube:auto-acquisition-state', state: result?.state || null, error: result?.error || error?.message || '' });
+      });
+      return;
+    }
+    if (message?.type === 'yourtube:filelist-signin') {
+      sendToExtension({ type: 'yourtube:start-filelist-signin' }, (result, error) => {
+        if (!result?.existingTab) {
+          postToPage({
+            type: 'yourtube:filelist-signin-state',
+            state: result?.state || (result?.ok ? 'opened' : 'error'),
+            error: result?.error || error?.message || ''
+          });
+        }
+      });
       return;
     }
     if (message?.type === 'yourtube:collect-search') {
@@ -106,6 +142,15 @@
   try {
     chrome.runtime.onMessage.addListener(message => {
       if (contextInvalidated) return;
+      if (filelistOnlyBridge && message?.type !== 'yourtube:filelist-signin-state') return;
+      if (message?.type === 'yourtube:auto-acquisition-state') {
+        postToPage({ type: 'yourtube:auto-acquisition-state', state: message.state || null, error: message.error || '' });
+        return;
+      }
+      if (message?.type === 'yourtube:filelist-signin-state') {
+        postToPage(message);
+        return;
+      }
       if (message?.type !== 'yourtube:playlist-capture-finished') return;
       postToPage(message);
     });
