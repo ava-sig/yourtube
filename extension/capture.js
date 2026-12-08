@@ -451,8 +451,7 @@
 
   function installThumbnailControl(card, video) {
     if (!video) return;
-    const anchor = [...card.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"]')]
-      .find(item => videoIdFrom(item.href) === video.id);
+    const anchor = videoAnchorFor(card, video.id);
     if (!anchor) return;
     // A page-level overlay stays above YouTube's inline preview renderer and
     // does not replace the pointer target that triggers preview playback.
@@ -495,7 +494,8 @@
       <style>
         :host { position:fixed; inset:auto; z-index:2147483647; display:block; pointer-events:none; }
         .control { position:absolute; top:50%; left:50%; width:40%; aspect-ratio:1; padding:0; border:0; border-radius:50%; transform:translate(-50%,-50%) scale(.88); opacity:0; pointer-events:none; display:grid; place-items:center; color:#fff; background:rgba(18,18,18,.84); box-shadow:0 2px 12px rgba(0,0,0,.35); cursor:pointer; transition:opacity .14s ease, transform .14s ease, background .14s ease; }
-        .control[data-state="queued"], .control[data-state="downloading"] { opacity:1; transform:translate(-50%,-50%) scale(1); }
+        .control[data-state="queued"], .control[data-state="downloading"] { opacity:1; transform:translate(-50%,-50%) scale(1); pointer-events:auto; }
+        :host([data-hovered]) .control, .control:focus-visible { pointer-events:auto; }
         :host([data-hovered]) .control, .control:focus-visible { opacity:1; transform:translate(-50%,-50%) scale(1); outline:2px solid rgba(255,255,255,.9); outline-offset:2px; }
         .control[data-state="download"], .control[data-state="error"], .control[data-state="play"] { opacity:0; }
         :host([data-hovered]) .control[data-state="download"], :host([data-hovered]) .control[data-state="error"], :host([data-hovered]) .control[data-state="play"], :host([data-previewing]) .control { opacity:1; transform:translate(-50%,-50%) scale(1); }
@@ -603,6 +603,34 @@
       if (url.pathname.startsWith('/shorts/')) return url.pathname.split('/')[2];
     } catch {}
     return '';
+  }
+
+  function videoAnchorFor(card, expectedId = '') {
+    const candidates = [...card.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"]')]
+      .filter(anchor => {
+        const id = videoIdFrom(anchor.href);
+        if (!id || (expectedId && id !== expectedId)) return false;
+        const style = getComputedStyle(anchor);
+        const rect = anchor.getBoundingClientRect();
+        return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+      });
+    if (!candidates.length) return null;
+
+    // New YouTube lockups can put the title link before the thumbnail link.
+    // Prefer the visible, thumbnail-sized link so the control is placed over
+    // the image instead of the title or an off-screen link.
+    const score = anchor => {
+      const rect = anchor.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      const ratio = rect.width / Math.max(1, rect.height);
+      const thumbnailMarkup = anchor.matches('a#thumbnail, a[id*="thumbnail"], a[class*="content-image"], a[class*="ContentImage"], a[class*="thumbnail"], a[class*="Thumbnail"]') ||
+        Boolean(anchor.querySelector('ytd-thumbnail, yt-thumbnail-view-model, yt-thumbnail, [class*="content-image"], [class*="ContentImage"], [class*="thumbnail"], [class*="Thumbnail"], img'));
+      const thumbnailSize = rect.width >= 160 && rect.height >= 80;
+      const thumbnailShape = ratio >= 1.15 && ratio <= 2.5;
+      return (thumbnailMarkup ? 1_000_000 : 0) + (thumbnailSize ? 100_000 : 0) +
+        (thumbnailShape ? 10_000 : 0) + Math.min(area, 9_999);
+    };
+    return candidates.sort((left, right) => score(right) - score(left))[0];
   }
 
   function playlistIdFrom(link) {
@@ -974,12 +1002,11 @@
   }
 
   function readCard(card) {
-    const anchors = [...card.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"]')];
-    const anchor = anchors.find(item => videoIdFrom(item.href));
+    const anchor = videoAnchorFor(card);
     if (!anchor || isExcluded(card, anchor)) return null;
 
     const id = videoIdFrom(anchor.href);
-    const titleElement = card.querySelector('#video-title, h3, [title]');
+    const titleElement = card.querySelector('.yt-lockup-metadata-view-model__title, .yt-lockup-metadata-view-model-wiz__title, .ytLockupMetadataViewModelTitle, .yt-lockup-view-model__title, #video-title-link, #video-title, h3, [title]');
     const title = text(titleElement) || titleElement?.getAttribute('title') || anchor.getAttribute('aria-label') || '';
     const exclusion = acquisitionExclusion(card);
     if (!id || ((!title || /^watch$/i.test(title.trim())) && !exclusion)) return null;
