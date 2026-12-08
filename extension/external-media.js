@@ -3,6 +3,7 @@
   window.__yourtubeExternalMediaControls = true;
 
   const postStates = new Map();
+  const automaticXAcquisitionTasks = new Map();
   const articleControls = new WeakMap();
   const liveControls = new Set();
   const statusPath = /\/(?:@?[\p{L}\p{N}._-]{1,100}\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?/u;
@@ -32,22 +33,33 @@
     } catch { return ''; }
   };
   const postUrlFrom = article => {
-    const links = [...article.querySelectorAll('a[href*="/status/"]')]
-      .filter(link => link.closest(postContainerSelector) === article);
-    const candidate = links.map(link => {
+    const links = [...article.querySelectorAll('a[href*="/status/"]')];
+    const candidates = links.map(link => {
       let url;
       try { url = new URL(link.href, location.href); } catch { return null; }
       const match = url.pathname.match(statusPath);
       if (!match || !/^https:$/.test(url.protocol) || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)) return null;
-      return { sourceId: match[1], url };
+      return { sourceId: match[1], url, link, hasTime: Boolean(link.querySelector('time')) };
     }).filter(Boolean);
+    // X has used both a tweet div containing an article and an article
+    // containing the tweet div. Prefer links owned by this exact post when
+    // that relationship is available; if the wrapper changed, retain a
+    // timestamped status link instead of dropping the media card entirely.
+    const ownedCandidates = candidates.filter(item => {
+      const tweet = item.link.closest('[data-testid="tweet"]');
+      if (tweet) return tweet === article;
+      const owner = item.link.closest('article[role="article"], article');
+      return owner === article;
+    });
+    const usableCandidates = (ownedCandidates.length ? ownedCandidates : candidates)
+      .sort((left, right) => Number(right.hasTime) - Number(left.hasTime));
     const routeMatch = location.pathname.match(/^\/(?:@?([\p{L}\p{N}._-]{1,100})\/status\/|i\/(?:web\/)?status\/)(\d+)(?:\/video\/\d+)?\/?$/u);
     const primaryVideoPost = routeMatch && postContainers()
       .find(post => post.querySelector(playerSelector));
     const currentStatus = routeMatch && primaryVideoPost === article
       ? { sourceId: routeMatch[2], url: new URL(location.href) }
       : null;
-    const selected = candidate.find(item => item.sourceId === routeMatch?.[2]) || currentStatus || candidate[0] || null;
+    const selected = usableCandidates.find(item => item.sourceId === routeMatch?.[2]) || currentStatus || usableCandidates[0] || null;
     if (!selected) return null;
     const statusUrl = new URL(`https://x.com/i/web/status/${selected.sourceId}`);
     const handle = selected.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1]?.replace(/^@/, '');
@@ -112,6 +124,12 @@
   }
 
   function xPostScanSignals(article) {
+    const statusLinkPaths = [...article.querySelectorAll('a[href*="/status/"]')]
+      .map(link => {
+        try { return new URL(link.href, location.href).pathname; } catch { return ''; }
+      })
+      .filter(value => statusPath.test(value))
+      .slice(0, 6);
     const testIds = [...article.querySelectorAll('[data-testid]')]
       .map(element => element.getAttribute('data-testid') || '')
       .filter(value => /video|amplify/i.test(value))
@@ -132,6 +150,7 @@
       .slice(0, 8);
     return {
       videoElements: article.querySelectorAll('video').length,
+      statusLinkPaths,
       videoTestIds: testIds,
       playControls,
       videoThumbnails,
@@ -762,6 +781,16 @@
     return topics;
   }
 
+  function xFeedScrollTarget() {
+    const firstPost = postContainers()[0];
+    for (let element = firstPost?.parentElement; element && element !== document.body; element = element.parentElement) {
+      const style = getComputedStyle(element);
+      if (/(?:auto|scroll|overlay)/.test(style.overflowY)
+        && element.clientHeight >= 200 && element.scrollHeight > element.clientHeight + 80) return element;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
   async function runAutomaticXAcquisition(limit = 10, acquisitionTopic = '', acquisitionDepth = 0, acquisitionPath = [], acquisition = {}) {
     const startedAt = Date.now();
     const acquisitionLog = (...details) => console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}][acquisition ${acquisition.acquisitionId || 'unassigned'}]`, ...details);
@@ -825,11 +854,15 @@
       // Count newly observed posts too, so text-only results above a video do
       // not make the scan look falsely idle.
       if (stableRounds >= 5 && round >= 12) break;
-      const root = document.scrollingElement || document.documentElement;
-      const currentY = window.scrollY || root.scrollTop || 0;
-      const nextY = Math.min(root.scrollHeight, currentY + Math.max(600, Math.floor(window.innerHeight * 0.82)));
+      const root = xFeedScrollTarget();
+      const isDocumentScroller = root === document.scrollingElement || root === document.documentElement || root === document.body;
+      const currentY = isDocumentScroller ? Math.max(window.scrollY || 0, root.scrollTop || 0) : root.scrollTop;
+      const viewportHeight = isDocumentScroller ? window.innerHeight : root.clientHeight;
+      const maximumY = Math.max(0, root.scrollHeight - viewportHeight);
+      const nextY = Math.min(maximumY, currentY + Math.max(600, Math.floor(viewportHeight * 0.82)));
       if (nextY <= currentY) { await wait(1100); continue; }
-      window.scrollTo({ top: nextY, behavior: 'instant' });
+      if (isDocumentScroller) window.scrollTo({ top: nextY, behavior: 'instant' });
+      else root.scrollTo({ top: nextY, behavior: 'instant' });
       await wait(1100);
     }
 
@@ -856,7 +889,8 @@
       discoveredTopics: discoveredTopics.map(topic => topic.label),
       ids: candidates.map(capture => capture.sourceId),
       scrollY: window.scrollY,
-      scrollHeight: (document.scrollingElement || document.documentElement).scrollHeight
+      feedScrollTop: xFeedScrollTarget().scrollTop || 0,
+      feedScrollHeight: xFeedScrollTarget().scrollHeight
     });
     if (!candidates.length) {
       const error = latestPostCount
@@ -950,13 +984,25 @@
         return true;
       }
       if (message?.type !== 'yourtube:auto-acquire' || message.provider !== 'x') return;
-      runAutomaticXAcquisition(
-        Math.max(1, Math.min(10, Number(message.limit) || 10)),
-        cleanText(message.acquisitionTopic || '', 160),
-        Math.max(0, Math.min(2, Number(message.acquisitionDepth) || 0)),
-        Array.isArray(message.acquisitionPath) ? message.acquisitionPath : [],
-        { runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId }
-      )
+      const requestedId = String(message.acquisitionId || '');
+      const taskKey = /^[a-f0-9-]{36}$/i.test(requestedId)
+        ? requestedId : `${location.href}:${String(message.acquisitionRunId || '')}`;
+      let task = automaticXAcquisitionTasks.get(taskKey);
+      if (!task) {
+        task = runAutomaticXAcquisition(
+          Math.max(1, Math.min(10, Number(message.limit) || 10)),
+          cleanText(message.acquisitionTopic || '', 160),
+          Math.max(0, Math.min(2, Number(message.acquisitionDepth) || 0)),
+          Array.isArray(message.acquisitionPath) ? message.acquisitionPath : [],
+          { runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId }
+        );
+        automaticXAcquisitionTasks.set(taskKey, task);
+        void task.then(
+          () => { if (automaticXAcquisitionTasks.get(taskKey) === task) automaticXAcquisitionTasks.delete(taskKey); },
+          () => { if (automaticXAcquisitionTasks.get(taskKey) === task) automaticXAcquisitionTasks.delete(taskKey); }
+        );
+      }
+      task
         .then(sendResponse)
         .catch(error => sendResponse({ ok: false, error: error?.message || 'Automatic X acquisition failed.' }));
       return true;
