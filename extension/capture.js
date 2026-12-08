@@ -73,6 +73,7 @@
   const sentChannelCards = new Map();
   const thumbnailControlsById = new Map();
   const activeThumbnailControls = new Set();
+  let mainVideoControl = null;
   const thumbnailDownloadPolls = new Set();
   const locallyAvailableVideoIds = new Set();
   const thumbnailPositionTargets = new WeakMap();
@@ -157,11 +158,22 @@
       const { button, icon } = control;
       button.dataset.state = state;
       button.style.setProperty('--progress', String(Math.max(0, Math.min(100, Number(progress) || 0))));
-      button.setAttribute('aria-label', state === 'play' ? 'Play local video' : state === 'error' ? `Download failed; retry. ${detail || 'Unknown error.'}` : state === 'queued' || state === 'downloading' ? `Download ${Math.round(progress || 0)}%` : 'Download video for local playback');
+      const label = state === 'play' ? 'Play local video' : state === 'error' ? `Download failed; retry. ${detail || 'Unknown error.'}` : state === 'queued' || state === 'downloading' ? `Download ${Math.round(progress || 0)}%` : 'Download video for local playback';
+      button.setAttribute('aria-label', label);
+      button.title = label;
       button.setAttribute('aria-busy', state === 'queued' || state === 'downloading' ? 'true' : 'false');
       button.tabIndex = state === 'queued' || state === 'downloading' || control.host.hasAttribute('data-hovered') ? 0 : -1;
       button.dataset.detail = String(detail || '').slice(0, 120);
       icon.innerHTML = state === 'play' ? playIcon : state === 'error' ? errorIcon : downloadIcon;
+      if (control.isMainVideoControl) {
+        const hovered = control.player.matches(':hover') || button.matches(':focus-visible');
+        const busy = state === 'queued' || state === 'downloading';
+        control.host.toggleAttribute('data-hovered', hovered || busy);
+        button.tabIndex = hovered || busy ? 0 : -1;
+        if (busy || hovered) activeThumbnailControls.add(control);
+        else activeThumbnailControls.delete(control);
+        continue;
+      }
       if (thumbnailControlNeedsTracking(control)) activeThumbnailControls.add(control);
       else activeThumbnailControls.delete(control);
     }
@@ -421,6 +433,17 @@
   function updateActiveThumbnailControls(event) {
     for (const control of [...activeThumbnailControls]) {
       const { host, button } = control;
+      if (control.isMainVideoControl) {
+        if (!host.isConnected || !control.player?.isConnected) {
+          activeThumbnailControls.delete(control);
+          continue;
+        }
+        const hovered = control.player.matches(':hover') || button.matches(':focus-visible');
+        host.toggleAttribute('data-hovered', hovered || ['queued', 'downloading'].includes(button.dataset.state));
+        button.tabIndex = hovered || ['queued', 'downloading'].includes(button.dataset.state) ? 0 : -1;
+        if (!hovered && !['queued', 'downloading'].includes(button.dataset.state)) activeThumbnailControls.delete(control);
+        continue;
+      }
       if (!host.isConnected || !host._yourtubeAnchor?.isConnected || !host._yourtubeCard?.isConnected) {
         activeThumbnailControls.delete(control);
         continue;
@@ -442,6 +465,11 @@
   function cleanupDetachedThumbnailControls() {
     for (const [videoId, controls] of [...thumbnailControlsById]) {
       for (const control of [...controls]) {
+        if (control.isMainVideoControl) {
+          if (control.host.isConnected && control.player?.isConnected) continue;
+          removeMainVideoControl();
+          continue;
+        }
         if (control.host.isConnected && control.host._yourtubeAnchor?.isConnected && control.host._yourtubeCard?.isConnected) continue;
         discardThumbnailControl(control.host, control.host._yourtubeCard);
       }
@@ -571,6 +599,100 @@
     document.body.append(host);
     positionThumbnailControl(anchor, overlayRoot, host);
     if (anchor.matches(':hover') || anchor.matches(':focus-visible') || button.matches(':focus-visible')) setThumbnailControlHovered(control, true);
+  }
+
+  function removeMainVideoControl() {
+    if (!mainVideoControl) return;
+    const control = mainVideoControl;
+    const controls = thumbnailControlsById.get(control.video.id);
+    controls?.delete(control);
+    if (controls && !controls.size) thumbnailControlsById.delete(control.video.id);
+    activeThumbnailControls.delete(control);
+    control.player?.removeEventListener('pointerenter', control.onPlayerPointerEnter);
+    control.player?.removeEventListener('pointerleave', control.onPlayerPointerLeave);
+    control.host.remove();
+    mainVideoControl = null;
+  }
+
+  function syncMainVideoControl() {
+    const video = readMainVideo();
+    const player = video && document.querySelector('#movie_player, ytd-player .html5-video-player, ytd-reel-video-renderer .html5-video-player');
+    if (!video || !player) {
+      removeMainVideoControl();
+      return;
+    }
+    if (mainVideoControl && (mainVideoControl.video.id !== video.id || mainVideoControl.player !== player)) {
+      removeMainVideoControl();
+    }
+    if (mainVideoControl) {
+      mainVideoControl.video = video;
+      mainVideoControl.host._yourtubeVideo = video;
+      const state = mainVideoControl.button.dataset.state;
+      if (!['queued', 'downloading', 'error'].includes(state)) {
+        setThumbnailControlState(video.id, locallyAvailableVideoIds.has(video.id) ? 'play' : 'download', locallyAvailableVideoIds.has(video.id) ? 100 : 0);
+      }
+      return;
+    }
+
+    const host = document.createElement('yourtube-player-control');
+    host.dataset.videoId = video.id;
+    host._yourtubeVideo = video;
+    host._yourtubePlayer = player;
+    host.style.cssText = 'position:absolute;top:64px;right:14px;width:48px;height:48px;z-index:2147483647;display:block;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        :host { display:block; pointer-events:none; }
+        .control { position:absolute; inset:0; width:100%; height:100%; padding:0; border:0; border-radius:50%; opacity:0; transform:scale(.88); pointer-events:none; display:grid; place-items:center; color:#fff; background:rgba(18,18,18,.88); box-shadow:0 2px 12px rgba(0,0,0,.4); cursor:pointer; transition:opacity .14s ease, transform .14s ease; }
+        :host([data-hovered]) .control, .control:focus-visible { opacity:1; transform:scale(1); pointer-events:auto; outline:2px solid rgba(255,255,255,.9); outline-offset:2px; }
+        .control[data-state="queued"], .control[data-state="downloading"] { opacity:1; transform:scale(1); pointer-events:auto; }
+        .icon { width:42%; height:42%; display:grid; place-items:center; }
+        .icon svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:2.1; stroke-linecap:round; stroke-linejoin:round; }
+        [data-state="play"] .icon svg { fill:currentColor; stroke:none; }
+        [data-state="error"] .icon { color:#ff6473; }
+        .ring { position:absolute; inset:-4px; width:calc(100% + 8px); height:calc(100% + 8px); transform:rotate(-90deg); transform-origin:50% 50%; overflow:visible; }
+        .ring circle { fill:none; stroke-width:5; }
+        .track { stroke:rgba(255,255,255,.3); }
+        .progress { stroke:#ff3048; stroke-linecap:round; stroke-dasharray:100; stroke-dashoffset:calc(100 - var(--progress, 0)); transition:stroke-dashoffset .28s linear; }
+        [data-state="queued"] .ring { animation:spin 1s linear infinite; }
+        [data-state="queued"] .progress { stroke-dasharray:22 78; }
+        @keyframes spin { from { transform:rotate(0deg); } to { transform:rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .control, .progress { transition:none; animation-duration:3s !important; } }
+      </style>
+      <button class="control" type="button" tabindex="-1" data-state="${locallyAvailableVideoIds.has(video.id) ? 'play' : 'download'}" aria-label="${locallyAvailableVideoIds.has(video.id) ? 'Play local video' : 'Download current video for local playback'}" aria-busy="false">
+        <svg class="ring" viewBox="0 0 100 100" aria-hidden="true"><circle class="track" cx="50" cy="50" r="46"/><circle class="progress" cx="50" cy="50" r="46" pathLength="100"/></svg>
+        <span class="icon">${locallyAvailableVideoIds.has(video.id) ? playIcon : downloadIcon}</span>
+      </button>`;
+    const button = shadow.querySelector('button');
+    const icon = shadow.querySelector('.icon');
+    const control = { host, button, icon, video, player, isMainVideoControl: true };
+    mainVideoControl = control;
+    if (!thumbnailControlsById.has(video.id)) thumbnailControlsById.set(video.id, new Set());
+    thumbnailControlsById.get(video.id).add(control);
+
+    const updatePlayerHover = hovered => {
+      const busy = ['queued', 'downloading'].includes(button.dataset.state);
+      const visible = Boolean(hovered || button.matches(':focus-visible') || busy);
+      host.toggleAttribute('data-hovered', visible);
+      button.tabIndex = visible ? 0 : -1;
+      if (!busy && !visible) activeThumbnailControls.delete(control);
+    };
+    control.onPlayerPointerEnter = () => updatePlayerHover(true);
+    control.onPlayerPointerLeave = () => updatePlayerHover(false);
+    player.addEventListener('pointerenter', control.onPlayerPointerEnter);
+    player.addEventListener('pointerleave', control.onPlayerPointerLeave);
+    button.addEventListener('focus', () => updatePlayerHover(true));
+    button.addEventListener('blur', () => updatePlayerHover(player.matches(':hover')));
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const state = button.dataset.state;
+      if (state === 'play') openLocalThumbnailVideo(video.id);
+      else if (state !== 'queued' && state !== 'downloading') startThumbnailDownload(mainVideoControl?.video || video);
+    });
+    player.append(host);
+    if (locallyAvailableVideoIds.has(video.id)) setThumbnailControlState(video.id, 'play', 100);
+    updatePlayerHover(player.matches(':hover'));
   }
 
   function validChannelKey(value) {
@@ -800,6 +922,67 @@
       thumbnail, avatar, durationSeconds,
       description, viewCount, likeCount, commentCount, channelFollowerCount, tags, ...publication,
       comments: comments.comments, commentsCaptured: comments.commentsCaptured
+    };
+  }
+
+  function readMainVideo() {
+    let pageUrl;
+    try { pageUrl = new URL(location.href); } catch { return null; }
+    let id = '';
+    let kind = 'normal';
+    if (pageUrl.pathname === '/watch') id = pageUrl.searchParams.get('v') || '';
+    else if (pageUrl.pathname.startsWith('/shorts/')) {
+      id = pageUrl.pathname.split('/')[2] || '';
+      kind = 'short';
+    }
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+
+    const player = document.querySelector('#movie_player, ytd-player .html5-video-player, ytd-reel-video-renderer .html5-video-player');
+    if (!player) return null;
+    const media = player.querySelector('video.video-stream, video');
+    const title = text(player.querySelector('.ytp-title-link')) ||
+      text(document.querySelector('ytd-watch-metadata h1, #title h1, h1.ytd-watch-metadata')) ||
+      document.querySelector('meta[property="og:title"]')?.content ||
+      document.querySelector('meta[name="title"]')?.content || '';
+    if (!title) return null;
+
+    const channelLink = player.querySelector('.ytp-title-channel-name[href], .ytp-title-channel-logo[href]') ||
+      document.querySelector('ytd-watch-metadata #owner a[href*="/@"], ytd-watch-metadata #owner a[href*="/channel/"], #owner-text a, #upload-info a[href*="/@"], #upload-info a[href*="/channel/"]');
+    const channel = cleanChannelLabel(text(channelLink) || text(player.querySelector('.ytp-title-channel-name')) ||
+      text(document.querySelector('#owner-text, ytd-video-owner-renderer #channel-name, ytd-watch-metadata #channel-name')) ||
+      document.querySelector('meta[name="author"]')?.content || '');
+    const channelKey = channelKeyFromLink(channelLink?.href);
+    const avatar = imageUrl(document.querySelector('ytd-watch-metadata #owner #avatar img, #owner #avatar img, #upload-info #channel-thumbnail img, ytd-video-owner-renderer #avatar img'));
+    const thumbnail = document.querySelector('meta[property="og:image"]')?.content ||
+      media?.poster || imageUrl(document.querySelector('ytd-watch-metadata #thumbnail img, ytd-player img'));
+    const durationValue = Number(media?.duration);
+    const durationSeconds = Number.isFinite(durationValue) && durationValue > 0
+      ? Math.floor(durationValue)
+      : durationSecondsFromLabel(text(player.querySelector('.ytp-time-duration')));
+    const duration = durationSeconds > 0
+      ? `${Math.floor(durationSeconds / 3600) ? `${Math.floor(durationSeconds / 3600)}:` : ''}${String(Math.floor(durationSeconds / 60) % 60).padStart(durationSeconds >= 3600 ? 2 : 1, '0')}:${String(durationSeconds % 60).padStart(2, '0')}`
+      : '';
+    const published = publicationDetails(document, text(document.querySelector('#info-strings, ytd-watch-info-text, #info-container')));
+    const provenance = captureSourceContext({ channel });
+
+    return {
+      id,
+      url: `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`,
+      title: title.slice(0, 500),
+      channel: channel.slice(0, 200),
+      channelKey,
+      channelUrl: channelKey ? `https://www.youtube.com/${channelKey}` : '',
+      thumbnail,
+      avatar,
+      duration,
+      meta: dedupeLabel(text(document.querySelector('#info-strings, ytd-watch-info-text #info, #info-container'))).slice(0, 200),
+      ...published,
+      kind,
+      section: kind === 'short' ? 'shorts' : 'watch',
+      topic: '',
+      sourceChannelKey: '',
+      sourceTab: '',
+      provenance
     };
   }
 
@@ -1648,6 +1831,7 @@
     pending = 0;
     if (extensionContextUnavailable || automaticAcquisitionPage) return;
     cleanupDetachedThumbnailControls();
+    syncMainVideoControl();
     if (homepageCategoryCaptureId) {
       startHomepageCategoryScan();
       return;
