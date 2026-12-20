@@ -144,16 +144,38 @@ function render(data) {
   autoToggle.title = autoAcquisition.enabled ? 'Pause automatic source acquisition' : 'Start automatic source acquisition';
   autoToggle.disabled = Boolean(data.workerUnavailable);
   $('#auto-acquisition-status').textContent = autoAcquisition.enabled
-    ? `${autoAcquisition.message || 'Automatic discovery is enabled.'} YouTube and both Yahoo Finance video catalogues continue every five minutes; X processes one trending topic every 24 hours, then follows hashtag subtopics found in captured videos. Temporary source tabs close after each capture.`
-    : 'Off · when enabled, YouTube and both Yahoo Finance video catalogues run every five minutes. X processes one of 30 trending topics each day, then follows up to two levels of video hashtags. Temporary source tabs close after each capture.';
+    ? `${autoAcquisition.message || 'Automatic discovery is enabled.'} YouTube and both Yahoo Finance video catalogues continue every five minutes; X scans the current Explore trends each hour. Use Run now for a one-off run without waiting for the timer.`
+    : 'Off · when enabled, YouTube and both Yahoo Finance video catalogues run every five minutes, and X scans the current Explore trends each hour. Use Run now for a one-off run; it does not enable automatic discovery.';
   const acquisitionSchedule = Array.isArray(autoAcquisition.schedule) ? autoAcquisition.schedule : [];
-  $('#auto-acquisition-schedule').textContent = acquisitionSchedule.map(job => {
+  const scheduleContainer = $('#auto-acquisition-schedule');
+  scheduleContainer.replaceChildren();
+  const manualActionsAvailable = data.serverReachable && !data.workerUnavailable && currentMode === 'online' && !autoAcquisition.running;
+  acquisitionSchedule.forEach(job => {
     const dueText = job.status === 'running' ? 'running now' : `next ${timeUntil(job.nextRunAt)}`;
     const idText = job.acquisitionId ? ` · acquisition ${job.acquisitionId.slice(0, 8)}…` : '';
     const runText = job.runId ? ` · run ${job.runId.slice(0, 8)}…` : '';
     const message = job.lastMessage ? ` · ${job.lastMessage}` : '';
-    return `${job.label}: ${job.status} · ${dueText}${idText}${runText}${message}`;
-  }).join('\n');
+    const row = document.createElement('div');
+    row.className = 'acquisition-schedule-row';
+    const copy = document.createElement('div');
+    copy.className = 'acquisition-schedule-copy';
+    const title = document.createElement('strong');
+    title.textContent = `${job.label} · ${job.status} · ${dueText}`;
+    const detail = document.createElement('span');
+    detail.textContent = `${idText}${runText}${message}`.trim() || 'Ready for the next scheduled run.';
+    copy.append(title, detail);
+    const button = document.createElement('button');
+    button.className = 'capture-control-button acquisition-run-button';
+    button.type = 'button';
+    button.dataset.acquisitionJob = job.id;
+    button.textContent = job.status === 'running' ? 'Running' : 'Run now';
+    button.setAttribute('aria-label', `Run ${job.label} now`);
+    button.title = currentMode !== 'online' ? 'Switch YourTube to Online to start an acquisition' : `Start ${job.label} now; this does not change the automatic discovery setting`;
+    button.disabled = !manualActionsAvailable || job.status === 'running';
+    row.append(copy, button);
+    scheduleContainer.append(row);
+  });
+  if (!acquisitionSchedule.length) scheduleContainer.textContent = 'Source schedules are unavailable.';
   $('#capture-control-note').textContent = currentCaptureSettings.paused
     ? `New metadata capture tabs paused · ${data.captures?.length || 0} existing tab${data.captures?.length === 1 ? '' : 's'} continue. Comment expansion continues in the background while you browse.`
     : `Browser metadata captures · up to ${captureLimit} tabs shared by YouTube lookups and provider replies. Comment expansion runs in the background while you browse, up to ${commentLimit} at once; new batches start about once a minute.`;
@@ -469,6 +491,22 @@ $('#auto-acquisition-toggle').addEventListener('click', async () => {
     const result = await sendMessage({ type: 'yourtube:set-auto-acquisition', enabled });
     if (!result.ok) throw new Error(result.error || 'Automatic acquisition could not be updated.');
     setNotice('#action-feedback', '');
+  } catch (error) {
+    setNotice('#action-feedback', error.message);
+  }
+  await refreshDiagnostics();
+});
+$('#auto-acquisition-schedule').addEventListener('click', async event => {
+  const button = event.target.closest('button[data-acquisition-job]');
+  if (!button || button.disabled) return;
+  const jobId = button.dataset.acquisitionJob;
+  const label = button.getAttribute('aria-label')?.replace(/^Run | now$/g, '') || 'source';
+  button.disabled = true;
+  setNotice('#action-feedback', `Starting ${label} now…`);
+  try {
+    const result = await sendMessage({ type: 'yourtube:run-acquisition-job', jobId }, 12_000);
+    if (!result.ok) throw new Error(result.error || 'Could not start this acquisition.');
+    setNotice('#action-feedback', `${label} started. Automatic discovery settings were not changed.`);
   } catch (error) {
     setNotice('#action-feedback', error.message);
   }

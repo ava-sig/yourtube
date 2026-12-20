@@ -1168,11 +1168,13 @@ const initialPlayerRouteUrl = (() => {
               // rebuild the masked video canvas underneath it; the next
               // explicit navigation lays out the updated feed before playback.
               if (!stage.querySelector('.player-shell video[data-yourtube-media-kind="short"]')) refreshShortsMediaBuffer();
-              if (shortsAwaitingFreshItem) {
+              if (shortsAwaitingFreshItem && shortsMode && shortsSource === 'live' && !shortsFeedLoadFailed) {
                 const nextFreshShort = shortsFeedItems.find(isShortUnplayed);
                 if (nextFreshShort) {
                   shortsAwaitingFreshItem = false;
                   navigateToShort(nextFreshShort, 'feed-refresh-selected-fresh-item');
+                } else {
+                  showShortsCaughtUp();
                 }
               }
               const shouldCoordinate = coordinate || shortsFeedCoordinatePending;
@@ -4533,7 +4535,7 @@ const initialPlayerRouteUrl = (() => {
         return steps >= 50;
       }
 
-      function buildCommentThreads(comments) {
+      function buildCommentThreads(comments, { allowMentionRefinement = true, xRootId = '' } = {}) {
         const entries = comments.map((comment, index) => ({
           comment,
           index,
@@ -4554,6 +4556,16 @@ const initialPlayerRouteUrl = (() => {
           const explicitParent = parentId && parentId.toLowerCase() !== 'root' ? byId.get(parentId) : null;
           if (explicitParent && explicitParent !== entry && !wouldCreateCommentCycle(entry, explicitParent)) entry.parent = explicitParent;
         }
+        if (xRootId) {
+          const inferred = window.yourtubeXCommentParents?.inferParents(comments, xRootId) || new Map();
+          for (const entry of entries) {
+            const parent = byId.get(inferred.get(String(entry.comment?.id || '')));
+            if (parent && parent !== entry && !wouldCreateCommentCycle(entry, parent)) {
+              entry.parent = parent;
+              entry.inferredParent = true;
+            }
+          }
+        }
 
         const threadRoot = entry => {
           let current = entry;
@@ -4564,7 +4576,7 @@ const initialPlayerRouteUrl = (() => {
           }
           return current;
         };
-        for (const entry of entries) {
+        if (allowMentionRefinement) for (const entry of entries) {
           // A YouTube thread parent ID often points at the thread root even when
           // the reply text addresses another commenter. Keep explicit top-level
           // comments at the root, but let a matching handle refine a root reply.
@@ -4592,7 +4604,7 @@ const initialPlayerRouteUrl = (() => {
         return entries.filter(entry => !entry.parent);
       }
 
-      function renderCommentTree(entry, depth = 0) {
+      function renderCommentTree(entry, depth = 0, provider = '') {
         const wrapper = document.createElement('div');
         wrapper.className = 'comment-node';
         wrapper.dataset.depth = String(depth);
@@ -4607,8 +4619,8 @@ const initialPlayerRouteUrl = (() => {
         article.dataset.commentId = String(comment.id || '');
         if (entry.parent) {
           const parentComment = entry.parent.comment || {};
-          article.setAttribute('aria-description', `Reply to ${entry.parent.handle ? `@${entry.parent.handle}` : parentComment.author || 'commenter'}`);
-        } else article.setAttribute('aria-description', 'Top-level comment');
+          article.setAttribute('aria-description', `Reply to ${entry.parent.handle ? `@${entry.parent.handle}` : parentComment.author || 'commenter'}${entry.inferredParent ? ' (inferred from the conversation)' : ''}`);
+        } else article.setAttribute('aria-description', entry.isOriginal ? 'Original X post' : 'Top-level comment');
         if (entry.children.length) article.classList.add('has-replies');
         if (depth > 0) article.classList.add('is-reply');
         article.style.setProperty('--comment-index', String(entry.index));
@@ -4636,10 +4648,27 @@ const initialPlayerRouteUrl = (() => {
         body.className = 'comment-body';
         const meta = document.createElement('div');
         meta.className = 'comment-meta';
+        if (entry.isOriginal) {
+          const label = document.createElement('span');
+          label.className = 'comment-time';
+          label.textContent = 'Original post';
+          meta.append(label);
+        }
         const author = document.createElement('span');
         author.className = 'comment-author';
-        author.textContent = comment.author || 'YouTube user';
+        const xHandle = provider === 'x' ? String(comment.authorId || '').replace(/^@/, '').trim() : '';
+        const xName = String(comment.author || '').trim();
+        const hasXName = xName && xName !== 'X user' && !xName.startsWith('@');
+        author.textContent = provider === 'x'
+          ? hasXName ? xName : xHandle ? `@${xHandle}` : xName || 'X user'
+          : comment.author || 'YouTube user';
         meta.append(author);
+        if (provider === 'x' && xHandle && hasXName) {
+          const handle = document.createElement('span');
+          handle.className = 'comment-handle';
+          handle.textContent = `@${xHandle}`;
+          meta.append(handle);
+        }
         if (comment.published) {
           const published = document.createElement('time');
           published.className = 'comment-time';
@@ -4671,7 +4700,7 @@ const initialPlayerRouteUrl = (() => {
           thread.dataset.depth = String(depth + 1);
           thread.setAttribute('role', 'list');
           thread.setAttribute('aria-label', `${entry.children.length} ${entry.children.length === 1 ? 'reply' : 'replies'}`);
-          for (const child of entry.children) thread.append(renderCommentTree(child, depth + 1));
+          for (const child of entry.children) thread.append(renderCommentTree(child, depth + 1, provider));
           wrapper.append(thread);
         }
         return wrapper;
@@ -4713,6 +4742,7 @@ const initialPlayerRouteUrl = (() => {
         }
         return null;
       }
+      let manualCommentsRefreshId = '';
       function updateCommentsProvenance(data) {
         const provider = String(data?.provider || '');
         const isTvmaze = provider === 'tvmaze';
@@ -4720,11 +4750,51 @@ const initialPlayerRouteUrl = (() => {
         const label = watchApp.querySelector('#comments-kicker-label');
         const summary = watchApp.querySelector('#comments-summary');
         const sourceLink = watchApp.querySelector('#comments-source-link');
+        const fetchButton = watchApp.querySelector('#comments-fetch-now');
+        const fetchStatus = watchApp.querySelector('#comments-fetch-status');
+        fetchButton.hidden = !isX;
+        fetchButton.disabled = isX && data?.status === 'loading';
+        fetchButton.textContent = fetchButton.disabled ? 'Fetching…' : 'Fetch now';
+        if (manualCommentsRefreshId && manualCommentsRefreshId !== videoId) {
+          manualCommentsRefreshId = '';
+          fetchStatus.textContent = '';
+        }
+        if (isX && manualCommentsRefreshId === videoId && data?.status !== 'loading') {
+          fetchStatus.textContent = data?.captureStatus === 'retry' ? 'Capture incomplete. Retry scheduled.' : 'Capture finished.';
+          manualCommentsRefreshId = '';
+        }
+        if (!isX) fetchStatus.textContent = '';
+        fetchButton.onclick = async () => {
+          const requestedId = videoId;
+          fetchButton.disabled = true;
+          fetchButton.textContent = 'Fetching…';
+          fetchStatus.textContent = '';
+          try {
+            const response = await fetch(`/api/videos/${requestedId}/comments/refresh`, { method: 'POST' });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Could not queue comments.');
+            if (videoId !== requestedId) return;
+            manualCommentsRefreshId = requestedId;
+            commentsSnapshotCache.delete(requestedId);
+            fetchStatus.textContent = 'Snapshot queued.';
+            window.postMessage({ type: 'yourtube:poll-metadata-capture' }, location.origin);
+            if (!backgroundTrafficPaused()) void loadComments();
+          } catch (error) {
+            if (videoId !== requestedId) return;
+            fetchStatus.textContent = error.message || 'Could not queue comments.';
+            fetchButton.disabled = false;
+            fetchButton.textContent = 'Fetch now';
+          }
+        };
         label.textContent = isTvmaze ? 'Episode discussion' : isX ? 'X conversation' : 'Local conversation';
         summary.textContent = isTvmaze
           ? (Number(data?.version) > 0 ? `TVmaze discussion · saved snapshot ${Number(data.version)}.` : 'TVmaze discussion is being collected and versioned locally.')
           : isX
-            ? (Number(data?.version) > 0 ? `Loaded replies captured from X · saved snapshot ${Number(data.version)}.` : data?.status === 'loading' ? 'X reply capture is queued through the browser metadata pipeline.' : 'Replies are not saved yet. YourTube queues browser capture when this view opens while Online.')
+            ? (data?.status === 'loading' && Number(data?.version) > 0 ? `Fetching X replies · showing saved snapshot ${Number(data.version)}.`
+              : data?.partial ? `Partial X thread saved · snapshot ${Number(data.version) || 1}; remaining replies are queued for capture.`
+              : Number(data?.version) > 0 ? `Loaded replies captured from X · saved snapshot ${Number(data.version)}.`
+                : data?.status === 'loading' ? 'X reply capture is queued through the browser metadata pipeline.'
+                  : 'Replies are not saved yet. YourTube queues browser capture when this view opens while Online.')
             : 'A conversation snapshot kept with this video.';
         let sourceUrl = isTvmaze ? String(data?.sourceUrl || data?.tvmaze?.metadata?.sourceUrl || '') : isX ? String(data?.sourceUrl || '') : '';
         try {
@@ -4756,15 +4826,20 @@ const initialPlayerRouteUrl = (() => {
         state.innerHTML = '<div class="comments-loading"><span class="small-spinner" aria-hidden="true"></span><span class="comments-loading-copy"><strong>Gathering the conversation</strong><span class="comments-skeleton-line"></span><span class="comments-skeleton-line short"></span></span></div>';
         list.setAttribute('aria-busy', 'true');
         list.replaceChildren();
-        const paintComments = (comments, refreshing = false) => {
-          count.textContent = comments.length ? comments.length.toLocaleString() : '';
-          list.setAttribute('aria-label', `${comments.length} comments`);
+        const paintComments = (comments, refreshing = false, provider = '', sourceUrl = '') => {
+          const rootId = provider === 'x' ? String(sourceUrl).match(/\/status\/(\d+)/)?.[1] : '';
+          const replyCount = comments.filter(comment => !rootId || String(comment.id) !== rootId).length;
+          count.textContent = replyCount ? replyCount.toLocaleString() : '';
+          list.setAttribute('aria-label', `${replyCount} comments`);
           list.setAttribute('aria-busy', 'false');
           state.hidden = comments.length > 0;
           state.dataset.state = comments.length ? 'ready' : 'empty';
           state.textContent = comments.length ? '' : 'No comments are available for this video.';
           list.replaceChildren();
-          buildCommentThreads(comments).forEach(entry => list.append(renderCommentTree(entry)));
+          buildCommentThreads(comments, { allowMentionRefinement: provider !== 'x', xRootId: rootId }).forEach(entry => {
+            entry.isOriginal = Boolean(rootId && String(entry.comment?.id) === rootId);
+            list.append(renderCommentTree(entry, 0, provider));
+          });
         };
         try {
           let data = await fetchCommentsSnapshot(activeVideoId, isCurrent);
@@ -4777,7 +4852,7 @@ const initialPlayerRouteUrl = (() => {
           }
           updateChannel(data);
           pollChannel(data, activeVideoId, requestToken);
-          if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true);
+          if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true, data.provider, data.sourceUrl);
           while (data.status === 'loading') {
             await wait(1500);
             if (!isCurrent() || backgroundTrafficPaused()) return;
@@ -4790,12 +4865,12 @@ const initialPlayerRouteUrl = (() => {
               window.postMessage({ type: 'yourtube:poll-metadata-capture' }, location.origin);
             }
             updateChannel(data);
-            if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true);
+            if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true, data.provider, data.sourceUrl);
           }
           if (data.status === 'error') throw new Error(data.message || 'Comments could not be loaded.');
           const comments = Array.isArray(data.comments) ? data.comments : [];
           if (shortsMode) shortsCommentsLoadedFor = activeVideoId;
-          paintComments(comments);
+          paintComments(comments, false, data.provider, data.sourceUrl);
           if (!comments.length && data.message) state.textContent = data.message;
         } catch (error) {
           if (isCurrent()) {

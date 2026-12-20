@@ -9,9 +9,11 @@
     <link rel="stylesheet" href="/styles/reconcile.css" />
     <link rel="stylesheet" href="/design-system.css" />
     <link rel="stylesheet" href="/styles/mini-player.css" />
+    <link rel="preload" href="/js/home-app.js" as="script" />
+    <meta name="yourtube-player-script" content="/js/player-app.js" />
     <script src="/vendor/vue.global.prod.js"></script>
-    <script src="/background-traffic.js"></script>
-    <script src="/extension-acquisition.js"></script>
+    <script defer src="/background-traffic.js"></script>
+    <script defer src="/extension-acquisition.js"></script>
   </head>
   <body>
     <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
@@ -435,8 +437,8 @@
                 </section>
               </template>
               <template v-else>
-                <div v-if="downloadedVideosSorted.length === 0" class="notice"><strong>{{ downloadedCollectionFilter === 'liked' ? 'No downloaded media is liked yet' : downloadedCollectionFilter === 'kept' ? 'No kept downloads yet' : downloadedKindFilter === 'shorts' ? 'No local Shorts yet' : downloadedKindFilter === 'videos' ? 'No local videos yet' : 'No local media yet' }}</strong>{{ downloadedCollectionFilter === 'kept' ? 'Kept media appears here after it is downloaded.' : downloadedCollectionFilter === 'liked' ? 'Like a video or Short to see its local copy here.' : 'Locally available media appears here after a download finishes.' }}</div>
-                <div class="video-grid"><video-card v-for="video in downloadedVideosSorted" :key="video.id" :video="video" source="Downloaded" :show-thumbnail-actions="true" :can-delete="Number(video.downloaded) === 1" :show-expiry="true" :auto-delete-enabled="autoDeleteEnabled" @delete="deleteDownloadedVideo" @postpone="postponeDownloadedVideo" /></div>
+                <div v-if="downloadedLoading && downloadedVideosSorted.length === 0" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>Loading your local library</strong>Checking which files are available on this computer and connected drives.</div><div v-else-if="downloadedVideosSorted.length === 0" class="notice"><strong>{{ downloadedCollectionFilter === 'liked' ? 'No downloaded media is liked yet' : downloadedCollectionFilter === 'kept' ? 'No kept downloads yet' : downloadedKindFilter === 'shorts' ? 'No local Shorts yet' : downloadedKindFilter === 'videos' ? 'No local videos yet' : 'No local media yet' }}</strong>{{ downloadedCollectionFilter === 'kept' ? 'Kept media appears here after it is downloaded.' : downloadedCollectionFilter === 'liked' ? 'Like a video or Short to see its local copy here.' : 'Locally available media appears here after a download finishes.' }}</div>
+                <div class="video-grid"><video-card v-for="video in downloadedVisibleVideos" :key="video.id" :video="video" source="Downloaded" :show-thumbnail-actions="true" :can-delete="Number(video.downloaded) === 1" :show-expiry="true" :auto-delete-enabled="autoDeleteEnabled" @delete="deleteDownloadedVideo" @postpone="postponeDownloadedVideo" /></div><div v-if="downloadedHasMoreVisible" class="home-section-divider downloaded-list-more"><span class="home-divider-rule"></span><button class="home-section-more" type="button" @click="showMoreDownloadedVideos">⌄ Show more downloads · {{ downloadedVideosSorted.length - downloadedVisibleCount }} remaining</button><span class="home-divider-rule"></span></div>
               </template>
               </div>
             </section>
@@ -728,6 +730,10 @@
                 </div>
               </section>
             </template>
+            <div v-if="homeVideosHasMore" class="home-section-divider home-feed-pagination">
+              <span class="home-divider-rule"></span><button class="home-section-more" type="button" :disabled="homeVideosLoadingMore" @click="loadMoreHomeVideos">{{ homeVideosLoadingMore ? 'Loading more videos…' : homeVideosLoadError ? 'Retry loading videos' : 'Load more videos' }}</button><span class="home-divider-rule"></span>
+            </div>
+            <p v-if="homeVideosLoadError" class="meta home-feed-load-error" role="status">{{ homeVideosLoadError }}</p>
           </template>
           </template>
         </main>
@@ -774,7 +780,7 @@
         <button v-if="canDelete" class="delete-media" type="button" :aria-label="`Delete ${video.title || 'downloaded video'}`" title="Delete local media" @click.stop.prevent="$emit('delete', video)">Delete</button>
       </article>
     </template>
-    <script src="/js/home-app.js"></script>
+    <script defer src="/js/home-app.js"></script>
     <aside id="mini-player" class="mini-player" aria-label="YourTube mini player" hidden>
       <header id="mini-player-drag-handle" class="mini-player-header" title="Drag to move">
         <div class="mini-player-title-wrap"><strong>Now playing</strong><span id="mini-player-title">Your local video</span></div>
@@ -818,8 +824,9 @@
       </section>
     </aside>
 
-    <script src="/header-value-ticker.js"></script>
-    <script src="/js/home-tooltips.js"></script>
-    <script src="/app-router.js"></script>
+    <script defer src="/header-value-ticker.js"></script>
+    <script defer src="/js/home-tooltips.js"></script>
+    <script defer src="/js/x-comment-parents.js"></script>
+    <script defer src="/app-router.js"></script>
   </body>
 </html>

@@ -4,7 +4,7 @@
     Object.freeze({ id: 'youtube-home', provider: 'youtube', label: 'YouTube homepage', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
     Object.freeze({ id: 'yahoo-videos', provider: 'yahoo', label: 'Yahoo Finance Videos', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
     Object.freeze({ id: 'yahoo-latest', provider: 'yahoo', label: 'Yahoo Finance Latest', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
-    Object.freeze({ id: 'x-trends', provider: 'x', label: 'X trending topic', intervalMs: 24 * 60 * 60_000, retryMs: 15 * 60_000, leaseMs: 4 * 60_000 })
+    Object.freeze({ id: 'x-trends', provider: 'x', label: 'X trending topics', intervalMs: 60 * 60_000, retryMs: 15 * 60_000, leaseMs: 90 * 60_000 })
   ]);
 
   const isoAt = value => new Date(value).toISOString();
@@ -41,7 +41,7 @@
   }
 
   function normalize(raw, now = Date.now(), legacy = {}) {
-    const savedJobs = raw?.version === 1 && raw.jobs && typeof raw.jobs === 'object' ? raw.jobs : {};
+    const savedJobs = [1, 2].includes(raw?.version) && raw.jobs && typeof raw.jobs === 'object' ? raw.jobs : {};
     const jobs = {};
     for (const definition of JOBS) {
       const saved = savedJobs[definition.id];
@@ -53,6 +53,18 @@
       const job = { ...initial, ...saved, id: definition.id, provider: definition.provider, label: definition.label };
       if (!['scheduled', 'retry', 'running', 'interrupted'].includes(job.status)) job.status = 'scheduled';
       if (!Number.isFinite(timeMs(job.nextRunAt))) job.nextRunAt = initial.nextRunAt;
+      // Recalculate the persisted X deadline from the current hourly cadence.
+      // Older extension versions stored much longer intervals in nextRunAt,
+      // which otherwise survived this job definition change in local storage.
+      if (definition.id === 'x-trends' && ['scheduled', 'retry'].includes(job.status)) {
+        const successful = job.lastOutcome === 'success' || (!job.lastOutcome && Boolean(job.lastSuccessAt));
+        const previousBase = successful ? job.lastSuccessAt : job.lastAttemptAt || job.lastSuccessAt;
+        const previousTime = timeMs(previousBase);
+        const delay = successful || job.status !== 'retry' ? definition.intervalMs : definition.retryMs;
+        const expectedRunAt = Number.isFinite(previousTime) ? previousTime + delay : now + delay;
+        const currentRunAt = timeMs(job.nextRunAt);
+        if (!Number.isFinite(currentRunAt) || currentRunAt > expectedRunAt) job.nextRunAt = isoAt(expectedRunAt);
+      }
       if (job.status === 'running' && !Number.isFinite(timeMs(job.lastAttemptAt))) {
         job.lastAttemptAt = isoAt(now - definition.leaseMs);
         job.nextRunAt = job.lastAttemptAt;
@@ -60,7 +72,7 @@
       job.attempts = Math.max(0, Math.floor(Number(job.attempts) || 0));
       jobs[definition.id] = job;
     }
-    return { version: 1, updatedAt: raw?.updatedAt || '', jobs };
+    return { version: 2, updatedAt: raw?.updatedAt || '', jobs };
   }
 
   function reconcile(raw, now = Date.now(), { enabled = true, online = true, legacy = {}, forceInterrupted = false } = {}) {

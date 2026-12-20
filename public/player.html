@@ -662,6 +662,14 @@
       .comments-source-link { justify-self: start; margin-top: -5px; color: #a9c8ec; font-size: 11px; font-weight: 620; text-decoration: none; }
       .comments-source-link:hover { color: #d5e8ff; text-decoration: underline; }
       .comments-source-link[hidden] { display: none; }
+      .comments-source-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-top: -5px; }
+      .comments-source-actions .comments-source-link { margin-top: 0; }
+      .comments-fetch { padding: 5px 10px; border: 1px solid #a9c8ec35; border-radius: 999px; background: #a9c8ec0c; color: #b9d6f7; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer; }
+      .comments-fetch:hover { background: #a9c8ec20; }
+      .comments-fetch:disabled { opacity: .6; cursor: default; }
+      .comments-fetch[hidden] { display: none; }
+      .comments-fetch-status { color: #999da6; font-size: 11px; }
+      .comment-handle { color: #9298a3; font-size: 11px; font-weight: 500; }
       .comments-local-stamp { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid #7db78c30; border-radius: 999px; background: #5d936312; color: #a8c5af; font-size: 10px; font-weight: 600; white-space: nowrap; }
       .comments-local-dot { width: 6px; height: 6px; border-radius: 50%; background: #84bc92; }
       .comments-divider { height: 1px; flex: 0 0 1px; margin: 15px 0 12px; background: linear-gradient(90deg, #ffffff19, #ffffff08 78%, transparent); }
@@ -1079,7 +1087,11 @@
             </div>
             <h2 class="comments-heading" id="comments-heading">Comments <span id="comments-count" class="comments-count"></span></h2>
             <p class="comments-summary" id="comments-summary">A conversation snapshot kept with this video.</p>
-            <a id="comments-source-link" class="comments-source-link" href="" target="_blank" rel="noopener noreferrer" hidden>Source discussion</a>
+            <div class="comments-source-actions">
+              <a id="comments-source-link" class="comments-source-link" href="" target="_blank" rel="noopener noreferrer" hidden>Source discussion</a>
+              <button id="comments-fetch-now" class="comments-fetch" type="button" hidden>Fetch now</button>
+              <span id="comments-fetch-status" class="comments-fetch-status" role="status" aria-live="polite"></span>
+            </div>
           </header>
           <div class="comments-divider" aria-hidden="true"></div>
           <div id="comments-state" class="comments-state" role="status" aria-live="polite"><div class="comments-loading"><span class="small-spinner" aria-hidden="true"></span><span class="comments-loading-copy"><strong>Gathering the conversation</strong><span class="comments-skeleton-line"></span><span class="comments-skeleton-line short"></span></span></div></div>

@@ -59,7 +59,13 @@ h1 { margin: 0; font-size: 17px; line-height: 1.2; font-weight: 750; }
 .capture-control-button:disabled, .capture-limit-label select:disabled { opacity: .55; cursor: wait; }
 .browser-work-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: -2px 0 7px; }
 .capture-control-note { margin: 0; color: #7f8a91; font-size: 9px; line-height: 1.35; }
-.auto-acquisition-schedule { white-space: pre-line; overflow-wrap: anywhere; padding: 5px 8px; border-left: 2px solid #394550; color: #a7b2ba; font-size: 8px; }
+.auto-acquisition-schedule { display: grid; gap: 5px; padding: 5px 0 5px 8px; border-left: 2px solid #394550; color: #a7b2ba; font-size: 8px; }
+.acquisition-schedule-row { display: flex; min-width: 0; align-items: center; gap: 7px; }
+.acquisition-schedule-copy { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.acquisition-schedule-copy strong, .acquisition-schedule-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acquisition-schedule-copy strong { color: #d3d9dd; font-size: 8px; font-weight: 700; }
+.acquisition-schedule-copy span { color: #8c979e; font-size: 7px; }
+.acquisition-run-button { flex: 0 0 auto; padding: 5px 7px; }
 h2 { margin: 3px 0 0; font-size: 13px; font-weight: 720; }
 .section-meta { color: var(--muted); font-size: 10px; }
 .media-acquisition-actions { display: flex; align-items: center; gap: 8px; }

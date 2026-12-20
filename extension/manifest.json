@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YourTube Local Feed",
-  "version": "0.5.67",
+  "version": "0.5.73",
   "description": "Capture YouTube details and acquire videos from YouTube, X, or Yahoo into YourTube.",
   "permissions": ["storage", "alarms", "clipboardWrite", "activeTab"],
   "optional_permissions": ["cookies", "webRequest"],
@@ -30,7 +30,7 @@
     },
     {
       "matches": ["https://x.com/*", "https://www.x.com/*", "https://mobile.x.com/*", "https://twitter.com/*", "https://www.twitter.com/*", "https://mobile.twitter.com/*"],
-      "js": ["external-media.js"],
+      "js": ["x-thread-structure.js", "external-media.js"],
       "run_at": "document_idle"
     },
     {

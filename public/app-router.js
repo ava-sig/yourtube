@@ -572,7 +572,8 @@
       const playerHeader = parsed.querySelector('.watch-header');
       const playerEntry = parsed.querySelector('[data-yourtube-player-entry]');
       if (!watchApp || !playerHeader || !playerEntry) throw new Error('The local player view is incomplete.');
-      const playerScriptResponse = await fetch('/js/player-app.js', { cache: 'no-store' });
+      const playerScriptUrl = document.querySelector('meta[name="yourtube-player-script"]')?.content || '/js/player-app.js';
+      const playerScriptResponse = await fetch(playerScriptUrl, { cache: 'force-cache' });
       if (!playerScriptResponse.ok) throw new Error('The local player code could not be loaded.');
       const playerScript = await playerScriptResponse.text();
       if (!playerStyle) {

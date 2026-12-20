@@ -25,6 +25,15 @@
     const roleArticles = [...document.querySelectorAll('article[role="article"]')];
     return roleArticles.length ? roleArticles : [...document.querySelectorAll('article')];
   };
+  // X can mix article and tweet wrappers in the same conversation.
+  const threadPostContainers = () => [...document.querySelectorAll(postContainerSelector)]
+    .filter(element => !element.parentElement?.closest(postContainerSelector)
+      && !element.closest('[data-testid="quoteTweet"], blockquote'));
+  function threadPostOwner(element) {
+    let owner = element.closest(postContainerSelector);
+    while (owner?.parentElement?.closest(postContainerSelector)) owner = owner.parentElement.closest(postContainerSelector);
+    return owner;
+  }
   const cleanText = (value, max = 5000) => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
   const safeImage = value => {
     try {
@@ -74,15 +83,47 @@
     return /^(?:promoted|sponsored|advertisement|paid partnership|ad)(?:\b|\s|$)/i.test(socialContext);
   }
 
+  function readPostMetadata(article, identity) {
+    const handle = identity.sourceUrl.match(/x\.com\/([^/]+)\/status\//)?.[1] || '';
+    const userName = article.querySelector('[data-testid="User-Name"]');
+    const headerLines = String(userName?.innerText || '').split(/\n+/).map(line => cleanText(line, 200)).filter(Boolean);
+    const renderedLines = String(article.innerText || '').split(/\n+/).map(line => cleanText(line, 5000)).filter(Boolean);
+    const handleLine = renderedLines.findIndex(line => /^@[\p{L}\p{N}._-]+(?:\s*·.*)?$/u.test(line));
+    const displayName = headerLines.map(line => line.split(/@/)[0].trim()).find(Boolean)
+      || (handleLine > 0 && !/^[\d\s·]+$/.test(renderedLines[handleLine - 1]) ? renderedLines[handleLine - 1] : '');
+    const excluded = '[data-testid="User-Name"], [data-testid="quoteTweet"], blockquote, button, [role="button"]';
+    const candidates = [...article.querySelectorAll('[data-testid="tweetText"], [data-testid="tweetTextContent"]'),
+      ...article.querySelectorAll('[lang][dir], [dir="auto"], [dir="rtl"], [dir="ltr"]')];
+    let title = '';
+    for (const element of candidates) {
+      if (element.closest(excluded) || element.querySelector(excluded)) continue;
+      if (element.closest('a[href]')) continue;
+      const text = cleanText(element.innerText || '', 5000);
+      if (text && !text.startsWith('@') && !headerLines.includes(text)) { title = text; break; }
+    }
+    if (!title) {
+      // Some X layouts omit tweetText. Use rendered lines after the
+      // author's handle, excluding timestamps and action controls.
+      const lines = renderedLines;
+      const headerIndex = lines.findIndex(line => /^@[\p{L}\p{N}._-]+(?:\s*·.*)?$/u.test(line));
+      if (headerIndex >= 0) {
+        title = cleanText(lines.slice(headerIndex + 1).filter(line =>
+          !headerLines.includes(line) && !/^@\S+/.test(line)
+          && !/^(?:\d+[smhdw]|show original|show translation|reply|repost|like|share|views?|more)$/i.test(line)
+          && !/^\d[\d,.]*\s*[kmb]?\s*(?:views?|likes?|replies|reposts)?$/i.test(line)
+        ).join(' '), 5000);
+      }
+    }
+    return { title, authorName: displayName || (handle && handle !== 'i' ? `@${handle}` : '') };
+  }
+
   function capturePost(article, player) {
     if (!article || isPromotedPost(article)) return null;
     const identity = postUrlFrom(article);
     if (!identity) return null;
     const video = player.matches?.('video') ? player : player.querySelector('video');
-    const text = cleanText(article.querySelector('[data-testid="tweetText"]')?.innerText || '', 5000);
-    const userName = cleanText(article.querySelector('[data-testid="User-Name"]')?.innerText || '', 400);
-    const handle = identity.sourceUrl.match(/x\.com\/([^/]+)\/status\//)?.[1] || '';
-    const displayName = cleanText(userName.split(/\n|@/)[0], 200);
+    const { title: text, authorName } = readPostMetadata(article, identity);
+    const title = text.split(/\s+/).slice(0, 10).join(' ');
     const avatar = safeImage(article.querySelector('[data-testid^="UserAvatar"] img[src]')?.src || '');
     const playerImage = player.matches?.('img[src]') ? player.src : player.querySelector('img[src]')?.src;
     const videoThumbnail = [...article.querySelectorAll('img[src]')]
@@ -91,9 +132,9 @@
     const durationSeconds = Number(video?.duration);
     return {
       ...identity,
-      title: text,
+      title,
       description: text,
-      authorName: displayName || (handle ? `@${handle}` : ''),
+      authorName,
       avatar,
       thumbnail: poster,
       durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.floor(durationSeconds) : 0
@@ -177,7 +218,12 @@
     const value = cleanText(`${button?.getAttribute('aria-label') || ''} ${button?.innerText || ''}`, 120);
     const match = value.match(/([\d,.]+\s*[KMB]?)\s*\b(?:likes?|repl(?:y|ies))\b/i)
       || value.match(/\b(?:likes?|repl(?:y|ies))\s*([\d,.]+\s*[KMB]?)/i);
-    if (!match) return 0;
+    if (!match) {
+      const visibleCount = String(button?.innerText || '').trim().match(/^([\d,.]+)\s*([KMB])?$/i);
+      if (!visibleCount) return 0;
+      const scale = ({ k: 1000, m: 1000000, b: 1000000000 })[String(visibleCount[2] || '').toLowerCase()] || 1;
+      return Math.max(0, Math.floor(Number(visibleCount[1].replace(/,/g, '')) * scale) || 0);
+    }
     const text = String(match[1] || match[2] || '').replace(/\s/g, '').replace(/,/g, '');
     const count = Number.parseFloat(text);
     if (!Number.isFinite(count)) return 0;
@@ -191,48 +237,76 @@
     return /\b(?:0|no)\s+repl(?:y|ies)\b|\brepl(?:y|ies)\s*(?:0|none)\b/i.test(value);
   }
 
-  function threadPostIdentity(article, rootIdentity) {
+  function threadPostIdentity(article) {
     const links = [...article.querySelectorAll('a[href*="/status/"]')]
-      .filter(link => link.closest(postContainerSelector) === article);
+      .filter(link => {
+        return threadPostOwner(link) === article && !link.closest('[data-testid="replyingTo"], [data-testid="tweetText"], [data-testid="quoteTweet"], blockquote');
+      });
     const candidates = links.flatMap(link => {
       let url;
       try { url = new URL(link.href, location.href); } catch { return []; }
       const match = url.pathname.match(statusPath);
       if (!match || url.protocol !== 'https:' || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)) return [];
-      return [{ sourceId: match[1], url }];
+      return [{ sourceId: match[1], url, hasTime: Boolean(link.querySelector('time')) }];
     });
-    const selected = candidates.find(candidate => candidate.sourceId === rootIdentity.sourceId)
-      || candidates.find(candidate => links.some(link => link.querySelector('time') && link.href === candidate.url.href))
+    // A reply can contain a link to the original post. Its own timestamp
+    // identifies the reply, even when that original link is also present.
+    const userName = article.querySelector('[data-testid="User-Name"]')?.innerText || '';
+    const handle = userName.match(/@([\p{L}\p{N}._-]{1,100})/u)?.[1]?.toLowerCase();
+    const selected = candidates.find(candidate => candidate.hasTime)
+      || candidates.find(candidate => handle && candidate.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1]?.toLowerCase() === handle)
       || candidates[0];
-    if (!selected) {
-      return article.querySelector(playerSelector) ? rootIdentity : null;
-    }
-    const handle = selected.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1] || '';
+    if (!selected) return null;
+    const selectedHandle = selected.url.pathname.match(/^\/@?([\p{L}\p{N}._-]{1,100})\/status\//u)?.[1] || '';
     return {
       sourceId: selected.sourceId,
-      sourceUrl: handle && handle.toLowerCase() !== 'i'
-        ? `https://x.com/${encodeURIComponent(handle)}/status/${selected.sourceId}`
+      sourceUrl: selectedHandle && selectedHandle.toLowerCase() !== 'i'
+        ? `https://x.com/${encodeURIComponent(selectedHandle)}/status/${selected.sourceId}`
         : `https://x.com/i/web/status/${selected.sourceId}`
     };
   }
 
-  function readXThreadReplies() {
+  function threadPostText(article) {
+    const excluded = '[data-testid="User-Name"], [data-testid="replyingTo"], [data-testid="quoteTweet"], blockquote, button, [role="button"]';
+    const author = article.querySelector('[data-testid="User-Name"]')?.innerText || '';
+    const authorLines = new Set(author.split(/\n/).map(line => cleanText(line, 4000)).filter(Boolean));
+    const candidates = [...article.querySelectorAll('[data-testid="tweetText"], [data-testid="tweetTextContent"]'),
+      ...article.querySelectorAll('[lang][dir], [dir="auto"], [dir="rtl"], [dir="ltr"]')];
+    for (const element of candidates) {
+      if (threadPostOwner(element) !== article || element.closest(excluded)
+        || element.querySelector(excluded)) continue;
+      const text = cleanText(element.innerText || '', 4000);
+      if (text && !authorLines.has(text) && !/^@\S*$/.test(text)) return { element, text };
+    }
+    // Some translated layouts omit tweetText. Recover rendered text from
+    // separate lines while leaving author names and interface controls out.
+    const lines = String(article.innerText || '').split(/\n/).map(line => cleanText(line, 4000)).filter(line =>
+      line && !authorLines.has(line) && !/^@\S*$/.test(line)
+      && !/^(?:translated from .+|show original|show translation|rate this translation|relevant|most recent|reply|repost|like|share|views?|more|\d+[smhdw]|\d+\s*(?:am|pm))$/i.test(line)
+      && !/^\d[\d.,]*\s*[kmb]?\s*(?:views?|likes?|replies|reposts)?$/i.test(line)
+      && !/^\d{1,2}:\d{2}.*(?:·|\b(?:am|pm)\b)/i.test(line));
+    return { element: null, text: cleanText(lines.join(' '), 4000) };
+  }
+
+  function readXThreadReplies({ allowRootAbsent = false } = {}) {
     const rootIdentity = currentStatusIdentity();
     if (!rootIdentity) return null;
-    const articles = postContainers();
+    const articles = threadPostContainers();
     const posts = [];
+    const groups = new Map();
     for (const article of articles) {
       if (article.parentElement?.closest('[data-testid="tweet"]')) continue;
       if (isPromotedPost(article)) continue;
-      const identity = threadPostIdentity(article, rootIdentity);
+      const identity = threadPostIdentity(article);
       if (!identity?.sourceId) continue;
-      const tweetText = article.querySelector('[data-testid="tweetText"]');
-      const text = cleanText(tweetText?.innerText || '', 4000);
+      const { element: tweetText, text: renderedText } = threadPostText(article);
+      const metadata = readPostMetadata(article, identity);
+      const text = metadata.title || renderedText || (article.querySelector(playerSelector) ? 'Media post' : '');
       if (!text) continue;
       const userName = cleanText(article.querySelector('[data-testid="User-Name"]')?.innerText || '', 400);
       const handle = userName.match(/@([\p{L}\p{N}._-]{1,100})/u)?.[1]
         || identity.sourceUrl.match(/x\.com\/([^/]+)\/status\//)?.[1] || '';
-      const displayName = cleanText(userName.split(/\n|@/)[0], 200);
+      const displayName = metadata.authorName || cleanText(userName.split(/\n|@/)[0], 200);
       const profileLink = [...(article.querySelector('[data-testid="User-Name"]')?.querySelectorAll('a[href]') || [])]
         .find(link => {
           try {
@@ -252,7 +326,17 @@
       const replyContext = article.querySelector('[data-testid="replyingTo"]');
       const contextText = cleanText(replyContext?.innerText || (tweetPosition >= 0 ? String(article.innerText || '').slice(0, tweetPosition) : fullText), 500);
       const replyToHandle = contextText.match(/replying\s+to\s+@([\p{L}\p{N}._-]{1,100})/iu)?.[1] || '';
+      const replyContextLinks = [...(replyContext?.querySelectorAll('a[href*="/status/"]') || [])];
+      const replyToId = replyContextLinks
+        .flatMap(link => {
+          try { return new URL(link.href, location.href).pathname.match(statusPath)?.[1] || []; }
+          catch { return []; }
+        }).find(id => id !== identity.sourceId) || '';
       const avatar = safeImage(article.querySelector('[data-testid^="UserAvatar"] img[src]')?.src || '');
+      // X can render a parent and its replies in one timeline cell without
+      // exposing "Replying to" on each card. Keep that cell boundary.
+      const cell = article.closest('[data-testid="cellInnerDiv"]');
+      if (cell && !groups.has(cell)) groups.set(cell, String(groups.size + 1));
       posts.push({
         id: identity.sourceId,
         sourceUrl: identity.sourceUrl,
@@ -266,23 +350,22 @@
         replyCountKnownZero: replyCountIsExplicitlyZero(article),
         published,
         timestamp: Number.isFinite(parsedTime) ? Math.floor(parsedTime / 1000) : null,
-        replyToHandle
+        replyToHandle,
+        replyToId,
+        groupKey: cell ? groups.get(cell) : ''
       });
     }
 
     const root = posts.find(post => post.id === rootIdentity.sourceId);
-    if (!root) return null;
-    const threadPosts = posts.slice(posts.indexOf(root)).filter((post, index, list) => list.findIndex(item => item.id === post.id) === index);
-    const knownAuthors = new Map([[String(root.authorId || '').toLowerCase(), root.id]]);
-    const comments = threadPosts.map(post => {
-      let parent = '';
-      if (post.id !== root.id) {
-        const mentionedParent = post.replyToHandle ? knownAuthors.get(post.replyToHandle.toLowerCase()) : '';
-        parent = mentionedParent || root.id;
-      }
+    if (!root && !allowRootAbsent) return null;
+    const threadPosts = (root ? posts.slice(posts.indexOf(root)) : posts)
+      .filter((post, index, list) => list.findIndex(item => item.id === post.id) === index);
+    if (!threadPosts.length) return null;
+    const comments = globalThis.yourtubeXThreadStructure.assignParents(threadPosts, rootIdentity.sourceId).map(post => {
       const comment = {
         id: post.id,
-        parent,
+        parent: post.parent,
+        parentEvidence: post.parentEvidence,
         author: post.author,
         authorId: post.authorId,
         authorUrl: post.authorUrl,
@@ -290,18 +373,18 @@
         text: post.text,
         likes: post.likes,
         replyCount: post.replyCount,
+        replyCountKnownZero: post.replyCountKnownZero,
         published: post.published,
         timestamp: post.timestamp
       };
-      if (post.authorId) knownAuthors.set(post.authorId.toLowerCase(), post.id);
       return comment;
     });
     const signature = JSON.stringify(comments.map(comment => [comment.id, comment.parent, comment.text, comment.likes, comment.replyCount, comment.authorThumbnail]));
     return { ...rootIdentity, comments, signature };
   }
 
-  async function captureXThreadReplies(force = false, assignedCaptureId = '') {
-    const snapshot = readXThreadReplies();
+  async function captureXThreadReplies(force = false, assignedCaptureId = '', suppliedSnapshot = null, complete = false) {
+    const snapshot = suppliedSnapshot || readXThreadReplies();
     if (!snapshot || replyCaptureInFlight || (!force && snapshot.signature === lastReplyCaptureSignature)) return;
     replyCaptureInFlight = true;
     let accepted = false;
@@ -310,6 +393,8 @@
         type: 'yourtube:capture-x-replies',
         sourceUrl: snapshot.sourceUrl,
         comments: snapshot.comments,
+        readerVersion: 'x-dom-replies-v5',
+        complete: complete || snapshot.comments[0]?.replyCountKnownZero === true,
         ...(assignedCaptureId ? { captureId: assignedCaptureId } : {})
       });
       if (result?.ok) {
@@ -335,18 +420,20 @@
 
   function scheduleXReplyCapture() {
     if (!currentStatusIdentity()) return;
-    if (metadataCaptureId && !metadataCaptureJobArmed) return;
+    if (metadataCaptureId) return;
     clearTimeout(replyCaptureTimer);
     replyCaptureTimer = setTimeout(() => { void captureXThreadReplies(false, metadataCaptureJobArmed ? metadataCaptureId : ''); }, 900);
   }
 
   function expandVisibleReplies() {
-    const candidates = [...document.querySelectorAll('button, [role="button"]')];
+    const candidates = [...document.querySelectorAll('button, [role="button"], a[role="link"]')];
     let expanded = 0;
     for (const button of candidates) {
       if (expanded >= 4) break;
       const text = cleanText(`${button.innerText || ''} ${button.getAttribute('aria-label') || ''}`, 200);
       if (!/\b(?:show|view|load|see)\b.*\brepl(?:y|ies)\b|\brepl(?:y|ies)\b.*\b(?:show|view|load|see)\b/i.test(text)) continue;
+      const href = button.getAttribute('href');
+      if (href && href !== '#' && href !== location.href) continue;
       const rect = button.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1 || rect.bottom < 0 || rect.top > innerHeight) continue;
       button.click();
@@ -355,42 +442,175 @@
     return expanded;
   }
 
+  function visibleXReplyBranches() {
+    const branches = new Map();
+    for (const control of document.querySelectorAll('a, button, [role="button"], [role="link"]')) {
+      const label = cleanText(`${control.innerText || ''} ${control.getAttribute('aria-label') || ''}`, 160);
+      if (!/\b(?:show|view|see|load|read)\s+(?:(?:more|all|\d[\d,.kmb]*)\s+)?repl(?:y|ies)\b/i.test(label)) continue;
+      const owner = threadPostOwner(control);
+      const identity = owner && threadPostIdentity(owner);
+      const href = control.getAttribute('href');
+      let url;
+      try { url = href && href !== '#' ? new URL(href, location.href) : identity && new URL(identity.sourceUrl); } catch { continue; }
+      const id = url?.pathname.match(statusPath)?.[1];
+      if (!id || !['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname)) continue;
+      branches.set(id, url.href);
+    }
+    return [...branches].map(([id, url]) => ({ id, url }));
+  }
+
+  async function readXReplyBranchPage(sourceId) {
+    const posts = new Map();
+    const branches = new Map();
+    let stable = 0;
+    for (let round = 0; round < 24; round += 1) {
+      if (currentStatusIdentity()?.sourceId !== sourceId) break;
+      for (const branch of visibleXReplyBranches()) branches.set(branch.id, branch);
+      expandVisibleReplies();
+      const snapshot = readXThreadReplies({ allowRootAbsent: posts.has(sourceId) });
+      for (const comment of snapshot?.comments || []) {
+        const previous = posts.get(comment.id);
+        posts.set(comment.id, previous && comment.parentEvidence === 'thread-root' && previous.parent !== sourceId
+          ? { ...comment, parent: previous.parent, parentEvidence: previous.parentEvidence } : comment);
+      }
+      const target = xFeedScrollTarget();
+      const documentScroll = target === document.scrollingElement || target === document.documentElement || target === document.body;
+      const top = documentScroll ? Math.max(window.scrollY || 0, target.scrollTop || 0) : target.scrollTop;
+      const height = documentScroll ? innerHeight : target.clientHeight;
+      const bottom = Math.max(0, target.scrollHeight - height);
+      stable = top >= bottom - 48 ? stable + 1 : 0;
+      if (stable >= 5) break;
+      const next = Math.min(bottom, top + Math.max(450, height * .75));
+      if (documentScroll) window.scrollTo({ top: next, behavior: 'instant' });
+      else target.scrollTo({ top: next, behavior: 'instant' });
+      await wait(700);
+    }
+    return { ok: posts.has(sourceId), complete: stable >= 5, comments: [...posts.values()], branches: [...branches.values()] };
+  }
+
   async function runQueuedXReplyCapture(captureId, sourceId) {
     const startedAt = Date.now();
     let snapshot = null;
+    const commentsById = new Map();
+    const absorbSnapshot = value => {
+      if (!value?.comments?.length) return;
+      const rootId = sourceId;
+      for (const comment of value.comments) {
+        if (!comment?.id) continue;
+        const id = String(comment.id);
+        const previous = commentsById.get(id) || {};
+        const incomingParent = String(comment.parent || '');
+        const priorParent = String(previous.parent || '');
+        const parent = id === rootId ? '' : !incomingParent && previous.id ? priorParent || rootId
+          : incomingParent && incomingParent !== rootId ? incomingParent
+            : priorParent && priorParent !== rootId ? priorParent : rootId;
+        const keepPriorParent = Boolean(previous.id && ((!incomingParent && id !== rootId)
+          || (incomingParent === rootId && priorParent && priorParent !== rootId)));
+        commentsById.set(id, {
+          ...previous,
+          ...comment,
+          parent,
+          parentEvidence: keepPriorParent ? previous.parentEvidence : comment.parentEvidence || previous.parentEvidence || '',
+          author: comment.author || previous.author || 'X user',
+          authorId: comment.authorId || previous.authorId || '',
+          authorUrl: comment.authorUrl || previous.authorUrl || '',
+          authorThumbnail: comment.authorThumbnail || previous.authorThumbnail || '',
+          text: comment.text || previous.text || '',
+          likes: Math.max(Number(previous.likes) || 0, Number(comment.likes) || 0),
+          replyCount: Math.max(Number(previous.replyCount) || 0, Number(comment.replyCount) || 0),
+          replyCountKnownZero: comment.replyCountKnownZero === true || previous.replyCountKnownZero === true
+        });
+      }
+    };
+    const collectedSnapshot = () => {
+      if (!snapshot || !commentsById.has(sourceId)) return null;
+      const root = commentsById.get(sourceId);
+      const comments = [root, ...[...commentsById.entries()]
+        .filter(([id]) => id !== sourceId)
+        .map(([, comment]) => comment)];
+      const signature = JSON.stringify(comments.map(comment => [comment.id, comment.parent, comment.text, comment.likes, comment.replyCount, comment.authorThumbnail]));
+      return { ...snapshot, comments, signature };
+    };
     let previousSignature = '';
     let stableAtBottom = 0;
-    for (let round = 0; round < 18 && Date.now() - startedAt < 30_000; round += 1) {
+    let previousReplyCount = 0;
+    const branches = new Map();
+    let mainComplete = false;
+    for (let round = 0; round < 260 && Date.now() - startedAt < 180_000; round += 1) {
       const identity = currentStatusIdentity();
       if (!identity || identity.sourceId !== sourceId || metadataCaptureId !== captureId) return;
+      for (const branch of visibleXReplyBranches()) if (branch.id !== sourceId) branches.set(branch.id, branch);
       expandVisibleReplies();
-      snapshot = readXThreadReplies();
-      if (snapshot?.comments[0]?.replyCountKnownZero === true || snapshot?.comments.length >= 1000) {
-        await captureXThreadReplies(true, captureId);
-        return;
+      const currentSnapshot = readXThreadReplies({ allowRootAbsent: commentsById.has(sourceId) });
+      if (currentSnapshot) {
+        snapshot = currentSnapshot;
+        absorbSnapshot(currentSnapshot);
       }
-      const root = document.scrollingElement || document.documentElement;
-      const currentY = Math.max(window.scrollY || 0, root.scrollTop || 0);
-      const documentHeight = Math.max(root.scrollHeight || 0, document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
-      const atBottom = currentY + innerHeight >= documentHeight - 48;
-      if (snapshot?.signature && snapshot.signature === previousSignature && atBottom) stableAtBottom += 1;
+      const root = commentsById.get(sourceId);
+      if (root?.replyCountKnownZero === true || commentsById.size >= 1000) {
+        mainComplete = true;
+        break;
+      }
+      const scrollTarget = xFeedScrollTarget();
+      const isDocumentScroller = scrollTarget === document.scrollingElement || scrollTarget === document.documentElement || scrollTarget === document.body;
+      const currentY = isDocumentScroller ? Math.max(window.scrollY || 0, scrollTarget.scrollTop || 0) : scrollTarget.scrollTop;
+      const viewportHeight = isDocumentScroller ? window.innerHeight : scrollTarget.clientHeight;
+      const maximumY = Math.max(0, scrollTarget.scrollHeight - viewportHeight);
+      const atBottom = currentY >= maximumY - 48;
+      const replyCount = Math.max(0, commentsById.size - 1);
+      const aggregate = collectedSnapshot();
+      if (aggregate?.signature && aggregate.signature === previousSignature && replyCount === previousReplyCount && atBottom) stableAtBottom += 1;
       else stableAtBottom = 0;
-      if (snapshot?.signature) previousSignature = snapshot.signature;
-      if (atBottom && stableAtBottom >= 2) {
-        if (snapshot) await captureXThreadReplies(true, captureId);
-        else await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
-          message: 'X did not render the assigned status thread or its replies within 30 seconds.' });
-        return;
+      if (aggregate?.signature) previousSignature = aggregate.signature;
+      previousReplyCount = replyCount;
+      // An absent count is unknown. Wait for the timeline to settle at its
+      // bottom even when the displayed count has already been reached.
+      if (aggregate && replyCount > 0 && atBottom && round >= 20 && stableAtBottom >= 12) {
+        mainComplete = true;
+        break;
       }
-      const nextY = Math.min(Math.max(0, documentHeight), currentY + Math.max(500, Math.floor(innerHeight * 0.75)));
-      if (nextY > currentY) window.scrollTo({ top: nextY, behavior: 'instant' });
-      await wait(900);
+      const nextY = Math.min(maximumY, currentY + Math.max(450, Math.floor(viewportHeight * 0.75)));
+      if (nextY > currentY + 2) {
+        if (isDocumentScroller) window.scrollTo({ top: nextY, behavior: 'instant' });
+        else scrollTarget.scrollTo({ top: nextY, behavior: 'instant' });
+      }
+      await wait(700);
     }
-    snapshot = readXThreadReplies();
-    if (snapshot) await captureXThreadReplies(true, captureId);
+    if (!mainComplete && commentsById.has(sourceId) && commentsById.size > 1) mainComplete = true;
+    const visited = new Set([sourceId]);
+    let branchIncomplete = false;
+    while (mainComplete && branches.size && commentsById.size < 1000 && Date.now() - startedAt < 420_000) {
+      const branch = [...branches.values()].find(item => !visited.has(item.id));
+      if (!branch) break;
+      visited.add(branch.id);
+      const result = await sendRuntimeMessage({ type: 'yourtube:read-x-reply-branch', captureId, sourceUrl: branch.url }).catch(() => null);
+      if (!result?.ok) { branchIncomplete = true; continue; }
+      if (!result.complete) branchIncomplete = true;
+      absorbSnapshot({ comments: result.comments });
+      for (const child of result.branches || []) if (!visited.has(child.id)) branches.set(child.id, child);
+    }
+    if (branchIncomplete || (commentsById.size < 1000 && [...branches.keys()].some(id => !visited.has(id)))) mainComplete = false;
+    const root = commentsById.get(sourceId);
+    const expected = Number(root?.replyCount) || 0;
+    if (!root?.replyCountKnownZero && (!expected || commentsById.size - 1 < Math.min(999, expected))) mainComplete = false;
+    if (mainComplete) {
+      await captureXThreadReplies(true, captureId, collectedSnapshot(), true);
+      return;
+    }
+    const finalSnapshot = readXThreadReplies({ allowRootAbsent: commentsById.has(sourceId) });
+    if (finalSnapshot) {
+      snapshot = finalSnapshot;
+      absorbSnapshot(finalSnapshot);
+    }
+    const partial = collectedSnapshot();
+    console.info('[YourTube acquisition][X replies] Capture scan finished.', {
+      sourceId, posts: commentsById.size, expectedReplies: Number(commentsById.get(sourceId)?.replyCount) || 0,
+      rootFound: commentsById.has(sourceId)
+    });
+    if (partial) await captureXThreadReplies(true, captureId, partial, false);
     else {
       await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
-        message: 'X did not render the assigned status thread or its replies within 30 seconds.' });
+        message: 'X did not render the original post in the assigned status thread within 30 seconds. YourTube will retry the reply capture.' });
     }
   }
 
@@ -463,6 +683,17 @@
     return state;
   }
 
+  function syncHydratedPostMetadata(state) {
+    if (!state?.localId || !state.capture?.title || !state.capture?.authorName) return;
+    const signature = JSON.stringify([state.capture.title, state.capture.description, state.capture.authorName, state.capture.thumbnail, state.capture.avatar]);
+    if (signature === state.metadataSignature || state.metadataSyncPending) return;
+    state.metadataSyncPending = true;
+    sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: { ...state.capture, metadataOnly: true } })
+      .then(result => { if (result?.ok) state.metadataSignature = signature; })
+      .catch(() => {})
+      .finally(() => { state.metadataSyncPending = false; });
+  }
+
   function schedulePoll(sourceId, delay = 1200) {
     const state = postStates.get(sourceId);
     if (!state?.localId || !liveControls.size) return;
@@ -516,7 +747,8 @@
     }
     setState(sourceId, { status: 'submitting', progress: 0, message: 'Sending the captured post details to YourTube…' });
     try {
-      const result = await sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: state.capture });
+      const submittedCapture = { ...state.capture };
+      const result = await sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: submittedCapture });
       if (!result?.ok) throw new Error(result?.error || 'Could not queue this X post.');
       if (currentStatusIdentity()?.sourceId === sourceId) await captureXThreadReplies(true);
       if (result.download?.status === 'ready') {
@@ -530,6 +762,7 @@
       }
       setState(sourceId, {
         status: 'queued', localId: result.id, progress: Number(result.download?.progress) || 0,
+        metadataSignature: JSON.stringify([submittedCapture.title, submittedCapture.description, submittedCapture.authorName, submittedCapture.thumbnail, submittedCapture.avatar]),
         issues: Array.isArray(result.issues) ? result.issues : [], message: result.download?.stage || result.download?.message || 'YourTube accepted the post.'
       });
       applyDownload(sourceId, result.download || {});
@@ -558,6 +791,7 @@
       const state = postStates.get(capture.sourceId) || { sourceId: capture.sourceId, status: 'idle', progress: 0, issues: [], capture };
       state.capture = capture;
       postStates.set(capture.sourceId, state);
+      syncHydratedPostMetadata(state);
       control.sourceId = capture.sourceId;
       position(control);
       paint(state);
@@ -718,46 +952,61 @@
       };
   }
 
+  function xExploreScrollTarget() {
+    const firstTrend = document.querySelector('[data-testid="trend"], [data-testid="trendContainer"], a[href*="/search?q="]');
+    for (let element = firstTrend?.parentElement; element && element !== document.body; element = element.parentElement) {
+      const style = getComputedStyle(element);
+      if (/(?:auto|scroll|overlay)/.test(style.overflowY)
+        && element.clientHeight >= 200 && element.scrollHeight > element.clientHeight + 80) return element;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
   function waitForXTrendingTopics(limit = 30, timeoutMs = 35_000) {
-    const first = readXTrendingTopics(limit);
-    const minimumTopics = Math.min(3, Math.max(1, Number(limit) || 30));
-    if (first.ok && first.count >= minimumTopics) return Promise.resolve(first);
-    return new Promise(resolve => {
-      let settled = false;
-      let lastCheckAt = 0;
-      const finish = result => {
-        if (settled) return;
-        settled = true;
-        clearInterval(intervalId);
-        clearTimeout(timeoutId);
-        observer.disconnect();
-        resolve(result);
-      };
-      const check = () => {
-        const now = Date.now();
-        if (now - lastCheckAt < 300) return;
-        lastCheckAt = now;
-        const result = readXTrendingTopics(limit);
-        if (result.ok && result.count >= minimumTopics) finish(result);
-        else if (result.ok) {
-          lastResult = {
-            ...result,
-            ok: false,
-            error: `X Explore exposed only ${result.count} usable trend topic(s); waiting for at least ${minimumTopics}.`,
-            diagnostic: { ...result.diagnostic, usableTopicCount: result.count, minimumTopics }
-          };
-        } else lastResult = result;
-      };
-      let lastResult = first;
-      const observer = new MutationObserver(check);
-      observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true });
-      const intervalId = setInterval(check, 750);
-      const timeoutId = setTimeout(() => finish({
-        ...lastResult,
-        error: `X Explore did not render trend topics within ${Math.round(timeoutMs / 1000)} seconds.`
-      }), timeoutMs);
-      check();
-    });
+    const maximum = Math.max(1, Math.min(30, Number(limit) || 30));
+    const minimumTopics = Math.min(3, maximum);
+    const startedAt = Date.now();
+    const topicsByQuery = new Map();
+    let previousCount = 0;
+    let stableAtBottom = 0;
+    let lastDiagnostic = null;
+    return (async () => {
+      for (let round = 0; round < 55 && Date.now() - startedAt < timeoutMs; round += 1) {
+        const result = readXTrendingTopics(maximum);
+        if (result.ok) {
+          for (const topic of result.topics || []) {
+            const key = String(topic.query || topic.label).toLocaleLowerCase().replace(/\s+/g, ' ').trim();
+            if (key && !topicsByQuery.has(key)) topicsByQuery.set(key, topic);
+          }
+        } else lastDiagnostic = result.diagnostic || null;
+        const scrollTarget = xExploreScrollTarget();
+        const isDocumentScroller = scrollTarget === document.scrollingElement || scrollTarget === document.documentElement || scrollTarget === document.body;
+        const currentY = isDocumentScroller ? Math.max(window.scrollY || 0, scrollTarget.scrollTop || 0) : scrollTarget.scrollTop;
+        const viewportHeight = isDocumentScroller ? window.innerHeight : scrollTarget.clientHeight;
+        const maximumY = Math.max(0, scrollTarget.scrollHeight - viewportHeight);
+        const atBottom = currentY >= maximumY - 48;
+        const count = topicsByQuery.size;
+        stableAtBottom = atBottom && count === previousCount ? stableAtBottom + 1 : 0;
+        previousCount = count;
+        if (count >= maximum || stableAtBottom >= 3 && count >= minimumTopics) {
+          return { ok: true, complete: true, topics: [...topicsByQuery.values()].slice(0, maximum), count: Math.min(count, maximum), url: location.href };
+        }
+        const nextY = Math.min(maximumY, currentY + Math.max(500, Math.floor(viewportHeight * 0.75)));
+        if (nextY > currentY + 2) {
+          if (isDocumentScroller) window.scrollTo({ top: nextY, behavior: 'instant' });
+          else scrollTarget.scrollTo({ top: nextY, behavior: 'instant' });
+        }
+        await wait(650);
+      }
+      const topics = [...topicsByQuery.values()].slice(0, maximum);
+      return topics.length >= minimumTopics
+        ? { ok: true, complete: false, topics, count: topics.length, url: location.href, diagnostic: lastDiagnostic }
+        : {
+          ok: false,
+          error: `X Explore did not render at least ${minimumTopics} usable trend topics within ${Math.round(timeoutMs / 1000)} seconds.`,
+          diagnostic: { ...(lastDiagnostic || {}), usableTopicCount: topics.length, path: location.pathname }
+        };
+    })();
   }
 
   function discoverXHashtagTopics(captures, acquisitionDepth = 0, acquisitionPath = [], limit = 3) {
@@ -782,7 +1031,7 @@
   }
 
   function xFeedScrollTarget() {
-    const firstPost = postContainers()[0];
+    const firstPost = threadPostContainers()[0];
     for (let element = firstPost?.parentElement; element && element !== document.body; element = element.parentElement) {
       const style = getComputedStyle(element);
       if (/(?:auto|scroll|overlay)/.test(style.overflowY)
@@ -922,7 +1171,18 @@
       if (acquired >= limit) break;
       try {
         acquisitionLog('Submitting metadata-only capture.', { sourceId: capture.sourceId });
-        const result = await sendRuntimeMessage({ type: 'yourtube:queue-external-media', capture: { ...capture, metadataOnly: true, acquisitionTopic } });
+        const result = await sendRuntimeMessage({
+          type: 'yourtube:queue-external-media',
+          capture: {
+            ...capture,
+            metadataOnly: true,
+            acquisitionTopic,
+            acquisitionTopicKey: String(acquisition.topicKey || ''),
+            acquisitionTopicLabel: String(acquisition.topicLabel || ''),
+            acquisitionTopicUrl: String(acquisition.topicUrl || ''),
+            acquisitionPath: safePath
+          }
+        });
         if (!result?.ok) throw new Error(result?.error || 'YourTube did not save the X stub.');
         if (result.duplicate) {
           alreadyKnown += 1;
@@ -960,6 +1220,12 @@
 
   try {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.type === 'yourtube:read-x-reply-branch') {
+        if (currentStatusIdentity()?.sourceId !== message.sourceId) { sendResponse({ ok: false }); return; }
+        readXReplyBranchPage(message.sourceId).then(sendResponse)
+          .catch(error => sendResponse({ ok: false, error: error?.message || 'X reply branch could not be read.' }));
+        return true;
+      }
       if (message?.type === 'yourtube:start-metadata-capture' && message.provider === 'x') {
         const captureId = String(message.captureId || '');
         const sourceId = String(message.sourceId || '');
@@ -994,7 +1260,14 @@
           cleanText(message.acquisitionTopic || '', 160),
           Math.max(0, Math.min(2, Number(message.acquisitionDepth) || 0)),
           Array.isArray(message.acquisitionPath) ? message.acquisitionPath : [],
-          { runId: message.acquisitionRunId, acquisitionId: message.acquisitionId, jobId: message.acquisitionJobId }
+          {
+            runId: message.acquisitionRunId,
+            acquisitionId: message.acquisitionId,
+            jobId: message.acquisitionJobId,
+            topicKey: message.acquisitionTopicKey,
+            topicLabel: message.acquisitionTopicLabel,
+            topicUrl: message.acquisitionTopicUrl
+          }
         );
         automaticXAcquisitionTasks.set(taskKey, task);
         void task.then(
