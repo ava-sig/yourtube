@@ -85,6 +85,7 @@
   const routeCaches = new Map();
   const routeLoads = new Map();
   let playerTemplatePromise;
+  let playerScriptPromise;
   let playerStyle;
   let activeRoute = 'home';
   let navigationToken = 0;
@@ -137,7 +138,8 @@
     if (playerNetworkNotice && !playerNetworkNotice.hidden && appNetworkNotice && playerNetworkNotice.textContent.trim() === appNetworkNotice) playerNetworkNotice.hidden = true;
     const hasVisibleAppNotice = appLayer && [...appLayer.children].some(node => !node.hidden && node.getClientRects().length > 0);
     const appHeight = hasVisibleAppNotice ? Math.ceil(appLayer.getBoundingClientRect().height) : 0;
-    const playerTop = 72 + (appHeight ? appHeight + 8 : 0);
+    const baseTop = appLayer?.getBoundingClientRect().top || 72;
+    const playerTop = baseTop + (appHeight ? appHeight + 8 : 0);
     playerLayer.style.setProperty('--player-notice-stack-top', `${playerTop}px`);
     const hasVisiblePlayerNotice = !playerLayer.hidden && [...playerLayer.children].some(node => !node.hidden && node.getClientRects().length > 0);
     const playerHeight = hasVisiblePlayerNotice ? Math.ceil(playerLayer.getBoundingClientRect().height) : 0;
@@ -152,6 +154,7 @@
       syncNoticeLayerStack();
     });
   }
+  window.addEventListener('yourtube-notice-stack-change', scheduleNoticeLayerStack);
 
   if (window.MutationObserver) {
     noticeStackBodyObserver = new MutationObserver(scheduleNoticeLayerStack);
@@ -328,7 +331,6 @@
     miniVideoSlot.replaceChildren();
     clearMiniSession();
     setMiniPlayerVisible(false);
-    miniQueueItems = miniQueueItems.filter(item => item.kind !== 'short');
     renderMiniQueue();
     window.dispatchEvent(new CustomEvent('yourtube-mini-restore-cancelled'));
   }
@@ -416,7 +418,7 @@
       if (!response.ok) return miniQueueItems;
       const rows = await response.json();
       if (request === miniQueueRequest) {
-        miniQueueItems = Array.isArray(rows) ? rows.filter(item => item?.kind !== 'short') : [];
+        miniQueueItems = Array.isArray(rows) ? rows : [];
         renderMiniQueue();
       }
     } catch {}
@@ -557,25 +559,32 @@
       playerTemplatePromise = fetch('/__app/player-template', { cache: 'no-store' }).then(async response => {
         if (!response.ok) throw new Error('The local player view could not be loaded.');
         return response.text();
-      });
+      }).catch(error => { playerTemplatePromise = null; throw error; });
     }
     return playerTemplatePromise;
+  }
+
+  function getPlayerScript() {
+    if (!playerScriptPromise) {
+      const url = document.querySelector('meta[name="yourtube-player-script"]')?.content || '/js/player-app.js';
+      playerScriptPromise = fetch(url, { cache: 'force-cache' }).then(response => {
+        if (!response.ok) throw new Error('The local player code could not be loaded.');
+        return response.text();
+      }).catch(error => { playerScriptPromise = null; throw error; });
+    }
+    return playerScriptPromise;
   }
 
   async function ensurePlayerRoute(kind, bootOptions = {}) {
     if (routeLoads.has(kind)) return routeLoads.get(kind);
     if (routeCaches.has(kind)) return routeCaches.get(kind);
     const loading = (async () => {
-      const html = await getPlayerTemplate();
+      const [html, playerScript] = await Promise.all([getPlayerTemplate(), getPlayerScript()]);
       const parsed = new DOMParser().parseFromString(html, 'text/html');
       const watchApp = parsed.querySelector('#watch-app');
       const playerHeader = parsed.querySelector('.watch-header');
       const playerEntry = parsed.querySelector('[data-yourtube-player-entry]');
       if (!watchApp || !playerHeader || !playerEntry) throw new Error('The local player view is incomplete.');
-      const playerScriptUrl = document.querySelector('meta[name="yourtube-player-script"]')?.content || '/js/player-app.js';
-      const playerScriptResponse = await fetch(playerScriptUrl, { cache: 'force-cache' });
-      if (!playerScriptResponse.ok) throw new Error('The local player code could not be loaded.');
-      const playerScript = await playerScriptResponse.text();
       if (!playerStyle) {
         playerStyle = document.createElement('style');
         playerStyle.id = 'player-route-styles';
@@ -871,6 +880,17 @@
 
   window.yourtubeNavigate = navigate;
   window.yourtubeIsWatchVisible = () => activeRoute === 'watch';
+
+  const warmPlayerForLink = event => {
+    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    if (!link) return;
+    let url;
+    try { url = new URL(link.href, location.origin); } catch { return; }
+    if (url.origin !== location.origin || !/^\/(?:watch|shorts)\/[A-Za-z0-9_-]{11}\/?$/.test(url.pathname)) return;
+    void Promise.all([getPlayerTemplate(), getPlayerScript()]).catch(() => {});
+  };
+  document.addEventListener('pointerover', warmPlayerForLink, { passive: true });
+  document.addEventListener('focusin', warmPlayerForLink);
 
   document.addEventListener('click', event => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

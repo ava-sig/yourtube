@@ -13,6 +13,9 @@
     <meta name="yourtube-player-script" content="/js/player-app.js" />
     <script src="/vendor/vue.global.prod.js"></script>
     <script defer src="/background-traffic.js"></script>
+    <script defer src="/activity-bubbles.js"></script>
+    <script defer src="/connection-notice.js"></script>
+    <script defer src="/shorts-deferred.js"></script>
     <script defer src="/extension-acquisition.js"></script>
   </head>
   <body>
@@ -38,6 +41,7 @@
       <symbol id="yt-icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
       <symbol id="yt-icon-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 4v5m4-5v5"/></symbol>
       <symbol id="yt-icon-play" viewBox="0 0 24 24"><path d="M7 4.8v14.4L19 12 7 4.8Z"/></symbol>
+      <symbol id="yt-icon-comments" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h7"/></symbol>
       <symbol id="yt-icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
       <symbol id="yt-icon-minimize" viewBox="0 0 24 24"><path d="M5 14h6v6M19 10h-6V4"/></symbol>
       <symbol id="yt-icon-maximize" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/></symbol>
@@ -64,7 +68,7 @@
               <button v-for="item in searchHistory" :key="item.searchId" class="search-history-item" type="button" @mousedown.prevent @click="runSearchHistory(item)"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-clock"></use></svg><span class="search-history-copy"><span class="search-history-query">{{ item.query }}</span><small>{{ item.source === 'local' ? 'Local library' : 'YouTube stubs' }}</small></span></button>
               <div v-if="!searchHistoryLoading && !searchHistory.length" class="search-dropdown-empty">Your searches will appear here.</div>
             </div>
-            <div v-else class="search-dropdown-results" @scroll.passive="onSearchDropdownScroll" @wheel="onSearchDropdownWheel">
+            <div v-else class="search-dropdown-results">
               <button v-if="activeSearchSource === 'youtube' && localSearchTotal > 0" class="local-search-teaser" type="button" @click="searchLocalFromTeaser"><span class="local-search-stack"><span v-for="(video, index) in localSearchPreview" :key="video.id" class="local-search-thumb" :style="{ left: `${index * 11}px`, top: `${index * 6}px`, zIndex: localSearchPreview.length - index }"><img :src="video.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span v-if="video.duration" class="duration">{{ video.duration }}</span></span></span><span class="local-search-teaser-label">{{ localSearchTotal }} {{ localSearchTotal === 1 ? 'result' : 'results' }} locally · switch to Local</span></button>
               <div v-for="video in visibleSearchVideos" :key="video.id" class="search-result" :class="{ 'is-offline-result': networkMode !== 'online' && !video.downloaded }">
                 <div class="search-result-media">
@@ -83,6 +87,7 @@
               <div v-if="searchLoading && !searchVideos.length" class="search-dropdown-empty"><span class="small-spinner" aria-hidden="true"></span><span>Gathering the first results…</span></div>
               <div v-else-if="searchLoading" class="search-dropdown-empty">Loading more results…</div>
               <div v-else-if="searchResultsReady && !visibleSearchVideos.length && !localSearchTotal" class="search-dropdown-empty">No matching videos yet.</div>
+              <button v-if="searchResultsReady && searchHasMore && !searchLoading" class="search-view-all" type="button" @click="loadMoreSearch">Show next 3 rows</button>
               <button v-if="searchResultsReady && (visibleSearchVideos.length || localSearchTotal)" class="search-view-all" type="button" @click="openFullSearchResults">Open full search results</button>
             </div>
           </div>
@@ -95,10 +100,18 @@
       </header>
       <Teleport to="body">
       <div class="app-notice-layer" aria-live="polite" aria-atomic="false">
+        <section v-if="stats.mediaFolder?.storage?.capacity?.full" class="media-storage-notice is-unavailable" role="status" aria-live="polite">
+          <div class="media-storage-notice-icon" aria-hidden="true"><span class="storage-drive-icon"><i></i><i></i><i></i></span></div>
+          <div class="media-storage-notice-content">
+            <div class="media-storage-notice-heading"><strong>External drive is out of space</strong></div>
+            <p>New downloads and cached assets are using this computer. Downloads already on the drive are paused until space is available.</p>
+            <small class="media-storage-path">{{ stats.mediaFolder.storage.capacity.path }}</small>
+          </div>
+        </section>
         <section v-if="mediaStorageNotice" class="media-storage-notice" :class="[`is-${mediaStorageNotice.state}`, { 'is-indeterminate': !mediaStorageNotice.determinate, 'is-compact': mediaStorageNoticeCompact }]" role="status" aria-live="polite">
           <div class="media-storage-notice-icon" aria-hidden="true"><span class="storage-drive-icon"><i></i><i></i><i></i></span></div>
           <div class="media-storage-notice-content">
-            <div class="media-storage-notice-heading"><strong>{{ mediaStorageNotice.title }}</strong><span v-if="mediaStorageNotice.networkDetail" class="media-storage-network-state" :title="mediaStorageNotice.networkDetail" aria-label="YourTube is Offline">Offline</span><button v-if="mediaStorageNotice.dismissible" type="button" aria-label="Dismiss storage update" @click="dismissMediaStorageNotice">×</button><button v-else class="media-storage-notice-detail-toggle" type="button" :aria-expanded="String(!mediaStorageNoticeCompact)" @click="toggleMediaStorageNotice">{{ mediaStorageNoticeCompact ? 'Details' : 'Minimize' }}</button></div>
+            <div class="media-storage-notice-heading"><strong>{{ mediaStorageNotice.title }}</strong><span v-if="mediaStorageNotice.networkDetail" class="media-storage-network-state" :title="mediaStorageNotice.networkDetail" aria-label="YourTube is Offline">Offline</span><button v-if="!mediaStorageNotice.dismissible" class="media-storage-notice-detail-toggle" type="button" :aria-expanded="String(!mediaStorageNoticeCompact)" @click="toggleMediaStorageNotice">{{ mediaStorageNoticeCompact ? 'Details' : 'Minimize' }}</button></div>
             <p v-if="!mediaStorageNoticeCompact">{{ mediaStorageNotice.detail }}</p>
             <p v-if="!mediaStorageNoticeCompact && mediaStorageNotice.networkDetail" class="media-storage-network-detail">{{ mediaStorageNotice.networkDetail }}</p>
             <p v-if="!mediaStorageNoticeCompact && mediaStorageNotice.waitingFor?.length" class="media-storage-waiting">{{ mediaStorageNotice.waitingFor.join(' · ') }}</p>
@@ -108,14 +121,14 @@
             <small v-if="!mediaStorageNoticeCompact && mediaStorageNotice.path" class="media-storage-path">Destination · {{ mediaStorageNotice.path }}</small>
           </div>
         </section>
-        <div v-if="networkNotice" class="network-notice" role="status"><span class="network-notice-message">{{ networkNotice }}</span><button v-if="networkNotice.includes('HTTP 429') || networkNotice.includes('YourTube local server is unreachable')" class="network-notice-dismiss" type="button" aria-label="Dismiss message" @click="dismissedNetworkNotice = networkNotice; networkNotice = ''">×</button></div>
-        <div v-if="actionNotice" class="action-notice" :class="{ error: actionError }" role="status"><span>{{ actionNotice }}</span><button type="button" aria-label="Dismiss message" @click="actionNotice = ''">×</button></div>
-        <div v-if="error" class="action-notice error" role="alert"><span>{{ error }}</span><button type="button" aria-label="Dismiss message" @click="error = ''">×</button></div>
-        <div v-if="searchError" class="action-notice error" role="alert"><span>{{ searchError }}</span><button type="button" aria-label="Dismiss message" @click="searchError = ''">×</button></div>
-        <div v-if="backgroundQueueError" class="action-notice error" role="alert"><span>{{ backgroundQueueError }}</span><button type="button" aria-label="Dismiss message" @click="backgroundQueueError = ''">×</button></div>
-        <div v-if="playlistOperationError && playlistOperationPlaylistId === selectedPlaylist?.id" class="action-notice error" role="alert"><span>{{ playlistOperationError }}</span><button type="button" aria-label="Dismiss message" @click="playlistOperationError = ''">×</button></div>
-        <div v-if="homepageCategoryError" class="action-notice error" role="alert"><span>{{ homepageCategoryError }}</span><button type="button" aria-label="Dismiss message" @click="homepageCategoryError = ''">×</button></div>
-        <div v-if="playlistRedownloadResult && playlistRedownloadPlaylistId === selectedPlaylist?.id" class="playlist-redownload-status" role="status" aria-live="polite"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg><span><strong>{{ playlistRedownloadResult.queued ? `Queued ${playlistRedownloadResult.queued} ${playlistRedownloadResult.queued === 1 ? 'video' : 'videos'}` : 'Playlist checked' }}</strong><span>{{ playlistRedownloadResult.alreadyLocal }} already local<span v-if="playlistRedownloadResult.alreadyQueued"> · {{ playlistRedownloadResult.alreadyQueued }} already queued</span><span v-if="playlistRedownloadResult.paused"> · {{ playlistRedownloadResult.paused }} paused</span><span v-if="playlistRedownloadResult.skipped"> · {{ playlistRedownloadResult.skipped }} unavailable or excluded</span><span v-if="playlistRedownloadResult.captureIncomplete"> · This playlist is still collecting; run this again after collection finishes to queue the remaining videos</span></span></span><button type="button" aria-label="Dismiss message" @click="playlistRedownloadResult = null">×</button></div>
+        <app-notice v-if="networkNotice && currentView !== 'home'" :message="networkNotice" tone="warning" @dismiss="consumeNotice('networkNotice')"></app-notice>
+        <app-notice v-if="actionNotice" :message="actionNotice" :tone="actionError ? 'error' : 'success'" @dismiss="consumeNotice('actionNotice')"></app-notice>
+        <app-notice v-if="error" :message="error" tone="error" @dismiss="consumeNotice('error')"></app-notice>
+        <app-notice v-if="searchError" :message="searchError" tone="error" @dismiss="consumeNotice('searchError')"></app-notice>
+        <app-notice v-if="backgroundQueueError" :message="backgroundQueueError" tone="error" @dismiss="consumeNotice('backgroundQueueError')"></app-notice>
+        <app-notice v-if="playlistOperationError && playlistOperationPlaylistId === selectedPlaylist?.id" :message="playlistOperationError" tone="error" @dismiss="consumeNotice('playlistOperationError')"></app-notice>
+        <app-notice v-if="homepageCategoryError && currentView !== 'home'" :message="homepageCategoryError" tone="error" @dismiss="consumeNotice('homepageCategoryError')"></app-notice>
+        <div v-if="playlistRedownloadResult && playlistRedownloadPlaylistId === selectedPlaylist?.id" class="playlist-redownload-status" role="status" aria-live="polite"><svg class="ui-icon" aria-hidden="true"><use href="#yt-icon-download"></use></svg><span><strong>{{ playlistRedownloadResult.queued ? `Queued ${playlistRedownloadResult.queued} ${playlistRedownloadResult.queued === 1 ? 'video' : 'videos'}` : 'Playlist checked' }}</strong><span>{{ playlistRedownloadResult.alreadyLocal }} already local<span v-if="playlistRedownloadResult.alreadyQueued"> · {{ playlistRedownloadResult.alreadyQueued }} already queued</span><span v-if="playlistRedownloadResult.paused"> · {{ playlistRedownloadResult.paused }} paused</span><span v-if="playlistRedownloadResult.skipped"> · {{ playlistRedownloadResult.skipped }} unavailable or excluded</span><span v-if="playlistRedownloadResult.captureIncomplete"> · This playlist is still collecting; run this again after collection finishes to queue the remaining videos</span></span></span></div>
         <div v-if="currentView === 'playlists' && selectedPlaylist?.source === 'youtube' && !selectedPlaylist.isComplete" class="action-notice playlist-capture-notice" :class="{ error: playlistCaptureStatus === 'error' }" role="status"><span><strong>{{ playlistCaptureHeading }}</strong>{{ playlistCaptureDetail }}</span><button v-if="playlistCaptureStatus === 'error' || playlistCaptureStatus === 'finished' || playlistCaptureStatus === 'offline'" class="quiet-button" type="button" :disabled="networkMode !== 'online'" @click="retryPlaylistCapture">Try again</button></div>
         <div v-if="currentView === 'channel' && channelCaptureMessage" class="action-notice" :class="{ error: channelCaptureStatus === 'error' }" role="status">{{ channelCaptureMessage }}</div>
       </div>
@@ -162,7 +175,7 @@
           <div v-if="currentView === 'home'" class="chips">
             <button v-for="chip in homepageChips" :key="chip.key" class="chip" :class="{ active: activeChip === chip.key }" :aria-pressed="String(activeChip === chip.key)" @click="selectHomepageChip(chip)">{{ chip.title }}</button>
           </div>
-          <section v-if="currentView === 'search'" class="feed-section" @wheel.passive="onSearchPageWheel">
+          <section v-if="currentView === 'search'" class="feed-section">
             <div class="section-head"><h2>{{ networkMode !== 'online' ? 'Offline search results' : activeSearchSource === 'youtube' ? 'Search results from YouTube' : 'Downloaded search results' }}</h2></div>
             <p class="meta">{{ networkMode !== 'online' ? 'Local media and saved video stubs · stubs need Online to download and play' : activeSearchSource === 'youtube' ? 'Collected YouTube video stubs' : 'Local downloads' }} · “{{ searchTerm }}”<span v-if="searchTotal"> · {{ searchTotal }} matches</span></p>
             <div v-if="searchLoading && !searchResultsReady" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>Gathering the first results</strong>{{ activeSearchSource === 'youtube' ? 'Waiting for matching video stubs from your YouTube feed.' : 'Searching your downloaded videos.' }}</div>
@@ -176,7 +189,8 @@
             <div v-if="searchLoading && searchResultsReady" class="meta" style="padding:18px 0;text-align:center">Loading the next batch…</div>
             <div v-if="searchHasMore && searchResultsReady" id="search-load-trigger" class="search-load-sentinel" role="status" aria-live="polite">
               <span v-if="searchLoading" class="small-spinner" aria-hidden="true"></span>
-              <span>{{ searchLoading ? 'Loading more results…' : 'Keep scrolling for more' }}</span>
+              <span v-if="searchLoading">Loading more results…</span>
+              <button v-else class="home-section-more" type="button" @click="loadMoreSearch">{{ searchError ? 'Retry loading results' : 'Show next 3 rows' }}</button>
             </div>
             <div v-if="searchResultsReady && !visibleSearchVideos.length && !(activeSearchSource === 'youtube' && localSearchTotal > 0)" class="notice"><strong>No matching videos</strong>No collected videos match this term yet.</div>
             <div v-else-if="!searchResultsReady && !searchLoading && !searchError && !(activeSearchSource === 'youtube' && localSearchTotal > 0)" class="notice"><strong>No matching videos</strong>{{ activeSearchSource === 'youtube' ? 'No collected YouTube stubs match this search.' : 'No downloaded videos match this search.' }}</div>
@@ -432,13 +446,13 @@
                     <video-card v-for="video in group.items.slice(0, downloadedGroupVisibleCount(group.key, group.items.length))" :key="video.id" :video="video" source="Downloaded" :show-thumbnail-actions="true" :can-delete="Number(video.downloaded) === 1" :show-expiry="true" :show-file-size="downloadedGroupSort(downloadedKindFilter) === 'biggestFileSize'" :auto-delete-enabled="autoDeleteEnabled" @delete="deleteDownloadedVideo" @postpone="postponeDownloadedVideo" />
                   </div>
                   <div v-if="downloadedGroupHasMore(group.key, group.items.length)" class="home-section-divider downloaded-group-more">
-                    <span class="home-divider-rule"></span><button class="home-section-more" type="button" @click="showMoreDownloadedGroup(group.key)">⌄ Show more</button><span class="home-divider-rule"></span>
+                    <span class="home-divider-rule"></span><button class="home-section-more" type="button" @click="showMoreDownloadedGroup(group.key)">⌄ Show next 3 rows</button><span class="home-divider-rule"></span>
                   </div>
                 </section>
               </template>
               <template v-else>
                 <div v-if="downloadedLoading && downloadedVideosSorted.length === 0" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>Loading your local library</strong>Checking which files are available on this computer and connected drives.</div><div v-else-if="downloadedVideosSorted.length === 0" class="notice"><strong>{{ downloadedCollectionFilter === 'liked' ? 'No downloaded media is liked yet' : downloadedCollectionFilter === 'kept' ? 'No kept downloads yet' : downloadedKindFilter === 'shorts' ? 'No local Shorts yet' : downloadedKindFilter === 'videos' ? 'No local videos yet' : 'No local media yet' }}</strong>{{ downloadedCollectionFilter === 'kept' ? 'Kept media appears here after it is downloaded.' : downloadedCollectionFilter === 'liked' ? 'Like a video or Short to see its local copy here.' : 'Locally available media appears here after a download finishes.' }}</div>
-                <div class="video-grid"><video-card v-for="video in downloadedVisibleVideos" :key="video.id" :video="video" source="Downloaded" :show-thumbnail-actions="true" :can-delete="Number(video.downloaded) === 1" :show-expiry="true" :auto-delete-enabled="autoDeleteEnabled" @delete="deleteDownloadedVideo" @postpone="postponeDownloadedVideo" /></div><div v-if="downloadedHasMoreVisible" class="home-section-divider downloaded-list-more"><span class="home-divider-rule"></span><button class="home-section-more" type="button" @click="showMoreDownloadedVideos">⌄ Show more downloads · {{ downloadedVideosSorted.length - downloadedVisibleCount }} remaining</button><span class="home-divider-rule"></span></div>
+                <div class="video-grid"><video-card v-for="video in downloadedVisibleVideos" :key="video.id" :video="video" source="Downloaded" :show-thumbnail-actions="true" :can-delete="Number(video.downloaded) === 1" :show-expiry="true" :auto-delete-enabled="autoDeleteEnabled" @delete="deleteDownloadedVideo" @postpone="postponeDownloadedVideo" /></div><div v-if="downloadedHasMoreVisible" class="home-section-divider downloaded-list-more"><span class="home-divider-rule"></span><button class="home-section-more" type="button" @click="showMoreDownloadedVideos">⌄ Show next 3 rows</button><span class="home-divider-rule"></span></div>
               </template>
               </div>
             </section>
@@ -526,7 +540,8 @@
                 </div>
               </section>
               <div v-if="historyVideos.length === 0" class="notice"><strong>No watched videos yet</strong>Videos you play here will appear in this list, most recently watched first.</div>
-              <div v-else class="video-grid"><video-card v-for="video in historyVideos" :key="video.id" :video="video" source="Downloaded" /></div>
+              <div v-else class="video-grid"><video-card v-for="video in historyVideos.slice(0, homeVisibleCount('history-grid', historyVideos.length))" :key="video.id" :video="video" source="Downloaded" /></div>
+              <home-load-trigger v-if="homeHasMore('history-grid', historyVideos.length)" @load="toggleHomeMore('history-grid')"></home-load-trigger>
             </section>
           </div>
           <div v-else-if="currentView === 'liked'">
@@ -668,43 +683,52 @@
             </div>
             <nav class="channel-tabs" aria-label="Channel sections"><button v-for="tab in channelTabs" :key="tab.key" class="channel-tab" :class="{ active: channelTab === tab.key }" type="button" @click="openChannelTab(tab.key)"><span>{{ tab.label }}</span><small v-if="channelCaptureLabel(tab.key)" class="channel-tab-state" :class="channelCaptureFor(tab.key)?.status" :title="channelCaptureFor(tab.key)?.message || channelCaptureLabel(tab.key)">{{ channelCaptureLabel(tab.key) }}</small></button></nav>
             <div v-if="channelVideos.length || channelIsLoading" class="video-grid">
-              <video-card v-for="video in channelVideos" :key="video.id" :video="video" source="Channel" />
+              <video-card v-for="video in channelVideos.slice(0, homeVisibleCount('channel-grid:' + channelKey + ':' + channelTab, channelVideos.length))" :key="video.id" :video="video" source="Channel" />
               <article v-for="n in channelSkeletonCount" :key="`channel-skeleton-${n}`" class="channel-skeleton" aria-hidden="true"><div class="channel-skeleton-thumb skeleton-shimmer"></div><div class="channel-skeleton-title skeleton-shimmer"></div><div class="channel-skeleton-meta skeleton-shimmer"></div></article>
             </div>
             <div v-else-if="!channelIsLoading" class="notice"><strong>No videos captured for this section yet</strong>Keep YourTube online and the extension will collect channel cards in the background.</div>
+            <home-load-trigger v-if="homeHasMore('channel-grid:' + channelKey + ':' + channelTab, channelVideos.length)" @load="toggleHomeMore('channel-grid:' + channelKey + ':' + channelTab)"></home-load-trigger>
           </section>
           <template v-else-if="activeChip !== 'all'">
+            <div v-if="networkNotice && serverReachable" class="home-context-notice" :class="networkNotice.includes('connection restored') ? 'is-success' : 'is-warning'" role="status"><span class="home-context-mark" aria-hidden="true">{{ networkNotice.includes('connection restored') ? '✓' : 'i' }}</span><span><strong>{{ networkNotice.includes('connection restored') ? 'Server connected' : 'Connection update' }}</strong><small>{{ networkNotice }}</small></span></div>
             <section class="feed-section home-feed-section">
               <div class="section-head"><h2>{{ activeChip === 'live' ? 'Live feed' : activeHomepageCategory?.title || activeChip }}</h2></div>
               <p v-if="activeChip === 'live'" class="live-feed-intro">Captured from YouTube’s Live shelves and channel Live tabs. Open any card here in YourTube.</p>
               <div v-if="homepageCategoryLoading && !homepageCategoryVideos.length" class="notice"><div class="spinner" style="margin:0 auto 14px"></div><strong>{{ activeChip === 'live' ? 'Loading saved Live feeds' : `Collecting ${activeHomepageCategory?.title || 'this category'}` }}</strong>{{ activeChip === 'live' ? 'Combining Live cards captured from your YouTube homepage and channel Live tabs.' : 'YourTube is saving the videos YouTube shows for this topic.' }}</div>
               <div v-else-if="homepageCategoryVideos.length" class="video-grid"><video-card v-for="video in homepageCategoryVideos.slice(0, homeVisibleCount(`category-${activeChip}`, homepageCategoryVideos.length, 'video'))" :key="video.id" :video="video" :source="activeChip === 'live' ? 'Live' : activeHomepageCategory?.title || activeChip" :offline-stub="networkMode !== 'online' && !video.downloaded" :show-stub-actions="networkMode === 'online'" /></div>
+              <div v-else-if="homepageCategoryError" class="home-context-notice is-warning" role="status"><span class="home-context-mark" aria-hidden="true">i</span><span><strong>This category could not be loaded</strong><small>Retry to refresh its saved videos.</small></span><button class="quiet-button" @click="loadHomepageCategory(true)">Retry</button></div>
               <div v-else class="notice"><strong>{{ activeChip === 'live' ? 'No Live feed items captured yet' : 'No captured videos in this category yet' }}</strong>{{ activeChip === 'live' ? (networkMode === 'online' ? 'Open YouTube’s Live category or a channel’s Live tab with the extension enabled. Captured items will appear here.' : 'No Live feed items are downloaded locally yet.') : networkMode === 'online' ? 'Keep YourTube online and open your signed-in YouTube homepage. The extension will collect the topic results in a background tab.' : 'These topic results are not stored locally yet. Switch YourTube Online to collect them.' }}</div>
-              <div v-if="homeHasMore(`category-${activeChip}`, homepageCategoryVideos.length, 'video') || homepageCategoryHasMore" class="home-section-divider">
-                <span class="home-divider-rule"></span><button class="home-section-more" :disabled="homepageCategoryLoading" @click="showMoreHomepageCategory">⌄ {{ homepageCategoryLoading ? 'Loading…' : 'Show more' }}</button><span class="home-divider-rule"></span>
-              </div>
+              <home-load-trigger v-if="homeHasMore(`category-${activeChip}`, homepageCategoryVideos.length, 'video') || homepageCategoryHasMore || homepageCategoryLoading || homepageCategoryError" :loading="homepageCategoryLoading" :error="homepageCategoryError" :progress="`${homepageCategoryOffset}:${homeExpanded['category-' + activeChip] || 1}`" @load="showMoreHomepageCategory"></home-load-trigger>
             </section>
           </template>
           <template v-else>
-          <div v-if="videos.length === 0 && !externalHomepageGroups.length && !dailyMixVideos.length && !downloadedFeedVideos.length" class="notice">
-            <strong>Your YouTube feed will appear here</strong>
-            Open your signed-in YouTube homepage with the extension enabled. YourTube collects the video cards YouTube renders there.
+          <div v-if="networkNotice && serverReachable" class="home-context-notice" :class="networkNotice.includes('connection restored') ? 'is-success' : 'is-warning'" role="status"><span class="home-context-mark" aria-hidden="true">{{ networkNotice.includes('connection restored') ? '✓' : 'i' }}</span><span><strong>{{ networkNotice.includes('connection restored') ? 'Server connected' : 'Connection update' }}</strong><small>{{ networkNotice }}</small></span></div>
+          <div v-if="serverReachable && !homeInitialLoaded && homeVideosLoadError" class="home-context-notice is-warning" role="status">
+            <span class="home-context-mark" aria-hidden="true">i</span><span><strong>Home feed could not be loaded</strong><small>Retry to load your saved videos.</small></span><button class="quiet-button" type="button" @click="refresh(true)">Retry</button>
           </div>
-          <template v-else>
-            <section class="feed-section home-feed-section">
+          <div v-else-if="serverReachable && !homeInitialLoaded" class="home-context-notice" role="status">
+            <span class="home-load-spinner" aria-hidden="true"></span><span><strong>Preparing your home feed</strong><small>Loading your saved library.</small></span>
+          </div>
+          <div v-if="homeInitialLoaded && videos.length === 0 && !externalHomepageGroups.length && !dailyMixVideos.length && !downloadedFeedVideos.length" class="home-context-notice" role="status">
+            <span class="home-context-mark" aria-hidden="true">i</span><span><strong>Your home feed is ready for its first videos</strong><small>Open your YouTube homepage with the extension enabled to collect video cards.</small></span>
+          </div>
+          <template v-if="videos.length || externalHomepageGroups.length || dailyMixVideos.length || downloadedFeedVideos.length">
+            <section v-if="forYouVideos.length || forYouAgeFilter || homeVideosHasMore" class="feed-section home-feed-section">
               <div class="section-head"><h2>For you</h2><div class="for-you-filter-chips" role="group" aria-label="Filter For you by when videos were grabbed"><button type="button" class="for-you-filter-chip" :class="{ active: forYouAgeFilter === 'recent' }" :aria-pressed="String(forYouAgeFilter === 'recent')" @click="toggleForYouAgeFilter('recent')">Most recent</button><button type="button" class="for-you-filter-chip" :class="{ active: forYouAgeFilter === 'older' }" :aria-pressed="String(forYouAgeFilter === 'older')" @click="toggleForYouAgeFilter('older')">Older</button></div></div>
               <div v-if="forYouVideos.length" class="video-grid"><template v-for="item in homepageVideoItems(forYouVideos, 'for-you')" :key="item.type === 'magic' ? item.playlist.eyebrow + ':' + item.playlist.title : item.video.id"><video-card v-if="item.type === 'video'" :video="item.video" source="homepage" :show-stub-actions="networkMode === 'online'"></video-card><button v-else class="magic-playlist-tile" type="button" :aria-label="`Play ${item.playlist.title}, ${item.playlist.count} videos`" @click="playMagicPlaylist(item.playlist)"><span class="magic-playlist-art"><img :src="item.playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span class="magic-playlist-aura" aria-hidden="true"></span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-playlist-badge">✧ Magic playlist</span><span class="magic-playlist-count">{{ item.playlist.count }} videos</span></span><span class="magic-playlist-copy"><span class="magic-playlist-eyebrow">{{ item.playlist.eyebrow }}</span><span class="magic-playlist-title">{{ item.playlist.title }}</span><span class="magic-playlist-meta">{{ item.playlist.description }}</span></span></button></template></div>
               <div v-else-if="forYouAgeFilter" class="for-you-empty">No stubs in this time range.</div>
-              <div v-if="homeHasMore('for-you', forYouVideos.length, 'video')" class="home-section-divider">
-                <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore('for-you', forYouVideos.length, 'video')">⌄ Show more</button><span class="home-divider-rule"></span>
-              </div>
+              <home-load-trigger v-if="homeHasMore('for-you', forYouVideos.length, 'video') || homeVideosHasMore || homeVideosLoadingMore || homeVideosLoadError" :loading="homeVideosLoadingMore" :error="homeVideosLoadError" @load="showMoreForYou"></home-load-trigger>
             </section>
             <section v-for="group in externalHomepageGroups" :key="`external-${group.key}`" class="feed-section home-feed-section external-source-section">
-              <div class="section-head"><h2>{{ group.title }}</h2><span class="meta">{{ group.videos.length }} {{ group.videos.length === 1 ? 'stub' : 'stubs' }}</span></div>
+              <div class="section-head"><h2>{{ group.title }}</h2><span class="meta">{{ group.videos.length }} {{ group.key === 'x' && xHomepageTopic ? (group.videos.length === 1 ? 'video' : 'videos') : (group.videos.length === 1 ? 'stub' : 'stubs') }}</span></div>
+              <nav v-if="group.key === 'x' && xHomepageTopics.length" class="x-topic-pills" aria-label="X trending topics">
+                <button type="button" class="chip" :class="{ active: !xHomepageTopic }" :aria-pressed="String(!xHomepageTopic)" @click="selectXHomepageTopic('')">All topics</button>
+                <button v-for="topic in xHomepageTopics" :key="topic.key" type="button" class="chip" :class="{ active: xHomepageTopic === topic.key }" :aria-pressed="String(xHomepageTopic === topic.key)" @click="selectXHomepageTopic(topic.key)">{{ topic.title }}</button>
+              </nav>
               <div class="video-grid"><video-card v-for="video in group.videos.slice(0, homeVisibleCount(`external-${group.key}`, group.videos.length, 'video'))" :key="video.id" :video="video" :source="group.source" :offline-stub="networkMode !== 'online' && !video.downloaded" :show-stub-actions="networkMode === 'online'" /></div>
-              <div v-if="homeHasMore(`external-${group.key}`, group.videos.length, 'video')" class="home-section-divider">
-                <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore(`external-${group.key}`)">⌄ Show more</button><span class="home-divider-rule"></span>
-              </div>
+              <p v-if="group.key === 'x' && xHomepageTopic && !group.videos.length && !group.loading && !group.error" class="meta" role="status">No saved videos for this topic yet.</p>
+              <p v-if="group.error" class="meta" role="status">{{ group.error }}</p>
+              <home-load-trigger v-if="homeHasMore(`external-${group.key}`, group.videos.length, 'video') || group.hasMore || group.loading || group.error" :loading="group.loading" :error="group.error" :progress="`${group.offset}:${homeExpanded['external-' + group.key] || 1}`" @load="showMoreExternalHomeFeed(group)"></home-load-trigger>
             </section>
             <section v-if="dailyMixVideos.length" class="daily-mix-feature" aria-labelledby="daily-mix-title">
               <div class="daily-mix-topline">
@@ -716,24 +740,16 @@
             <section v-if="downloadedFeedVideos.length" class="feed-section home-feed-section">
               <div class="section-head"><h2>Downloaded</h2></div>
               <div class="video-grid"><video-card v-for="video in downloadedFeedVideos.slice(0, homeVisibleCount('downloaded-feed', downloadedFeedVideos.length, 'video'))" :key="video.id" :video="video" source="Downloaded" /></div>
-              <div v-if="homeHasMore('downloaded-feed', downloadedFeedVideos.length, 'video')" class="home-section-divider">
-                <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore('downloaded-feed', downloadedFeedVideos.length, 'video')">⌄ Show more</button><span class="home-divider-rule"></span>
-              </div>
+              <home-load-trigger v-if="homeHasMore('downloaded-feed', downloadedFeedVideos.length, 'video')" :progress="homeExpanded['downloaded-feed'] || 1" @load="toggleHomeMore('downloaded-feed')"></home-load-trigger>
             </section>
             <template v-for="section in capturedHomepageSections" :key="section.key">
               <section v-if="section.videos.length" class="feed-section home-feed-section">
                 <div class="section-head"><h2>{{ section.title }}</h2></div>
                 <div v-if="section.kind === 'shorts'" class="shorts-grid"><video-card v-for="video in section.videos.slice(0, homeVisibleCount(`captured-${section.key}`, section.videos.length, 'shorts'))" :key="video.id" :video="video" :source="section.title" :show-stub-actions="networkMode === 'online'" /></div>
                 <div v-else class="video-grid"><template v-for="item in homepageVideoItems(section.videos, `captured-${section.key}`)" :key="item.type === 'magic' ? item.playlist.eyebrow + ':' + item.playlist.title : item.video.id"><video-card v-if="item.type === 'video'" :video="item.video" :source="section.title" :show-stub-actions="networkMode === 'online'"></video-card><button v-else class="magic-playlist-tile" type="button" :aria-label="`Play ${item.playlist.title}, ${item.playlist.count} videos`" @click="playMagicPlaylist(item.playlist)"><span class="magic-playlist-art"><img :src="item.playlist.thumbnail || '/image-placeholder.svg'" alt="" loading="lazy" /><span class="magic-playlist-aura" aria-hidden="true"></span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-sparkle" aria-hidden="true">✦</span><span class="magic-sparkle" aria-hidden="true">✧</span><span class="magic-playlist-badge">✧ Magic playlist</span><span class="magic-playlist-count">{{ item.playlist.count }} videos</span></span><span class="magic-playlist-copy"><span class="magic-playlist-eyebrow">{{ item.playlist.eyebrow }}</span><span class="magic-playlist-title">{{ item.playlist.title }}</span><span class="magic-playlist-meta">{{ item.playlist.description }}</span></span></button></template></div>
-                <div v-if="homeHasMore(`captured-${section.key}`, section.videos.length, section.kind === 'shorts' ? 'shorts' : 'video')" class="home-section-divider">
-                  <span class="home-divider-rule"></span><button class="home-section-more" @click="toggleHomeMore(`captured-${section.key}`)">⌄ Show more</button><span class="home-divider-rule"></span>
-                </div>
+                <home-load-trigger v-if="homeHasMore(`captured-${section.key}`, section.videos.length, section.kind === 'shorts' ? 'shorts' : 'video')" :progress="homeExpanded['captured-' + section.key] || 1" @load="toggleHomeMore(`captured-${section.key}`)"></home-load-trigger>
               </section>
             </template>
-            <div v-if="homeVideosHasMore" class="home-section-divider home-feed-pagination">
-              <span class="home-divider-rule"></span><button class="home-section-more" type="button" :disabled="homeVideosLoadingMore" @click="loadMoreHomeVideos">{{ homeVideosLoadingMore ? 'Loading more videos…' : homeVideosLoadError ? 'Retry loading videos' : 'Load more videos' }}</button><span class="home-divider-rule"></span>
-            </div>
-            <p v-if="homeVideosLoadError" class="meta home-feed-load-error" role="status">{{ homeVideosLoadError }}</p>
           </template>
           </template>
         </main>

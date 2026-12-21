@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import WebTorrent from 'webtorrent';
 import { QBittorrentClient } from '../lib/qbittorrent-client.js';
 import { parseBencode, safeTorrentPath, torrentFileList } from '../lib/torrent-manifest.js';
+import { DEFAULT_STORAGE_RESERVE_BYTES, isWithinStorageRoot, storageFreeBytes } from '../lib/storage-capacity.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const dataDirectory = path.resolve(process.env.YOURTUBE_DATA_DIR || path.join(root, 'data'));
@@ -21,8 +22,38 @@ const mediaSearchRoots = [...new Set(String(process.env.YOURTUBE_MEDIA_SEARCH_DI
 const torrentMediaSearchDirectories = [...new Set([torrentDirectory, ...mediaSearchRoots.map(directory => path.join(directory, 'torrents'))])];
 const externalMediaStorageUnavailable = process.env.YOURTUBE_EXTERNAL_MEDIA_UNAVAILABLE === '1';
 const externalMediaVolumeRoot = String(process.env.YOURTUBE_EXTERNAL_MEDIA_VOLUME_ROOT || '').trim();
-const inboxDirectories = [torrentDirectory, path.join(torrentDirectory, 'incoming')];
+
 const stagingRoot = path.resolve(process.env.YOURTUBE_TORRENT_STAGING_DIR || path.join(dataDirectory, 'torrent-staging'));
+const localStagingRoot = path.resolve(process.env.YOURTUBE_LOCAL_TORRENT_STAGING_DIR || path.join(dataDirectory, 'torrent-staging'));
+const externalStagingRoot = process.env.YOURTUBE_EXTERNAL_TORRENT_STAGING_DIR
+  ? path.resolve(process.env.YOURTUBE_EXTERNAL_TORRENT_STAGING_DIR) : '';
+const localMediaDirectory = path.resolve(process.env.YOURTUBE_LOCAL_MEDIA_DIR || path.join(dataDirectory, 'media'));
+const inboxDirectories = [...new Set([torrentDirectory, path.join(localMediaDirectory, 'torrents')]
+  .flatMap(directory => [directory, path.join(directory, 'incoming')]))];
+const spaceChecks = new Map();
+
+async function hasTorrentStorageSpace(directory) {
+  const prior = spaceChecks.get(directory);
+  if (prior && Date.now() - prior.at < 5_000) return prior.available;
+  const onExternalVolume = externalMediaVolumeRoot && isWithinStorageRoot(externalMediaVolumeRoot, directory);
+  if (onExternalVolume && await externalMediaVolumeUnavailableNow()) return false;
+  const free = await storageFreeBytes(directory);
+  const available = free !== null && free >= DEFAULT_STORAGE_RESERVE_BYTES;
+  spaceChecks.set(directory, { at: Date.now(), available });
+  return available;
+}
+
+async function torrentStagingDirectory(infoHash) {
+  const roots = [...new Set([stagingRoot, externalStagingRoot, localStagingRoot].filter(Boolean))];
+  for (const root of roots) {
+    if (root === externalStagingRoot && await externalMediaVolumeUnavailableNow()) continue;
+    const candidate = path.join(root, infoHash);
+    if ((await stat(candidate).catch(() => null))?.isDirectory()) return candidate;
+  }
+  const root = await hasTorrentStorageSpace(stagingRoot) ? stagingRoot : localStagingRoot;
+  return path.join(root, infoHash);
+}
+
 const acquisitionStatusPath = path.join(dataDirectory, 'torrent-acquisition-status.json');
 const processedDirectory = path.join(dataDirectory, 'torrents', 'processed');
 const failedDirectory = path.join(dataDirectory, 'torrents', 'failed');
@@ -378,11 +409,11 @@ function waitForSelectedFiles(torrent, selectedFiles, totalBytes, infoHash, getA
       try {
       if (stopping) { stop(); return; }
       const decision = await getEpisodeDecision?.();
-      if (decision === 'paused') {
+      if (decision === 'paused' || decision === 'space-paused') {
         if (!pausedByPlan) {
           selectedFiles.forEach(file => file.deselect());
           pausedByPlan = true;
-          await publishAcquisitionStatus({ status: 'paused', stage: 'Paused by you', title: currentJob?.title || 'Torrent media', manifestName: currentJob?.manifestName || '', infoHash, filePath: currentJob?.filePath || '', episodeNumber: currentJob?.episodeNumber || 1, episodeCount: currentJob?.episodeCount || 1, bytesDone: 0, totalBytes, percent: 0, downloadSpeed: 0, uploadSpeed: 0, peerCount: Number(torrent.numPeers) || 0, seeds: Number(torrent.numSeeds) || 0, leechers: Number(torrent.numPeers) || 0 });
+          await publishAcquisitionStatus({ status: 'paused', stage: decision === 'space-paused' ? 'Waiting for storage space' : 'Paused by you', title: currentJob?.title || 'Torrent media', manifestName: currentJob?.manifestName || '', infoHash, filePath: currentJob?.filePath || '', episodeNumber: currentJob?.episodeNumber || 1, episodeCount: currentJob?.episodeCount || 1, bytesDone: 0, totalBytes, percent: 0, downloadSpeed: 0, uploadSpeed: 0, peerCount: Number(torrent.numPeers) || 0, seeds: Number(torrent.numSeeds) || 0, leechers: Number(torrent.numPeers) || 0 });
         }
         return;
       }
@@ -443,12 +474,12 @@ async function waitForQBittorrentFiles(infoHash, selectedFiles, totalBytes, getE
   activeQbittorrentHashes.add(infoHash);
   while (!stopping) {
     const decision = await getEpisodeDecision?.();
-    if (decision === 'paused') {
+    if (decision === 'paused' || decision === 'space-paused') {
       if (!pausedByPlan) {
         await qbittorrent.pause(infoHash);
         pausedByPlan = true;
         await publishAcquisitionStatus({
-          status: 'paused', stage: 'Paused by you', title: currentJob?.title || 'Torrent media',
+          status: 'paused', stage: decision === 'space-paused' ? 'Waiting for storage space' : 'Paused by you', title: currentJob?.title || 'Torrent media',
           manifestName: currentJob?.manifestName || '', infoHash,
           filePath: currentJob?.filePath || '', episodeNumber: currentJob?.episodeNumber || 1,
           episodeCount: currentJob?.episodeCount || 1, bytesDone: 0, totalBytes,
@@ -534,12 +565,13 @@ async function runImporter(args) {
   importerLock = new Promise(resolve => { releaseImport = resolve; });
   await previousImport;
   try {
+    const importMediaDirectory = await hasTorrentStorageSpace(mediaDirectory) ? mediaDirectory : localMediaDirectory;
     return await new Promise((resolve, reject) => {
     if (stopping) { reject(Object.assign(new Error('Torrent acquisition stopped.'), { code: 'WORKER_STOPPED' })); return; }
     const child = spawn(process.execPath, [path.join(root, 'scripts', 'import-torrent.js'), ...args], {
       cwd: root,
       stdio: 'inherit',
-      env: process.env
+      env: { ...process.env, YOURTUBE_MEDIA_DIR: importMediaDirectory }
     });
     activeImporters.add(child);
     let settled = false;
@@ -686,6 +718,7 @@ async function getEpisodeDecision(infoHash, episodeNumber, pendingEpisodeNumbers
   const plan = await readTorrentPlan(infoHash, episodeCount);
   if (plan.paused) return 'paused';
   if (!plan.includedEpisodes.includes(episodeNumber)) return 'skip';
+  if (currentJob.stagingDirectory && !await hasTorrentStorageSpace(currentJob.stagingDirectory)) return 'space-paused';
   const nextNumber = plan.episodeOrder.find(number => pendingEpisodeNumbers.has(number) && plan.includedEpisodes.includes(number));
   return nextNumber && nextNumber !== episodeNumber ? 'preempt' : '';
 }
@@ -879,8 +912,8 @@ async function processTorrentFile(torrentPath) {
   const subtitleFiles = manifest.files.filter(file => supportedSubtitleExtensions.has(path.extname(file.path).toLowerCase()));
   const episodeSubtitles = new Map(videos.map(video => [video, subtitlesForVideo(video, subtitleFiles)]));
   const selectedManifestFiles = [...new Set(videos.flatMap(video => [video, ...episodeSubtitles.get(video)]))];
-  const stagingDirectory = path.join(stagingRoot, infoHash);
-  await mkdir(stagingDirectory, { recursive: true });
+  const stagingDirectory = await torrentStagingDirectory(infoHash);
+  if (await hasTorrentStorageSpace(stagingDirectory)) await mkdir(stagingDirectory, { recursive: true });
   const collectionTitle = manifest.multiFile
     ? path.basename(manifest.torrentName, path.extname(manifest.torrentName)).replace(/[._]+/g, ' ').trim().slice(0, 500) || manifest.torrentName
     : '';
@@ -914,7 +947,7 @@ async function processTorrentFile(torrentPath) {
     }
     await writeJsonFile(collectionFile(infoHash), collection);
   }
-  setCurrentJob({ torrentPath, infoHash, title: collectionTitle || manifest.torrentName, manifestName: path.basename(torrentPath) });
+  setCurrentJob({ torrentPath, infoHash, stagingDirectory, title: collectionTitle || manifest.torrentName, manifestName: path.basename(torrentPath) });
   if (collection) {
     await publishAcquisitionStatus({
       status: 'cooldown', stage: 'Episode selection window', title: currentJob.title,
@@ -1151,8 +1184,8 @@ async function reconcileManagedQBittorrentCollections() {
       try {
         const collection = await readJsonFile(path.join(collectionsDirectory, entry.name));
         if (!collection || collection.infoHash !== infoHash || collection.removedAt || !Array.isArray(collection.episodes)) continue;
-        const stagingDirectory = path.join(stagingRoot, infoHash);
         const [torrent] = await qbittorrent.listTorrents(infoHash);
+        const stagingDirectory = await torrentStagingDirectory(infoHash);
         if (!await isQBittorrentTorrentManaged(stagingDirectory, infoHash, torrent)) continue;
         const qbtFiles = await qbittorrent.getFiles(infoHash);
         const mediaRows = getTorrentMediaRows(infoHash);
@@ -1309,7 +1342,8 @@ async function reconcileManagedQBittorrentCollections() {
 async function listTorrentFiles() {
   const files = [];
   for (const directory of inboxDirectories) {
-    await mkdir(directory, { recursive: true });
+    if (externalMediaVolumeRoot && isWithinStorageRoot(externalMediaVolumeRoot, directory)
+      && await externalMediaVolumeUnavailableNow()) continue;
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.torrent')) continue;
@@ -1492,7 +1526,7 @@ async function stopWorker(signal) {
 }
 
 async function main() {
-  await Promise.all([mkdir(torrentDirectory, { recursive: true }), mkdir(stagingRoot, { recursive: true }),
+  await Promise.all([mkdir(path.join(localMediaDirectory, 'torrents', 'incoming'), { recursive: true }),
     mkdir(processedDirectory, { recursive: true }), mkdir(failedDirectory, { recursive: true }),
     mkdir(collectionsDirectory, { recursive: true }), mkdir(plansDirectory, { recursive: true }),
     mkdir(retryRequestsDirectory, { recursive: true })]);
@@ -1535,8 +1569,10 @@ async function main() {
     console.error(`[torrent-folder] ${qbittorrentStartupError}`);
   }
   for (const directory of inboxDirectories) {
-    await mkdir(directory, { recursive: true });
+    if (externalMediaVolumeRoot && isWithinStorageRoot(externalMediaVolumeRoot, directory)
+      && await externalMediaVolumeUnavailableNow()) continue;
     try {
+      await mkdir(directory, { recursive: true });
       const watcher = watch(directory, () => { void scanInbox(); });
       watcher.on('error', error => console.warn(`[torrent-folder] Folder watch failed for ${directory}:`, error.message || error));
       inboxWatchers.push(watcher);

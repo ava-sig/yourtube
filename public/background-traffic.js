@@ -2,6 +2,8 @@
   const storageKey = 'yourtube-background-traffic-paused-v1';
   const cooldownsKey = `${storageKey}:cooldowns`;
   const eventName = 'yourtube-background-traffic-change';
+  const localStatusPrefix = 'yourtube-local-status-v1:';
+  const localStatusEvent = 'yourtube-local-status';
   const globalLockName = 'yourtube-background-poll-lane-v1';
   const tabId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const schedules = new Map();
@@ -246,8 +248,20 @@
     return true;
   }
 
+  function publishLocalStatus(kind, value) {
+    if (kind === 'connection') window.dispatchEvent(new CustomEvent('yourtube-connection-observed', { detail: value }));
+    // Shared polling may run in a different tab. Publish changes so every
+    // visible tab can update its own UI without running duplicate polls.
+    try {
+      const key = localStatusPrefix + kind;
+      const serialized = JSON.stringify(value);
+      if (localStorage.getItem(key) !== serialized) localStorage.setItem(key, serialized);
+    } catch {}
+  }
+
   const controller = {
     storageKey,
+    publishLocalStatus,
     get paused() { return paused; },
     setPaused(value) {
       const nextPaused = Boolean(value);
@@ -284,6 +298,14 @@
 
   window.yourtubeBackgroundTraffic = controller;
   window.addEventListener('storage', event => {
+    if (event.key?.startsWith(localStatusPrefix) && event.newValue) {
+      try {
+        window.dispatchEvent(new CustomEvent(localStatusEvent, {
+          detail: { kind: event.key.slice(localStatusPrefix.length), value: JSON.parse(event.newValue) }
+        }));
+      } catch {}
+      return;
+    }
     if (event.key !== storageKey) return;
     paused = event.newValue === 'true';
     publish('storage');

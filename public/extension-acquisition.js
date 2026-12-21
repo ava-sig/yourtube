@@ -12,7 +12,7 @@
       button.setAttribute('aria-checked', String(enabled));
       button.setAttribute('aria-label', enabled ? 'Pause automatic source acquisition' : 'Resume automatic source acquisition');
       button.title = error || (enabled
-        ? `Automatic acquisition on · YouTube and both Yahoo Finance video catalogues check every five minutes; X processes one trending topic every 24 hours and follows hashtag subtopics found in its video posts. ${state?.message || ''}`
+        ? `Automatic acquisition on · YouTube and both Yahoo Finance video catalogues check every five minutes. X checks the current Explore topics hourly and retries incomplete topics with backoff. ${state?.message || ''}`
         : 'Automatic acquisition off · click to collect YouTube homepage stubs and Yahoo Finance Videos/Latest stubs every five minutes, plus one X trending topic each day and its video hashtag subtopics. Temporary source tabs close after each capture.');
       button.dataset.state = enabled ? 'on' : 'off';
     }

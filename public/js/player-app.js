@@ -138,6 +138,7 @@ const initialPlayerRouteUrl = (() => {
       let shortsAwaitingFreshItem = false;
       const shortsBatchRequestTimes = new Map();
       const shortsTerminalIds = new Set();
+      const shortsDeferredIds = new Set();
       let shortsFeedItems = [];
       let shortsAllItems = [];
       let shortsFeedHasLoaded = false;
@@ -149,7 +150,8 @@ const initialPlayerRouteUrl = (() => {
       const shortsCanvasActiveSlot = 4;
       let shortsPlaybackGeneration = 0;
       const shortsViewedIds = new Set();
-      const isShortUnplayed = item => Number(item?.viewCount) === 0 && !shortsViewedIds.has(item?.id);
+      const isShortUnplayed = item => !item?.deferredFromShorts && !shortsDeferredIds.has(item?.id)
+        && Number(item?.viewCount) === 0 && !shortsViewedIds.has(item?.id);
       const isShortFeedEligible = item => shortsSource === 'local'
         ? Number(item?.downloaded) === 1
         : isShortUnplayed(item) || (shortsMode && item?.id === videoId && shortsViewedIds.has(item.id));
@@ -647,7 +649,7 @@ const initialPlayerRouteUrl = (() => {
       }
       async function addToPlaybackQueue(video) {
         const id = String(video?.id || '');
-        if (video?.kind === 'short' || !/^[A-Za-z0-9_-]{11}$/.test(id) || id === videoId) return false;
+        if (!/^[A-Za-z0-9_-]{11}$/.test(id) || id === videoId) return false;
         if (readPlaybackQueue().some(item => item.id === id)) return true;
         try {
           const response = await fetch('/api/queue', {
@@ -686,8 +688,9 @@ const initialPlayerRouteUrl = (() => {
           shortsUnseenButton.disabled = true;
           return;
         }
-        const totalShorts = shortsAllItems.length;
-        const unplayedShorts = shortsAllItems.filter(isShortUnplayed).length;
+        const eligibleShorts = shortsAllItems.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id));
+        const totalShorts = eligibleShorts.length;
+        const unplayedShorts = eligibleShorts.filter(isShortUnplayed).length;
         shortsPosition.textContent = `${unplayedShorts.toLocaleString()} / ${totalShorts.toLocaleString()}`;
         shortsPosition.title = `${unplayedShorts.toLocaleString()} not yet played · ${totalShorts.toLocaleString()} captured Shorts`;
         shortsPosition.setAttribute('aria-label', shortsPosition.title);
@@ -837,6 +840,8 @@ const initialPlayerRouteUrl = (() => {
         shortsBatchGroups = [];
         shortsBatchRequestTimes.clear();
         shortsTerminalIds.clear();
+        shortsDeferredIds.clear();
+        window.yourtubeResetDeferredShortsSession?.();
         try {
           sessionStorage.removeItem(shortsLivePlaylistStorageKey);
           sessionStorage.removeItem('yourtube-shorts-batch-groups');
@@ -846,7 +851,7 @@ const initialPlayerRouteUrl = (() => {
       function isLiveShortPlaylistCandidate(item) {
         if (!isShortUnplayed(item)) return false;
         if (Number(item?.downloaded) !== 1) return true;
-        const acquiredAt = Date.parse(item?.acquiredAt || '');
+        const acquiredAt = Date.parse(item?.lastAcquiredAt || item?.acquiredAt || '');
         return shortsLiveSessionIds.has(item?.id) && Number.isFinite(acquiredAt) && acquiredAt >= shortsLiveSessionStartedAt;
       }
       function reconcileShortsBatchGroups() {
@@ -922,6 +927,25 @@ const initialPlayerRouteUrl = (() => {
           if (backgroundTrafficPaused()) break;
           await queueShortsBatch(batchIndex);
         }
+      }
+      function skipUnavailableXShort(result, provider = activeVideoInfo?.sourceProvider) {
+        if (!shortsMode || shortsDirectSelection || shortsSource !== 'live'
+          || String(provider || '').toLowerCase() !== 'x'
+          || !/X did not expose a downloadable video for this post on the latest request/i.test(`${result?.retryError || ''} ${result?.message || ''}`)) return false;
+        const index = shortsFeedItems.findIndex(item => item.id === videoId);
+        const next = shortsFeedItems.slice(index + 1).find(isShortUnplayed);
+        shortsDeferredIds.add(videoId);
+        shortsFeedItems = shortsFeedItems.filter(item => item.id !== videoId);
+        shortsLivePlaylistIds = shortsLivePlaylistIds.filter(id => id !== videoId);
+        reconcileShortsBatchGroups();
+        persistLiveShortsPlaylist();
+        updateShortsControls();
+        const failedId = videoId;
+        if (!next) showShortsCaughtUp();
+        else if (!navigateToShort(next, 'deferred-unavailable-short')) {
+          setTimeout(() => { if (videoId === failedId && shortsMode) navigateToShort(next, 'deferred-unavailable-short'); }, 150);
+        }
+        return true;
       }
       function ensureShortsMediaBufferHost() {
         if (shortsMediaBufferHost?.isConnected) return shortsMediaBufferHost;
@@ -1102,15 +1126,20 @@ const initialPlayerRouteUrl = (() => {
             if (!response.ok) throw new Error('Shorts stubs could not be loaded.');
             if (request !== shortsFeedRequest) return;
             const allShorts = Array.isArray(items) ? items.filter(item => item?.id) : [];
+            for (const item of allShorts) {
+              if (Number(item.downloaded) === 1) shortsDeferredIds.delete(item.id);
+              else if (item.deferredFromShorts) shortsDeferredIds.add(item.id);
+            }
             shortsAllItems = allShorts;
             shortsFeedHasLoaded = true;
             shortsFeedLoadFailed = false;
             shortsFeedLoadedAt = Date.now();
             if (networkMode === 'online' && shortsSource === 'live') {
+              void window.yourtubeRetryDeferredShorts?.(allShorts);
               const currentSessionIds = new Set();
               for (const item of allShorts) {
                 if (!isShortUnplayed(item)) continue;
-                const acquiredAt = Date.parse(item.acquiredAt || '');
+                const acquiredAt = Date.parse(item.lastAcquiredAt || item.acquiredAt || '');
                 const downloadedThisSession = Number(item.downloaded) === 1 && Number.isFinite(acquiredAt) && acquiredAt >= shortsLiveSessionStartedAt;
                 if (downloadedThisSession) currentSessionIds.add(item.id);
               }
@@ -1123,12 +1152,12 @@ const initialPlayerRouteUrl = (() => {
                 window.dispatchEvent(new CustomEvent('yourtube-shorts-live-session-update', { detail: { ids: [...shortsLiveSessionIds] } }));
               }
               const candidates = allShorts.filter(isLiveShortPlaylistCandidate).sort((a, b) => {
-                const seenAt = item => Date.parse(Number(item.downloaded) === 1 ? item.acquiredAt || '' : item.seenAt || item.sourceSeenAt || '') || 0;
+                const seenAt = item => Date.parse(Number(item.downloaded) === 1 ? item.lastAcquiredAt || item.acquiredAt || '' : item.seenAt || item.sourceSeenAt || '') || 0;
                 return seenAt(b) - seenAt(a) || String(a.id).localeCompare(String(b.id));
               });
               const previousPlaylist = shortsLivePlaylistIds.join(',');
               const wasInitialized = shortsLivePlaylistInitialized;
-              const availableById = new Map(allShorts.map(item => [item.id, item]));
+              const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)).map(item => [item.id, item]));
               if (!shortsLivePlaylistInitialized) {
                 shortsLivePlaylistIds = candidates.map(item => item.id);
                 shortsLivePlaylistInitialized = true;
@@ -1201,7 +1230,7 @@ const initialPlayerRouteUrl = (() => {
         }
         if (shortsRail) shortsRail.hidden = !shortsMode;
         if (shortsMode) {
-          if (refreshFeed) void loadShortsFeed();
+          if (refreshFeed && !shortsDirectSelection) void loadShortsFeed();
           updateShortsControls();
           document.title = `${activeVideoInfo?.title || videoId} · Shorts · YourTube`;
         } else {
@@ -1587,13 +1616,13 @@ const initialPlayerRouteUrl = (() => {
         if (networkModeRefreshInFlight) return;
         networkModeRefreshInFlight = true;
         try {
-          const response = await fetch(new URL(`/api/mode?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store' });
+          const response = await fetch(new URL(`/api/mode?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(3000) });
           if (background && backgroundTrafficPaused()) return;
-          const serverWasDown = !serverReachable;
+          if (!response.ok) throw new Error('Local server unavailable');
+          const state = await response.json();
           serverReachable = true;
           serverFailureCount = 0;
-          if (!response.ok) return;
-          const state = await response.json();
+          window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: true });
           const previousMode = networkMode;
           networkMode = state.mode;
           if (previousMode !== networkMode) lastNetworkModeFeedback = '';
@@ -1601,7 +1630,7 @@ const initialPlayerRouteUrl = (() => {
           syncMiniActionButtons();
           offlinePreparation = state.preparation || offlinePreparation;
           updateBackgroundStatus();
-          setNetworkModeFeedback(state.connectivityNotice || (serverWasDown ? 'YourTube server connection restored.' : ''));
+          setNetworkModeFeedback(state.connectivityNotice || '');
           networkModeLabel.textContent = networkMode === 'preparing' ? `Preparing ${offlinePreparation.phase} ${offlinePreparation.completed}/${offlinePreparation.total}` : networkMode === 'offline' ? 'Offline' : 'Online';
           networkModeToggle.setAttribute('aria-checked', String(networkMode === 'online'));
           networkModeToggle.disabled = networkMode === 'preparing';
@@ -1614,8 +1643,10 @@ const initialPlayerRouteUrl = (() => {
           }
           if (shortsMode && previousMode !== networkMode) void loadShortsFeed({ force: true, background, coordinated: background });
         } catch {
+          if (background && backgroundTrafficPaused()) return;
           serverFailureCount += 1;
-          if (serverFailureCount >= 2) {
+          window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: false });
+          if (serverReachable) {
             serverReachable = false;
             networkMode = 'offline';
             searchSource = 'local';
@@ -1626,10 +1657,13 @@ const initialPlayerRouteUrl = (() => {
             networkModeToggle.disabled = false;
             window.postMessage({ type: 'yourtube:mode-change', mode: 'offline' }, location.origin);
             updateBackgroundStatus();
-            setNetworkModeFeedback('YourTube local server is unreachable. The app switched to Local mode, but playback and saved data need the server to be running. Restart the YourTube server; the app will reconnect automatically.', true);
           }
         } finally { networkModeRefreshInFlight = false; }
       }
+      window.addEventListener('yourtube-local-status', event => {
+        if (!backgroundTrafficPaused() && event.detail?.kind === 'connection' && typeof event.detail.value?.reachable === 'boolean'
+          && event.detail.value.reachable !== serverReachable) void refreshNetworkMode();
+      });
       networkModeToggle.addEventListener('click', async () => {
         const mode = networkMode === 'online' ? 'offline' : 'online';
         networkModeToggle.disabled = true;
@@ -2650,9 +2684,12 @@ const initialPlayerRouteUrl = (() => {
           stage.setAttribute('aria-busy', 'true');
         }
         if (shortsMode) {
-          if (!shortsFeedHasLoaded) await loadShortsFeed({ coordinate: false });
+          // Direct selections start from the selected record. The full feed can
+          // perform many filesystem checks, so defer it until playback starts.
+          if (!shortsFeedHasLoaded && !shortsDirectSelection) await loadShortsFeed({ coordinate: false });
           if (startToken !== playerStartToken) return;
           const activeStub = shortsAllItems.find(item => item.id === activeVideoId);
+          if (activeStub?.deferredFromShorts && skipUnavailableXShort({ message: 'X did not expose a downloadable video for this post on the latest request' }, activeStub.sourceProvider)) return;
           if (!shortsDirectSelection && activeStub && shortsSource === 'live' && !isShortUnplayed(activeStub) && !shortsLivePlaylistIds.includes(activeVideoId)) {
             const nextFreshShort = shortsFeedItems.find(item => item.id !== activeVideoId && isShortUnplayed(item));
             if (nextFreshShort) {
@@ -2846,6 +2883,7 @@ const initialPlayerRouteUrl = (() => {
             response = await fetch(`/api/downloads/${activeVideoId}${explicitRetry ? '?retry=1' : ''}`, { method: 'POST' });
             result = await response.json();
             if (startToken !== playerStartToken) return;
+            if (skipUnavailableXShort(result)) return;
             if (!response.ok && response.status !== 202) throw new Error(result.error || 'Could not start the local acquisition.');
           }
           if (result.status !== 'ready') showProgress(result);
@@ -2855,6 +2893,7 @@ const initialPlayerRouteUrl = (() => {
             response = await fetch(`/api/downloads/${activeVideoId}`);
             result = await response.json();
             if (startToken !== playerStartToken) return;
+            if (skipUnavailableXShort(result)) return;
             if (result.status !== 'ready') showProgress(result);
           }
           while (result.status !== 'ready' && !result.playableDuringIntegrity && ['pending', 'running'].includes(result.retryStatus)) {
@@ -2872,6 +2911,7 @@ const initialPlayerRouteUrl = (() => {
             response = await fetch(`/api/downloads/${activeVideoId}`);
             result = await response.json();
             if (startToken !== playerStartToken) return;
+            if (skipUnavailableXShort(result)) return;
             if (result.status === 'downloading') showProgress(result);
           }
           if (startToken !== playerStartToken) return;
@@ -4356,8 +4396,8 @@ const initialPlayerRouteUrl = (() => {
           author.textContent = item.channel || 'Channel unavailable';
           const age = document.createElement('span');
           age.className = 'recent-download-card-age';
-          age.textContent = recentDownloadAge(item.acquiredAt);
-          age.dataset.recentAcquiredAt = item.acquiredAt || '';
+          age.textContent = recentDownloadAge(item.lastAcquiredAt || item.acquiredAt);
+          age.dataset.recentAcquiredAt = item.lastAcquiredAt || item.acquiredAt || '';
           meta.append(author, age);
           copy.append(heading, meta);
           card.append(thumb, copy);
@@ -4714,21 +4754,54 @@ const initialPlayerRouteUrl = (() => {
         while (commentsSnapshotCache.size > 8) commentsSnapshotCache.delete(commentsSnapshotCache.keys().next().value);
       }
       async function fetchCommentsSnapshot(activeVideoId, isCurrent = () => true) {
+        let failures = 0;
+        while (isCurrent() && !backgroundTrafficPaused()) {
+          try {
+            const result = await requestCommentsSnapshot(activeVideoId, isCurrent);
+            if (failures && isCurrent()) {
+              const state = watchApp.querySelector('#comments-state');
+              if (state.dataset.state === 'reconnecting') {
+                state.dataset.state = 'loading';
+                state.innerHTML = '<div class="comments-loading"><span class="small-spinner" aria-hidden="true"></span><span class="comments-loading-copy"><strong>Gathering the conversation</strong></span></div>';
+              }
+            }
+            return result;
+          } catch (error) {
+            if (!isCurrent() || backgroundTrafficPaused()) return null;
+            if (!error.transient) throw error;
+            const state = watchApp.querySelector('#comments-state');
+            state.hidden = false;
+            state.dataset.state = 'reconnecting';
+            state.textContent = 'Local server disconnected. Reconnecting to your comments…';
+            failures += 1;
+            await wait(Math.min(15000, 1500 * 2 ** Math.min(failures - 1, 4)));
+          }
+        }
+        return null;
+      }
+      async function requestCommentsSnapshot(activeVideoId, isCurrent) {
         const traffic = window.yourtubeBackgroundTraffic;
+        const request = async () => {
+          let response;
+          try { response = await fetch(`/api/videos/${activeVideoId}/comments`, { signal: globalThis.AbortSignal?.timeout?.(10000) }); }
+          catch (error) { error.transient = true; throw error; }
+          if (response.status >= 500) throw Object.assign(new Error('Local server is restarting.'), { transient: true });
+          let data;
+          try { data = await response.json(); }
+          catch (error) {
+            if (!response.ok) throw new Error('Comments could not be loaded.');
+            throw Object.assign(new Error('The local server returned an incomplete response.'), { transient: true });
+          }
+          if (!response.ok) throw new Error(data.error || 'Comments could not be loaded.');
+          return data;
+        };
         while (isCurrent() && !backgroundTrafficPaused()) {
           if (!traffic?.run) {
-            const response = await fetch(`/api/videos/${activeVideoId}/comments`);
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Comments could not be loaded.');
+            const data = await request();
             rememberCommentsSnapshot(activeVideoId, data);
             return data;
           }
-          const result = await traffic.run(`comments:${activeVideoId}`, async () => {
-            const response = await fetch(`/api/videos/${activeVideoId}/comments`);
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Comments could not be loaded.');
-            return data;
-          }, { background: true, cooldownMs: 1100 });
+          const result = await traffic.run(`comments:${activeVideoId}`, request, { background: true, cooldownMs: 1100 });
           if (result.status === 'ran') {
             rememberCommentsSnapshot(activeVideoId, result.value);
             return result.value;
@@ -4753,7 +4826,7 @@ const initialPlayerRouteUrl = (() => {
         const fetchButton = watchApp.querySelector('#comments-fetch-now');
         const fetchStatus = watchApp.querySelector('#comments-fetch-status');
         fetchButton.hidden = !isX;
-        fetchButton.disabled = isX && data?.status === 'loading';
+        fetchButton.disabled = isX && data?.status === 'loading' && data?.captureStatus !== 'retry';
         fetchButton.textContent = fetchButton.disabled ? 'Fetching…' : 'Fetch now';
         if (manualCommentsRefreshId && manualCommentsRefreshId !== videoId) {
           manualCommentsRefreshId = '';
@@ -4790,7 +4863,8 @@ const initialPlayerRouteUrl = (() => {
         summary.textContent = isTvmaze
           ? (Number(data?.version) > 0 ? `TVmaze discussion · saved snapshot ${Number(data.version)}.` : 'TVmaze discussion is being collected and versioned locally.')
           : isX
-            ? (data?.status === 'loading' && Number(data?.version) > 0 ? `Fetching X replies · showing saved snapshot ${Number(data.version)}.`
+            ? (data?.captureStatus === 'retry' ? `X reply capture will retry automatically.${Number(data?.version) > 0 ? ` Showing saved snapshot ${Number(data.version)}.` : ''}`
+              : data?.status === 'loading' && Number(data?.version) > 0 ? `Fetching X replies · showing saved snapshot ${Number(data.version)}.`
               : data?.partial ? `Partial X thread saved · snapshot ${Number(data.version) || 1}; remaining replies are queued for capture.`
               : Number(data?.version) > 0 ? `Loaded replies captured from X · saved snapshot ${Number(data.version)}.`
                 : data?.status === 'loading' ? 'X reply capture is queued through the browser metadata pipeline.'
@@ -4854,7 +4928,7 @@ const initialPlayerRouteUrl = (() => {
           pollChannel(data, activeVideoId, requestToken);
           if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true, data.provider, data.sourceUrl);
           while (data.status === 'loading') {
-            await wait(1500);
+            await wait(data.captureStatus === 'retry' ? 15000 : 1500);
             if (!isCurrent() || backgroundTrafficPaused()) return;
             data = await fetchCommentsSnapshot(activeVideoId, isCurrent);
             if (!data) return;
@@ -5233,7 +5307,7 @@ const initialPlayerRouteUrl = (() => {
           const queueRows = queueResponse.ok ? await queueResponse.json() : [];
           if (requestToken !== recommendationsRequestToken || activeVideoId !== videoId) return;
           const queuedVideos = (Array.isArray(queueRows) ? queueRows : [])
-            .filter(item => item.kind !== 'short' && (networkMode !== 'offline' || item.downloaded))
+            .filter(item => networkMode !== 'offline' || item.downloaded)
             .map(item => ({ ...item, queueItemId: item.itemId }));
           list.replaceChildren();
           const queuedIds = new Set(queuedVideos.map(item => item.id));
@@ -6224,6 +6298,15 @@ const initialPlayerRouteUrl = (() => {
         shell.querySelector('.player-title').textContent = videoTitle;
         stage.classList.add('playing');
         stage.replaceChildren(shell);
+        if (shortsMode && shortsDirectSelection && !shortsFeedHasLoaded) {
+          video.addEventListener('playing', () => {
+            const loadNavigation = () => {
+              if (shortsMode && !shortsFeedHasLoaded) void loadShortsFeed({ coordinate: false });
+            };
+            if ('requestIdleCallback' in window) window.requestIdleCallback(loadNavigation, { timeout: 2500 });
+            else setTimeout(loadNavigation, 200);
+          }, { once: true });
+        }
         if (shortsCanvasMotion) requestAnimationFrame(() => {
           if (shortsCanvasMotion.track.isConnected && video.isConnected
             && video.dataset.yourtubeVideoId === activeVideoId) shortsCanvasMotion.track.style.transform = shortsCanvasMotion.to;

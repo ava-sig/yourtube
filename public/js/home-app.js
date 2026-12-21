@@ -12,9 +12,35 @@ function normalizeChannelDisplay(value) {
       const { createApp } = Vue;
       const cardTemplate = document.querySelector('#video-card-template').innerHTML;
       let shortsFeedOpenRequest = 0;
+      const HomeLoadTrigger = {
+        props: { loading: Boolean, error: String, progress: [Number, String] },
+        emits: ['load'],
+        template: `<div class="home-load-trigger" :aria-busy="String(loading)">
+          <div v-if="loading" class="home-load-status" role="status"><span class="home-load-spinner" aria-hidden="true"></span>Loading more videos…</div>
+          <div v-else-if="error" class="home-load-status is-error" role="status"><span>More videos could not be loaded.</span><button type="button" @click="$emit('load')">Retry</button></div>
+          <button v-else class="home-load-fallback" type="button" @click="$emit('load')">Show next 3 rows <span aria-hidden="true">⌄</span></button>
+        </div>`,
+      };
+      const AppNotice = {
+        props: { message: String, tone: { type: String, default: 'info' } },
+        emits: ['dismiss'],
+        template: `<div class="app-message" :class="'is-' + tone" :role="tone === 'error' ? 'alert' : 'status'">
+          <span class="app-message-icon" aria-hidden="true">{{ tone === 'error' ? '!' : tone === 'success' ? '✓' : 'i' }}</span>
+          <span class="app-message-text">{{ message }}</span>
+        </div>`,
+        mounted() { this.startDismissal(); },
+        watch: { message() { this.startDismissal(); } },
+        beforeUnmount() { clearTimeout(this.dismissal); },
+        methods: {
+          startDismissal() {
+            clearTimeout(this.dismissal);
+            this.dismissal = setTimeout(() => this.$emit('dismiss'), this.tone === 'error' ? 10000 : 6000);
+          }
+        }
+      };
       createApp({
-        components: { VideoCard: { props: { video: Object, source: String, showStubActions: { type: Boolean, default: false }, showThumbnailActions: { type: Boolean, default: false }, offlineStub: { type: Boolean, default: false }, canDelete: { type: Boolean, default: false }, showExpiry: { type: Boolean, default: false }, showFileSize: { type: Boolean, default: false }, autoDeleteEnabled: { type: Boolean, default: false }, shortsMode: { type: Boolean, default: false } }, emits: ['delete', 'postpone'], template: cardTemplate, data: () => ({ now: Date.now(), expiryTimer: null, postponing: false, menuOpen: false, avatarFailed: false }), computed: { isShort() { return this.shortsMode || this.video?.kind === 'short'; }, videoHref() { return this.isShort ? `/shorts/${encodeURIComponent(this.video.id)}?yourtubeShortsSelection=direct` : `/watch/${encodeURIComponent(this.video.id)}`; }, sourceLabel() { if (/downloaded|liked/i.test(this.source || '')) return ''; if (this.video.sourceLabel) return this.video.sourceLabel; return `From ${this.source || 'homepage'}`; }, expirySeconds() { return this.video.expiresAt ? Math.ceil((Date.parse(this.video.expiresAt) - this.now) / 1000) : 0; }, pulledAgo() { const timestamp = Date.parse(this.video.sourceSeenAt || this.video.seenAt || this.video.acquiredAt || ''); if (!Number.isFinite(timestamp)) return ''; const elapsed = Math.max(0, this.now - timestamp); if (elapsed > (23 * 60 + 59) * 60_000) return `${Math.max(1, Math.round(elapsed / 86_400_000))}D ago`; const minutes = Math.max(1, Math.floor(elapsed / 60_000)); if (minutes < 60) return `${minutes}m ago`; const hours = Math.floor(minutes / 60); const remainder = minutes % 60; return remainder ? `${hours}h${remainder}m ago` : `${hours}h ago`; }, publishedLabel() { const raw = String(this.video.publishedAt || ''); const precision = this.video.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date'); const exactTime = precision === 'exact' ? Date.parse(raw) : NaN; const platform = this.video.sourceProvider === 'yahoo' ? 'Yahoo Finance' : this.video.sourceProvider === 'x' ? 'X' : 'YouTube'; if (Number.isFinite(exactTime) && exactTime <= this.now) { const elapsed = this.now - exactTime; if (elapsed < 86_400_000) { const minutes = Math.max(1, Math.floor(elapsed / 60_000)); return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`; } return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`; } const age = this.video.publishedAge || this.video.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || ''; if (age) return `First published on ${platform} ${age}`; if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`; return ''; }, sourceUnavailableLabel() { const a = this.video.sourceAvailability || {}; const observed = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const publicLabel = a.status === 'private' ? 'Public check: private' : a.status === 'removed' ? 'YouTube reports removed' : a.status === 'unavailable' ? 'Public check: uncertain' : ''; const browserLabel = a.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : a.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : ''; if (!publicLabel && !browserLabel) return ''; const time = publicLabel && Number.isFinite(observed) ? ` · first observed ${new Date(observed).toLocaleString()}` : ''; return [publicLabel, browserLabel].filter(Boolean).join(' · ') + time; }, sourceAvailabilityTitle() { const a = this.video.sourceAvailability || {}; const lastAvailable = Date.parse(a.lastAvailableAt || ''); const firstUnavailable = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const nextCheck = Date.parse(a.nextCheckAt || ''); const browserChecked = Date.parse(a.browserCheckedAt || ''); return `Public server check · ${a.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailable) ? new Date(lastAvailable).toLocaleString() : 'not confirmed'}. First observed public restriction: ${Number.isFinite(firstUnavailable) ? new Date(firstUnavailable).toLocaleString() : 'unknown'}. ${nextCheck > Date.now() ? `Next public check: ${new Date(nextCheck).toLocaleString()}. ` : ''}${a.browserStatus ? `Signed-in browser status: ${a.browserStatus}${Number.isFinite(browserChecked) ? ` at ${new Date(browserChecked).toLocaleString()}` : ''}. ` : ''}${a.reason || a.browserReason || ''}`; } }, mounted() { if (this.showExpiry || (this.sourceLabel && (this.video.sourceSeenAt || this.video.seenAt)) || this.video.publishedAt || this.video.publishedAge) this.expiryTimer = setInterval(() => { this.now = Date.now(); }, this.showExpiry ? 1000 : 30_000); document.addEventListener('click', this.closeMenuOnOutsideClick); }, beforeUnmount() { clearInterval(this.expiryTimer); document.removeEventListener('click', this.closeMenuOnOutsideClick); }, methods: { toggleMenu() { this.menuOpen = !this.menuOpen; }, handleVideoLink(event) { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); event.stopPropagation(); if (this.offlineStub) this.$root.switchOnlineAndPlay(this.video, { shorts: this.isShort }); else this.$root.openVideoCard(this.video, event); }, closeMenuOnOutsideClick(event) { if (this.menuOpen && !this.$el.contains(event.target)) this.menuOpen = false; }, runAction(action) { this.menuOpen = false; this.$root.performVideoAction(action, this.video); }, channelHref(video) { if (!video?.channelKey) return ''; const key = String(video.channelKey); const path = key.startsWith('@') ? `@${encodeURIComponent(key.slice(1))}` : key.split('/').map(encodeURIComponent).join('/'); return `/channel/${path}/videos`; }, avatarInitials(channel) { return String(channel || '?').trim().split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '?'; }, thumbnailSrc(video) { return video.thumbnail || '/image-placeholder.svg'; }, thumbnailError(event) { const image = event.currentTarget; if (image.dataset.placeholderTried) image.remove(); else { image.dataset.placeholderTried = 'true'; image.src = '/image-placeholder.svg'; } }, viewedLabel(count) { const value = Number(count) || 0; return `Viewed ${value} ${value === 1 ? 'time' : 'times'}`; }, formatExpiry(seconds) { const value = Math.max(0, Number(seconds) || 0); const hours = Math.floor(value / 3600); const minutes = Math.floor(value % 3600 / 60); const secs = value % 60; return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`; }, postpone(video) { if (this.postponing) return; this.postponing = true; this.$emit('postpone', video); setTimeout(() => { this.postponing = false; }, 3000); } } } },
-        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewError: '', historyOverview: null, videos: [], homeVideosOffset: 0, homeVideosHasMore: false, homeVideosLoadingMore: false, homeVideosLoadError: "", homeVideosLoadToken: 0, likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], magicPlaylistCards: [], magicPlaylistSignature: '', magicPlaylistRefreshAttemptedAt: 0, homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], downloadedVisibleCount: 24, downloadedAutoLoadAt: 0, downloadedLoading: false, historyVideos: [], playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, playlistCreateKind: 'manual', smartPlaylistRules: { source: 'all', phrase: '', localOnly: false, unwatchedOnly: false, likedOnly: false, sort: 'newest', limit: 50 }, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', backgroundTrafficPaused: Boolean(window.yourtubeBackgroundTraffic?.paused), serverReachable: true, serverFailureCount: 0, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, mediaStorageNoticeCompact: false, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleCount: 4, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
+        components: { HomeLoadTrigger, AppNotice, VideoCard: { props: { video: Object, source: String, showStubActions: { type: Boolean, default: false }, showThumbnailActions: { type: Boolean, default: false }, offlineStub: { type: Boolean, default: false }, canDelete: { type: Boolean, default: false }, showExpiry: { type: Boolean, default: false }, showFileSize: { type: Boolean, default: false }, autoDeleteEnabled: { type: Boolean, default: false }, shortsMode: { type: Boolean, default: false } }, emits: ['delete', 'postpone'], template: cardTemplate, data: () => ({ now: Date.now(), expiryTimer: null, postponing: false, menuOpen: false, avatarFailed: false }), computed: { isShort() { return this.shortsMode || this.video?.kind === 'short'; }, videoHref() { return this.isShort ? `/shorts/${encodeURIComponent(this.video.id)}?yourtubeShortsSelection=direct` : `/watch/${encodeURIComponent(this.video.id)}`; }, sourceLabel() { if (/downloaded|liked/i.test(this.source || '')) return ''; if (this.video.sourceLabel) return this.video.sourceLabel; return `From ${this.source || 'homepage'}`; }, expirySeconds() { return this.video.expiresAt ? Math.ceil((Date.parse(this.video.expiresAt) - this.now) / 1000) : 0; }, pulledAgo() { const timestamp = Date.parse(this.video.sourceSeenAt || this.video.seenAt || this.video.acquiredAt || ''); if (!Number.isFinite(timestamp)) return ''; const elapsed = Math.max(0, this.now - timestamp); if (elapsed > (23 * 60 + 59) * 60_000) return `${Math.max(1, Math.round(elapsed / 86_400_000))}D ago`; const minutes = Math.max(1, Math.floor(elapsed / 60_000)); if (minutes < 60) return `${minutes}m ago`; const hours = Math.floor(minutes / 60); const remainder = minutes % 60; return remainder ? `${hours}h${remainder}m ago` : `${hours}h ago`; }, publishedLabel() { const raw = String(this.video.publishedAt || ''); const precision = this.video.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date'); const exactTime = precision === 'exact' ? Date.parse(raw) : NaN; const platform = this.video.sourceProvider === 'yahoo' ? 'Yahoo Finance' : this.video.sourceProvider === 'x' ? 'X' : 'YouTube'; if (Number.isFinite(exactTime) && exactTime <= this.now) { const elapsed = this.now - exactTime; if (elapsed < 86_400_000) { const minutes = Math.max(1, Math.floor(elapsed / 60_000)); return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`; } return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`; } const age = this.video.publishedAge || this.video.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || ''; if (age) return `First published on ${platform} ${age}`; if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`; return ''; }, sourceUnavailableLabel() { const a = this.video.sourceAvailability || {}; const observed = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const publicLabel = a.status === 'private' ? 'Public check: private' : a.status === 'removed' ? 'YouTube reports removed' : a.status === 'unavailable' ? 'Public check: uncertain' : ''; const browserLabel = a.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : a.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : ''; if (!publicLabel && !browserLabel) return ''; const time = publicLabel && Number.isFinite(observed) ? ` · first observed ${new Date(observed).toLocaleString()}` : ''; return [publicLabel, browserLabel].filter(Boolean).join(' · ') + time; }, sourceAvailabilityTitle() { const a = this.video.sourceAvailability || {}; const lastAvailable = Date.parse(a.lastAvailableAt || ''); const firstUnavailable = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const nextCheck = Date.parse(a.nextCheckAt || ''); const browserChecked = Date.parse(a.browserCheckedAt || ''); return `Public server check · ${a.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailable) ? new Date(lastAvailable).toLocaleString() : 'not confirmed'}. First observed public restriction: ${Number.isFinite(firstUnavailable) ? new Date(firstUnavailable).toLocaleString() : 'unknown'}. ${nextCheck > Date.now() ? `Next public check: ${new Date(nextCheck).toLocaleString()}. ` : ''}${a.browserStatus ? `Signed-in browser status: ${a.browserStatus}${Number.isFinite(browserChecked) ? ` at ${new Date(browserChecked).toLocaleString()}` : ''}. ` : ''}${a.reason || a.browserReason || ''}`; } }, mounted() { if (this.showExpiry || (this.sourceLabel && (this.video.sourceSeenAt || this.video.seenAt)) || this.video.publishedAt || this.video.publishedAge) this.expiryTimer = setInterval(() => { this.now = Date.now(); }, this.showExpiry ? 1000 : 30_000); document.addEventListener('click', this.closeMenuOnOutsideClick); }, beforeUnmount() { clearInterval(this.expiryTimer); document.removeEventListener('click', this.closeMenuOnOutsideClick); }, methods: { toggleMenu() { this.menuOpen = !this.menuOpen; }, handleVideoLink(event) { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); event.stopPropagation(); if (this.offlineStub) this.$root.switchOnlineAndPlay(this.video, { shorts: this.isShort }); else this.$root.openVideoCard(this.video, event); }, closeMenuOnOutsideClick(event) { if (this.menuOpen && !this.$el.contains(event.target)) this.menuOpen = false; }, runAction(action) { this.menuOpen = false; this.$root.performVideoAction(action, this.video); }, channelHref(video) { if (!video?.channelKey) return ''; const key = String(video.channelKey); const path = key.startsWith('@') ? `@${encodeURIComponent(key.slice(1))}` : key.split('/').map(encodeURIComponent).join('/'); return `/channel/${path}/videos`; }, avatarInitials(channel) { return String(channel || '?').trim().split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '?'; }, thumbnailSrc(video) { return video.thumbnail || '/image-placeholder.svg'; }, thumbnailError(event) { const image = event.currentTarget; if (image.dataset.placeholderTried) image.remove(); else { image.dataset.placeholderTried = 'true'; image.src = '/image-placeholder.svg'; } }, viewedLabel(count) { const value = Number(count) || 0; return `Viewed ${value} ${value === 1 ? 'time' : 'times'}`; }, formatExpiry(seconds) { const value = Math.max(0, Number(seconds) || 0); const hours = Math.floor(value / 3600); const minutes = Math.floor(value % 3600 / 60); const secs = value % 60; return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`; }, postpone(video) { if (this.postponing) return; this.postponing = true; this.$emit('postpone', video); setTimeout(() => { this.postponing = false; }, 3000); } } } },
+        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewError: '', historyOverview: null, videos: [], homeInitialLoaded: false, homeVideosOffset: 0, homeVideosHasMore: false, homeVideosLoadingMore: false, homeVideosLoadError: "", homeVideosLoadToken: 0, xHomepageTopic: '', xHomepageTopicFeed: { videos: [], offset: 0, hasMore: false, loading: false, error: '', token: 0, loadedAt: '' }, externalHomeFeeds: { x: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 }, yahoo: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 } }, likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], magicPlaylistCards: [], magicPlaylistSignature: '', magicPlaylistRefreshAttemptedAt: 0, homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], downloadedVisibleRows: 3, downloadedAutoLoadAt: 0, downloadedLoading: false, historyVideos: [], playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, playlistCreateKind: 'manual', smartPlaylistRules: { source: 'all', phrase: '', localOnly: false, unwatchedOnly: false, likedOnly: false, sort: 'newest', limit: 50 }, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', backgroundTrafficPaused: Boolean(window.yourtubeBackgroundTraffic?.paused), serverReachable: true, serverFailureCount: 0, homeInitialLoaded: false, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, mediaStorageNoticeCompact: false, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleRows: 3, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
         computed: {
           homepageChips() {
             const fallback = [
@@ -28,6 +54,7 @@ function normalizeChannelDisplay(value) {
             return [{ key: 'all', title: 'All' }, ...categories];
           },
           activeHomepageCategory() { return this.homepageCategories.find(category => category.key === this.activeChip) || null; },
+          xHomepageTopics() { return this.homepageCategories.filter(category => category.provider === 'x'); },
           playlistCaptureHeading() {
             if (this.playlistCaptureStatus === 'opening') return 'Opening a background YouTube tab';
             if (this.playlistCaptureStatus === 'capturing') return 'Collecting playlist videos';
@@ -153,7 +180,7 @@ function normalizeChannelDisplay(value) {
           },
           mediaStorageNoticeKey() {
             const storage = this.stats.mediaFolder?.storage || {};
-            if (['detected', 'waiting', 'scanning', 'copying', 'finalizing'].includes(storage.state)) {
+            if (['detected', 'waiting', 'scanning', 'copying', 'finalizing', 'unavailable'].includes(storage.state)) {
               return `${storage.transitionId || `storage-${storage.state}`}\n${storage.state}`;
             }
             const event = storage.lastEvent;
@@ -161,7 +188,7 @@ function normalizeChannelDisplay(value) {
           },
           mediaStorageNotice() {
             const storage = this.stats.mediaFolder?.storage || {};
-            const activeStates = ['detected', 'waiting', 'scanning', 'copying', 'finalizing'];
+            const activeStates = ['detected', 'waiting', 'scanning', 'copying', 'finalizing', 'unavailable'];
             if (activeStates.includes(storage.state)) {
               const totalBytes = Math.max(0, Number(storage.totalBytes) || 0);
               const completedBytes = Math.max(0, Number(storage.completedBytes) || 0);
@@ -171,6 +198,7 @@ function normalizeChannelDisplay(value) {
               const progress = totalBytes ? Math.min(100, Math.round((completedBytes + currentBytes) * 100 / totalBytes))
                 : totalFiles ? Math.min(100, Math.round(completedFiles * 100 / totalFiles)) : 0;
               const titles = {
+                unavailable: 'External drive unavailable',
                 detected: storage.destination === 'local' ? 'Preparing to move your library to this computer' : 'External drive connected',
                 waiting: 'Waiting for a safe time to move the library',
                 scanning: 'Preparing your library move', copying: `Moving your library to ${storage.destination === 'local' ? 'this computer' : 'the external drive'}`,
@@ -186,11 +214,11 @@ function normalizeChannelDisplay(value) {
                 path: storage.targetDirectory || '', currentFile: storage.currentFile || '',
                 waitingFor: Array.isArray(storage.waitingFor) ? storage.waitingFor : [],
                 progress, determinate: totalBytes > 0 || totalFiles > 0,
-                progressLabel: totalFiles
+                progressLabel: storage.state === 'unavailable' ? '' : totalFiles
                   ? `${this.formatCount(completedFiles)} of ${this.formatCount(totalFiles)} assets · ${this.formatBytes(Math.min(totalBytes, completedBytes + currentBytes))} of ${this.formatBytes(totalBytes)}`
                   : storage.state === 'scanning' && Number(storage.scannedFiles) > 0
                     ? `Scanning · ${this.formatCount(storage.scannedFiles)} assets found · ${this.formatBytes(storage.scannedBytes)}`
-                    : 'Scanning for media and supporting assets', dismissible: false
+                    : storage.state === 'unavailable' ? '' : 'Scanning for media and supporting assets', dismissible: false
               };
             }
 
@@ -242,6 +270,7 @@ function normalizeChannelDisplay(value) {
             return this.offlineStageCards.find(stage => stage.state === 'waiting') || null;
           },
           statusCurrentMessage() { return this.offlineTransitionActive || this.offlinePreparation.status === 'paused' || this.backgroundPreparationActive ? this.offlinePreparation.message || this.backgroundStatus : this.backgroundStatus; },
+          searchVisibleCount() { return this.searchVisibleRows * this.homepageRowSize('video'); },
           visibleSearchVideos() { return this.searchVideos.slice(0, this.searchVisibleCount); },
           selectedPlaylistItems() { const items = this.selectedPlaylist?.items || []; return this.selectedPlaylist?.kind === 'daily-mix' && this.networkMode !== 'online' ? items.filter(video => Number(video.downloaded) === 1 || this.downloadedVideos.some(localVideo => localVideo.id === video.id)) : items; },
           selectedPlaylistSummary() {
@@ -300,8 +329,8 @@ function normalizeChannelDisplay(value) {
             if (this.channelCaptureStatus === 'error') return 'This section could not be captured. Other sections will continue in the background.';
             return this.channelLoading ? 'Loading saved channel data…' : '';
           },
-          downloadedVisibleVideos() { return this.downloadedVideosSorted.slice(0, this.downloadedVisibleCount); },
-          downloadedHasMoreVisible() { return this.downloadedVideosSorted.length > this.downloadedVisibleCount; },
+          downloadedVisibleVideos() { return this.downloadedVideosSorted.slice(0, this.downloadedVisibleRows * this.homepageRowSize('video')); },
+          downloadedHasMoreVisible() { return this.downloadedVideosSorted.length > this.downloadedVisibleRows * this.homepageRowSize('video'); },
           downloadedVideosSorted() {
             const time = video => Date.parse(video.acquiredAt || video.seenAt || '') || 0;
             const publishedTime = video => this.publishedTimestamp(video);
@@ -470,19 +499,22 @@ function normalizeChannelDisplay(value) {
           },
           capturedHomepageSections() { return this.homepageFeedSections.filter(section => section.kind !== 'for-you' && section.videos.length); },
           externalHomepageGroups() {
-            const videos = Array.isArray(this.videos) ? this.videos : [];
             const providers = [
               { key: 'x', title: 'From X', source: 'X' },
               { key: 'yahoo', title: 'Yahoo Finance', source: 'Yahoo Finance' }
             ];
             const timestamp = video => Date.parse(video.sourceSeenAt || video.seenAt || video.acquiredAt || '') || 0;
             return providers.map(provider => {
+              const topicSelected = provider.key === 'x' && Boolean(this.xHomepageTopic);
+              const feed = topicSelected ? this.xHomepageTopicFeed : this.externalHomeFeeds[provider.key];
+              const videos = feed.videos;
               const items = this.matching(videos.filter(video =>
                 String(video.sourceProvider || '').toLowerCase() === provider.key &&
-                Number(video.downloaded) !== 1 && Number(video.notInterested) !== 1 && Number(video.channelBlocked) !== 1
+                (topicSelected || Number(video.downloaded) !== 1) && Number(video.notInterested) !== 1 && Number(video.channelBlocked) !== 1
               )).sort((a, b) => timestamp(b) - timestamp(a) || String(a.id).localeCompare(String(b.id)));
-              return { ...provider, videos: items, newestAt: timestamp(items[0] || {}) };
-            }).filter(group => group.videos.length).sort((a, b) => b.newestAt - a.newestAt || a.key.localeCompare(b.key));
+              return { ...provider, ...feed, videos: items, newestAt: timestamp(items[0] || {}) };
+            }).filter(group => group.videos.length || group.error || (group.key === 'x' && this.xHomepageTopics.length))
+              .sort((a, b) => b.newestAt - a.newestAt || a.key.localeCompare(b.key));
           },
           normalVideos() { return this.matching((Array.isArray(this.videos) ? this.videos : []).filter(video => Number(video.downloaded) !== 1 && !video.notInterested && !video.channelBlocked && video.kind !== 'short' && String(video.sourceProvider || '').toLowerCase() !== 'x' && String(video.sourceProvider || '').toLowerCase() !== 'yahoo' && video.section === 'home')); },
           forYouVideos() {
@@ -492,7 +524,7 @@ function normalizeChannelDisplay(value) {
             // Automatic stub acquisition updates the video library without replacing
             // YouTube's captured layout. Surface those fresh cards until a later layout
             // capture gives them an explicit placement.
-            const unplaced = this.normalVideos.filter(video => !placedIds.has(video.id)).slice(0, 48);
+            const unplaced = this.normalVideos.filter(video => !placedIds.has(video.id));
             const candidates = captured
               ? [...unplaced, ...captured.videos]
               : sections.length ? [...unplaced] : [...this.normalVideos];
@@ -519,14 +551,14 @@ function normalizeChannelDisplay(value) {
             if (this.networkMode === 'online' && this.shortsSource === 'live') {
               if (this.liveShortsPlaylistActive) {
                 const byVideoId = new Map(videos.map(video => [video.id, video]));
-                return this.liveShortsPlaylistIds.map(id => byVideoId.get(id)).filter(Boolean);
+                return this.liveShortsPlaylistIds.map(id => byVideoId.get(id)).filter(video => video && !video.deferredFromShorts);
               }
               const sessionIds = new Set(this.liveShortsSessionIds);
-              return videos.filter(video => Number(video.viewCount) === 0 && (Number(video.downloaded) !== 1 || (
-                sessionIds.has(video.id) && Number.isFinite(Date.parse(video.acquiredAt || '')) &&
-                Date.parse(video.acquiredAt) >= this.shortsLiveSessionStartedAt
+              return videos.filter(video => !video.deferredFromShorts && Number(video.viewCount) === 0 && (Number(video.downloaded) !== 1 || (
+                sessionIds.has(video.id) && Number.isFinite(Date.parse(video.lastAcquiredAt || video.acquiredAt || '')) &&
+                Date.parse(video.lastAcquiredAt || video.acquiredAt) >= this.shortsLiveSessionStartedAt
               ))).sort((a, b) => {
-                const seenAt = video => Date.parse(Number(video.downloaded) === 1 ? video.acquiredAt || '' : video.seenAt || video.sourceSeenAt || '') || 0;
+                const seenAt = video => Date.parse(Number(video.downloaded) === 1 ? video.lastAcquiredAt || video.acquiredAt || '' : video.seenAt || video.sourceSeenAt || '') || 0;
                 return seenAt(b) - seenAt(a) || String(a.id).localeCompare(String(b.id));
               });
             }
@@ -593,12 +625,6 @@ function normalizeChannelDisplay(value) {
             }
             this.scheduleNoticeDismissal('networkNotice', value, 5500);
           },
-          actionNotice(value) { this.scheduleNoticeDismissal('actionNotice', value, this.actionError ? 8500 : 5000); },
-          error(value) { this.scheduleNoticeDismissal('error', value, 9000); },
-          searchError(value) { this.scheduleNoticeDismissal('searchError', value, 8500); },
-          backgroundQueueError(value) { this.scheduleNoticeDismissal('backgroundQueueError', value, 8500); },
-          playlistOperationError(value) { this.scheduleNoticeDismissal('playlistOperationError', value, 9000); },
-          homepageCategoryError(value) { this.scheduleNoticeDismissal('homepageCategoryError', value, 8500); },
           playlistRedownloadResult(value) { this.scheduleNoticeDismissal('playlistRedownloadResult', value, 7000); },
           mediaStorageNoticeKey(value) { this.scheduleMediaStorageNoticeDismissal(value); }
         },
@@ -678,9 +704,13 @@ function normalizeChannelDisplay(value) {
               if (this.downloadedKindFilter !== 'videos' && ['durationAscending', 'durationDescending'].includes(this.downloadSortOrder)) this.downloadSortOrder = 'newest';
               if (localStorage.getItem('yourtube-search-source') === 'local') this.searchSource = 'local';
             } catch {}
+            this.backgroundTrafficPaused = Boolean(window.yourtubeBackgroundTraffic?.paused);
+            this.syncBackgroundTrafficPolling();
             await this.refreshMode();
             this.backgroundTrafficPaused = Boolean(window.yourtubeBackgroundTraffic?.paused);
             window.addEventListener('yourtube-background-traffic-change', this.onBackgroundTrafficChange);
+            window.addEventListener('yourtube-local-status', this.onSharedLocalStatus);
+            void this.refreshMediaStorageStatus(false);
             window.addEventListener('message', this.onChannelExtensionMessage);
             window.addEventListener('message', this.onPlaylistExtensionMessage);
             window.addEventListener('resize', this.onHomeResize, { passive: true });
@@ -711,7 +741,6 @@ function normalizeChannelDisplay(value) {
             window.addEventListener('pageshow', this.onPageResume);
             window.addEventListener('focus', this.onPageResume);
             window.addEventListener('popstate', this.onAppPopState);
-            window.addEventListener('scroll', this.onSearchScroll, { passive: true });
             document.addEventListener('visibilitychange', this.onVisibilityChange);
             this.searchOutsideHandler = event => {
               const search = document.querySelector('#watch-search');
@@ -735,10 +764,10 @@ function normalizeChannelDisplay(value) {
             window.removeEventListener('message', this.onPlaylistExtensionMessage);
             window.removeEventListener('resize', this.onHomeResize);
             window.removeEventListener('yourtube-background-traffic-change', this.onBackgroundTrafficChange);
+            window.removeEventListener('yourtube-local-status', this.onSharedLocalStatus);
             window.removeEventListener('pageshow', this.onPageResume);
             window.removeEventListener('focus', this.onPageResume);
             window.removeEventListener('popstate', this.onAppPopState);
-            window.removeEventListener('scroll', this.onSearchScroll);
             document.removeEventListener('visibilitychange', this.onVisibilityChange);
           },
         methods: {
@@ -799,10 +828,16 @@ function normalizeChannelDisplay(value) {
               this.mediaStorageNoticeCompact = false;
               return;
             }
-            // Storage transitions can take minutes and drive events are useful once per
-            // browser profile. Keep their text visible until the user dismisses them.
-            // dismissMediaStorageNotice persists that acknowledgement in localStorage.
             this.mediaStorageNoticeCompact = false;
+            if (notice.dismissible) {
+              this.noticeTimers.mediaStorageNotice = setTimeout(() => {
+                if (this.mediaStorageNotice?.id === notice.id) this.dismissMediaStorageNotice();
+              }, ['error', 'unavailable'].includes(notice.state) ? 25000 : 15000);
+            } else if (notice.state !== 'unavailable') {
+              this.noticeTimers.mediaStorageNotice = setTimeout(() => {
+                if (this.mediaStorageNoticeKey === key) this.mediaStorageNoticeCompact = true;
+              }, 12000);
+            }
           },
           toggleMediaStorageNotice() {
             this.mediaStorageNoticeCompact = !this.mediaStorageNoticeCompact;
@@ -1125,6 +1160,7 @@ function normalizeChannelDisplay(value) {
             const playlists = this.homepageMagicAssignments[groupKey] || [];
             const rowSize = this.homepageRowSize('video');
             const visibleCount = this.homeVideoVisibleCount(groupKey, videos.length, playlists.length);
+            const slotLimit = (Number(this.homeExpanded[groupKey]) || 3) * rowSize;
             const visibleVideos = videos.slice(0, visibleCount);
             const items = [];
             let nextPlaylist = 0;
@@ -1133,7 +1169,7 @@ function normalizeChannelDisplay(value) {
               const playlist = playlists[nextPlaylist];
               if (!playlist) return;
               const threshold = rowSize + nextPlaylist * (rowSize - 1);
-              if (index + 1 !== threshold) return;
+              if (index + 1 !== threshold || items.length >= slotLimit) return;
               items.push({ type: 'magic', playlist });
               nextPlaylist += 1;
             });
@@ -1232,11 +1268,6 @@ function normalizeChannelDisplay(value) {
           },
           async miniPlayerAction(action, video) {
             if (!video?.id) return false;
-            if (video.kind === 'short' && action === 'queue') {
-              this.actionError = true;
-              this.actionNotice = 'Shorts stay in the Shorts feed.';
-              return false;
-            }
             const local = video.downloaded === true || Number(video.downloaded) === 1;
             if (action === 'play' && local) {
               this.openVideoCard(video);
@@ -1276,7 +1307,7 @@ function normalizeChannelDisplay(value) {
           },
           async performVideoAction(action, video) {
             if (!video?.id || ['share', 'report'].includes(action)) return false;
-            if (video.kind === 'short' && ['queue', 'watch-later', 'playlist'].includes(action)) return false;
+            if (video.kind === 'short' && ['watch-later', 'playlist'].includes(action)) return false;
             this.actionNotice = '';
             this.actionError = false;
             try {
@@ -1366,7 +1397,7 @@ function normalizeChannelDisplay(value) {
           },
           saveDownloadSortOrder() {
             try { localStorage.setItem('yourtube-downloaded-sort', this.downloadSortOrder); } catch {}
-            this.downloadedVisibleCount = 24;
+            this.downloadedVisibleRows = 3;
           },
           publishedTimestamp(video) {
             const direct = Date.parse(video?.publishedAt || '');
@@ -1499,7 +1530,7 @@ function normalizeChannelDisplay(value) {
           },
           downloadedGroupVisibleCount(key, total) {
             const stateKey = `downloads:${key}`;
-            const rows = Math.max(2, Number(this.homeExpanded[stateKey]) || 2);
+            const rows = Math.max(3, Number(this.homeExpanded[stateKey]) || 3);
             return Math.min(total, rows * this.homepageRowSize('video'));
           },
           downloadedGroupHasMore(key, total) {
@@ -1507,8 +1538,8 @@ function normalizeChannelDisplay(value) {
           },
           showMoreDownloadedGroup(key) {
             const stateKey = `downloads:${key}`;
-            const rows = Math.max(2, Number(this.homeExpanded[stateKey]) || 2);
-            this.homeExpanded = { ...this.homeExpanded, [stateKey]: rows + 2 };
+            const rows = Math.max(3, Number(this.homeExpanded[stateKey]) || 3);
+            this.homeExpanded = { ...this.homeExpanded, [stateKey]: rows + 3 };
           },
           downloadedGroupSort(mode) {
             const key = `downloads:sort:${mode}`;
@@ -1552,7 +1583,7 @@ function normalizeChannelDisplay(value) {
           setDownloadedKindFilter(kind) {
             if (!['all', 'videos', 'shorts', 'channel', 'topic'].includes(kind)) return;
             this.downloadedKindFilter = kind;
-            this.downloadedVisibleCount = 24;
+            this.downloadedVisibleRows = 3;
             if (kind !== 'videos' && ['durationAscending', 'durationDescending'].includes(this.downloadSortOrder)) {
               this.downloadSortOrder = 'newest';
               this.saveDownloadSortOrder();
@@ -1563,22 +1594,42 @@ function normalizeChannelDisplay(value) {
           setDownloadedSourceFilter(source) {
             if (!['all', 'youtube', 'x', 'yahoo', 'torrent'].includes(source)) return;
             this.downloadedSourceFilter = source;
-            this.downloadedVisibleCount = 24;
+            this.downloadedVisibleRows = 3;
             try { localStorage.setItem('yourtube-downloaded-source-filter', source); } catch {}
           },
-          async refreshMode(background = false) {
+          consumeNotice(key) {
+            const message = this[key];
+            if (!message) return;
             try {
-              const response = await fetch(new URL(`/api/mode?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store' });
+              const stored = JSON.parse(sessionStorage.getItem('yourtube-notice-history-v1') || '[]');
+              const history = Array.isArray(stored) ? stored : [];
+              history.push({ key, message: String(message), consumedAt: new Date().toISOString() });
+              sessionStorage.setItem('yourtube-notice-history-v1', JSON.stringify(history.slice(-40)));
+            } catch {}
+            if (key === 'networkNotice') this.dismissedNetworkNotice = String(message);
+            this[key] = '';
+          },
+          async refreshMode(background = false) {
+            const modeController = new AbortController();
+            const modeTimeout = setTimeout(() => modeController.abort(), 3000);
+            try {
+              const response = await fetch(new URL(`/api/mode?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store', signal: modeController.signal });
+              if (background && this.backgroundTrafficPaused) return;
+              if (!response.ok) throw new Error('Local server unavailable');
+              const state = await response.json();
               if (background && this.backgroundTrafficPaused) return;
               const serverWasDown = this.serverReachable === false;
               this.serverReachable = true;
               this.serverFailureCount = 0;
-              if (!response.ok) return;
-              const state = await response.json();
+              window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: true });
+              if (serverWasDown) {
+                void this.refreshMediaStorageStatus(false);
+                if (this.currentView === 'home' && !this.homeInitialLoaded) void this.refresh();
+              }
               const previousMode = this.networkMode;
               this.networkMode = state.mode;
               if (previousMode !== state.mode) this.dismissedNetworkNotice = '';
-              this.networkNotice = state.connectivityNotice || (serverWasDown ? 'YourTube server connection restored.' : '');
+              this.networkNotice = state.connectivityNotice || '';
               this.offlinePreparation = state.preparation || this.offlinePreparation;
               if (typeof state.skipCommentAvatars === 'boolean') this.skipCommentAvatars = state.skipCommentAvatars;
               if (state.mode === this.modeTransitionTarget) this.modeTransitionTarget = '';
@@ -1591,20 +1642,28 @@ function normalizeChannelDisplay(value) {
             } catch {
               if (background && this.backgroundTrafficPaused) return;
               this.serverFailureCount = (Number(this.serverFailureCount) || 0) + 1;
-              if (this.serverFailureCount >= 2) {
+              window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: false });
+              if (this.serverReachable) {
                 this.serverReachable = false;
                 this.networkMode = 'offline';
                 this.searchSource = 'local';
                 this.shortsSource = 'local';
                 this.dismissedNetworkNotice = '';
                 window.postMessage({ type: 'yourtube:mode-change', mode: 'offline' }, location.origin);
-                this.networkNotice = 'YourTube local server is unreachable. The app switched to Local mode, but playback and saved data need the server to be running. Restart the YourTube server; the app will reconnect automatically.';
+                this.networkNotice = '';
               }
-            }
+              return;
+            } finally { clearTimeout(modeTimeout); }
+            if (background && this.backgroundTrafficPaused) return;
+            // The shared polling lane must always be released, including when
+            // the server accepts a connection but never finishes its response.
+            const autoDeleteController = new AbortController();
+            const autoDeleteTimeout = setTimeout(() => autoDeleteController.abort(), 3000);
             try {
-              const response = await fetch(new URL(`/api/auto-delete?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store' });
+              const response = await fetch(new URL(`/api/auto-delete?refresh=${Date.now()}`, window.location.origin), { cache: 'no-store', signal: autoDeleteController.signal });
               if (response.ok) {
                 const state = await response.json();
+                if (background && this.backgroundTrafficPaused) return;
                 this.autoDeleteEnabled = Boolean(state.enabled);
                 this.autoDeleteUpdatedAt = state.updatedAt || '';
                 if (!this.autoDeleteEnabled && this.downloadSortOrder === 'autodeletion') {
@@ -1612,7 +1671,7 @@ function normalizeChannelDisplay(value) {
                   this.saveDownloadSortOrder();
                 }
               }
-            } catch {}
+            } catch {} finally { clearTimeout(autoDeleteTimeout); }
           },
           async toggleAutoDelete() {
             if (this.autoDeleteUpdating) return;
@@ -1788,6 +1847,16 @@ function normalizeChannelDisplay(value) {
           toggleBackgroundTraffic() {
             window.yourtubeBackgroundTraffic?.setPaused(!this.backgroundTrafficPaused);
           },
+          onSharedLocalStatus(event) {
+            const { kind, value } = event.detail || {};
+            if (kind === 'connection' && !this.backgroundTrafficPaused && typeof value?.reachable === 'boolean' && value.reachable !== this.serverReachable) {
+              void this.refreshMode();
+            }
+            if (kind === 'media-storage' && value?.storage) {
+              this.stats = { ...this.stats, mediaFolder: { ...this.stats.mediaFolder, ...value } };
+              this.syncBackgroundTrafficPolling();
+            }
+          },
           onBackgroundTrafficChange(event) {
             this.backgroundTrafficPaused = Boolean(event.detail?.paused);
             this.syncBackgroundTrafficPolling();
@@ -1813,7 +1882,7 @@ function normalizeChannelDisplay(value) {
             const shellActive = () => !document.querySelector('.yourtube-player-route:not([hidden])');
             const shellEnabled = () => shellActive() && !this.backgroundTrafficPaused;
             this.modePollTimer = traffic.schedule('index:mode', () => this.refreshMode(true), {
-              key: 'network-mode', intervalMs: 4000, cooldownMs: 3500, enabled: shellEnabled,
+              key: 'network-mode', intervalMs: 2500, cooldownMs: 2200, enabled: shellEnabled,
               initialDelayMs: 2000, resumeDelayMs: 1400
             });
             this.refreshTimer = traffic.schedule('index:refresh', () => this.refresh(false, true), {
@@ -1822,9 +1891,9 @@ function normalizeChannelDisplay(value) {
             });
             traffic.schedule('index:media-storage-status', () => this.refreshMediaStorageStatus(), {
               key: 'media-storage-status', intervalMs: 3000, cooldownMs: 2500,
-              enabled: () => shellEnabled() && (
+              enabled: () => !this.backgroundTrafficPaused && (
                 ['searching', 'unavailable', 'detected', 'waiting', 'scanning', 'copying', 'finalizing'].includes(this.stats.mediaFolder?.storage?.state)
-                || this.stats.mediaFolder?.storage?.state === 'ready' && this.stats.mediaFolder?.configuredSeparately
+                || this.stats.mediaFolder?.configuredSeparately && this.stats.mediaFolder?.externalVolumeAvailable
               ),
               initialDelayMs: 1200, resumeDelayMs: 1000
             });
@@ -1876,6 +1945,7 @@ function normalizeChannelDisplay(value) {
             try {
               const options = { cache: 'no-store' };
               if (this.currentView === 'home') {
+                for (const provider of ['x', 'yahoo']) void this.loadExternalHomeFeed(provider, { background });
                 const feedResponse = await fetch(`/api/videos?paged=1&limit=24&offset=0&refresh=${Date.now()}`, options);
                 if (!feedResponse.ok) throw new Error('Home feed refresh failed');
                 const feedPage = await feedResponse.json();
@@ -1883,14 +1953,20 @@ function normalizeChannelDisplay(value) {
                 const incomingVideos = Array.isArray(feedPage?.videos) ? feedPage.videos : [];
                 if (shuffle || this.homeVideosOffset === 0) {
                   this.homeVideosLoadToken += 1;
+                  this.homeVideosLoadingMore = false;
                   this.videos = incomingVideos;
                   this.homeVideosOffset = Number(feedPage?.nextOffset) || incomingVideos.length;
+                  this.homeVideosHasMore = feedPage?.hasMore === true;
                 } else {
                   const firstPageIds = new Set(incomingVideos.map(video => video.id));
                   this.videos = [...incomingVideos, ...this.videos.filter(video => !firstPageIds.has(video.id))];
+                  // A refresh of page one cannot tell us whether the last page
+                  // already loaded by the reader has more results.
+                  const firstPageOffset = Number(feedPage?.nextOffset) || incomingVideos.length;
+                  if (this.homeVideosOffset <= firstPageOffset) this.homeVideosHasMore = feedPage?.hasMore === true;
                 }
-                this.homeVideosHasMore = feedPage?.hasMore === true;
                 this.homeVideosLoadError = '';
+                this.homeInitialLoaded = true;
               }
               const downloadQuery = new URLSearchParams({ refresh: String(Date.now()) });
               const magicRefreshNow = Date.now();
@@ -1933,6 +2009,11 @@ function normalizeChannelDisplay(value) {
                 const categories = await homepageCategoriesResponse.json().catch(() => null);
                 if (Array.isArray(categories)) {
                   this.homepageCategories = categories;
+                  if (this.xHomepageTopic) {
+                    const topic = categories.find(category => category.provider === 'x' && category.key === this.xHomepageTopic);
+                    if (!topic) this.selectXHomepageTopic('');
+                    else if (this.xHomepageTopicFeed.loadedAt !== (topic.lastCapturedAt || '')) void this.loadXHomepageTopic();
+                  }
                   if (this.activeChip !== 'all') {
                     const activeCategory = categories.find(category => category.key === this.activeChip);
                     if (!activeCategory && this.activeChip === 'live') void this.loadHomepageCategory(true);
@@ -1964,11 +2045,117 @@ function normalizeChannelDisplay(value) {
               this.error = '';
               if (this.currentView === 'liked' && Date.now() - this.likedLoadedAt > 15000) void this.loadLikedVideos();
               if (this.currentView === 'kept' && Date.now() - this.keptLoadedAt > 15000) void this.loadKeptVideos();
-            } catch { if (!background || !this.backgroundTrafficPaused) this.error = 'Could not connect to the local server.'; }
+            } catch (error) {
+              if (this.currentView === 'home' && !this.homeInitialLoaded && (!background || !this.backgroundTrafficPaused)) {
+                this.homeVideosLoadError = error.message || 'Home feed could not be loaded.';
+              }
+              if ((!background || !this.backgroundTrafficPaused) && !(error instanceof TypeError) && this.serverReachable) {
+                this.error = error.message || 'The library could not be refreshed.';
+              }
+            }
             finally {
               this.refreshing = false;
               this.downloadedLoading = false;
             }
+          },
+          selectXHomepageTopic(key) {
+            if (key === this.xHomepageTopic) return;
+            this.xHomepageTopic = key;
+            this.xHomepageTopicFeed = { videos: [], offset: 0, hasMore: false, loading: false, error: '', token: 0, loadedAt: '' };
+            this.homeExpanded = { ...this.homeExpanded, 'external-x': 3 };
+            if (key) void this.loadXHomepageTopic();
+          },
+          async loadXHomepageTopic({ append = false } = {}) {
+            const key = this.xHomepageTopic;
+            const feed = this.xHomepageTopicFeed;
+            if (!key || feed.loading || (append && !feed.hasMore)) return;
+            const topic = this.xHomepageTopics.find(item => item.key === key);
+            if (!topic) return;
+            const token = ++feed.token;
+            const offset = append ? feed.offset : 0;
+            feed.loading = true;
+            feed.error = '';
+            try {
+              const response = await fetch(`/api/homepage-categories/${encodeURIComponent(key)}/videos?limit=24&offset=${offset}`, { cache: 'no-store' });
+              const page = await response.json();
+              if (!response.ok) throw new Error(page.error || 'X topic videos could not be loaded.');
+              if (this.xHomepageTopic !== key || this.xHomepageTopicFeed !== feed || token !== feed.token) return;
+              const incoming = Array.isArray(page.videos) ? page.videos : [];
+              const ids = new Set(feed.videos.map(video => video.id));
+              feed.videos = append ? [...feed.videos, ...incoming.filter(video => !ids.has(video.id))] : incoming;
+              feed.offset = Number(page.offset || 0) + Number(page.limit || 24);
+              feed.hasMore = page.hasMore === true;
+              feed.loadedAt = topic.lastCapturedAt || '';
+            } catch (error) {
+              if (this.xHomepageTopicFeed === feed) feed.error = error.message || 'X topic videos could not be loaded.';
+            } finally {
+              if (this.xHomepageTopicFeed === feed && token === feed.token) feed.loading = false;
+            }
+          },
+          async loadExternalHomeFeed(provider, { append = false, background = false } = {}) {
+            const feed = this.externalHomeFeeds[provider];
+            if (!feed || feed.loading || (background && this.backgroundTrafficPaused) || (append && !feed.hasMore)) return;
+            const token = ++feed.token;
+            const offset = append ? feed.offset : 0;
+            feed.loading = true;
+            feed.error = '';
+            try {
+              const params = new URLSearchParams({ provider, paged: '1', limit: '24', offset: String(offset) });
+              const response = await fetch(`/api/videos?${params}`, { cache: 'no-store' });
+              const page = await response.json();
+              if (!response.ok) throw new Error(page.error || 'Source stubs could not be loaded.');
+              if (token !== feed.token || (background && this.backgroundTrafficPaused)) return;
+              const incoming = Array.isArray(page.videos) ? page.videos : [];
+              const ids = new Set(incoming.map(video => video.id));
+              feed.videos = append ? [...feed.videos, ...incoming.filter(video => !feed.videos.some(item => item.id === video.id))]
+                : [...incoming, ...(feed.offset > 24 ? feed.videos.filter(video => !ids.has(video.id)) : [])];
+              const nextOffset = Number(page.nextOffset) || 0;
+              // Refreshing the first page must retain the cursor and completion
+              // state of pages the reader has already loaded.
+              const hadExtraPages = !append && feed.offset > nextOffset;
+              feed.offset = hadExtraPages ? feed.offset : Math.max(nextOffset, append ? offset : 0);
+              if (!hadExtraPages) feed.hasMore = page.hasMore === true;
+            } catch (error) {
+              if (token === feed.token) feed.error = error.message || 'Source stubs could not be loaded.';
+            } finally {
+              if (token === feed.token) feed.loading = false;
+            }
+          },
+          async showMoreExternalHomeFeed(group) {
+            const key = `external-${group.key}`;
+            if (group.loading) return;
+            if (group.key === 'x' && this.xHomepageTopic) {
+              if (group.error) {
+                await this.loadXHomepageTopic({ append: group.hasMore });
+                if (this.xHomepageTopicFeed.error) return;
+              }
+              if (this.xHomepageTopicFeed.hasMore && group.videos.length < this.homeNextTarget(key)) {
+                await this.loadXHomepageTopic({ append: true });
+                if (this.xHomepageTopicFeed.error) return;
+              }
+              this.toggleHomeMore(key);
+              return;
+            }
+            if (group.error) {
+              await this.loadExternalHomeFeed(group.key, { append: group.hasMore });
+              return;
+            }
+            if (group.videos.length < this.homeNextTarget(key) && group.hasMore) {
+              await this.loadExternalHomeFeed(group.key, { append: true });
+              if (this.externalHomeFeeds[group.key].error) return;
+            }
+            this.toggleHomeMore(key);
+          },
+          async showMoreForYou() {
+            if (this.homeVideosLoadingMore) return;
+            if (this.homeVideosLoadError) {
+              await this.loadMoreHomeVideos();
+              if (this.homeVideosLoadError) return;
+            } else if (this.homeVideosHasMore && this.forYouVideos.length < this.homeNextTarget('for-you')) {
+              await this.loadMoreHomeVideos();
+              if (this.homeVideosLoadError) return;
+            }
+            this.toggleHomeMore('for-you');
           },
           async loadMoreHomeVideos() {
             if (this.homeVideosLoadingMore || !this.homeVideosHasMore || this.currentView !== 'home' || this.activeChip !== 'all') return;
@@ -1992,12 +2179,18 @@ function normalizeChannelDisplay(value) {
               if (token === this.homeVideosLoadToken) this.homeVideosLoadingMore = false;
             }
           },
-          async refreshMediaStorageStatus() {
-            if (this.backgroundTrafficPaused) return;
+          async refreshMediaStorageStatus(background = true) {
+            if (background && this.backgroundTrafficPaused) return;
             try {
               const response = await fetch(`/api/media-folder/status?refresh=${Date.now()}`, { cache: 'no-store' });
               if (!response.ok) return;
               const folder = await response.json();
+              if (background && this.backgroundTrafficPaused) return;
+              window.yourtubeBackgroundTraffic?.publishLocalStatus('media-storage', {
+                storage: folder.storage, configuredSeparately: folder.configuredSeparately,
+                externalVolumeUnavailable: folder.externalVolumeUnavailable,
+                externalVolumeAvailable: folder.externalVolumeAvailable
+              });
               this.stats = { ...this.stats, mediaFolder: folder };
               this.syncBackgroundTrafficPolling();
             } catch {}
@@ -2580,11 +2773,11 @@ function normalizeChannelDisplay(value) {
           setDownloadedCollectionFilter(filter) {
             if (!['all', 'liked', 'kept'].includes(filter)) return;
             this.downloadedCollectionFilter = filter;
-            this.downloadedVisibleCount = 24;
+            this.downloadedVisibleRows = 3;
             try { localStorage.setItem('yourtube-downloaded-collection-filter', filter); } catch {}
           },
           showMoreDownloadedVideos() {
-            this.downloadedVisibleCount += 24;
+            this.downloadedVisibleRows += 3;
             this.downloadedAutoLoadAt = Date.now();
           },
           async loadShorts() {
@@ -2615,7 +2808,7 @@ function normalizeChannelDisplay(value) {
             const ids = new Set();
             for (const video of Array.isArray(items) ? items : []) {
               if (Number(video?.viewCount) !== 0) continue;
-              const acquiredAt = Date.parse(video?.acquiredAt || '');
+              const acquiredAt = Date.parse(video?.lastAcquiredAt || video?.acquiredAt || '');
               const downloadedThisSession = Number(video?.downloaded) === 1 && Number.isFinite(acquiredAt) && acquiredAt >= this.shortsLiveSessionStartedAt;
               if (video?.id && video.kind === 'short' && downloadedThisSession) ids.add(video.id);
             }
@@ -2629,17 +2822,17 @@ function normalizeChannelDisplay(value) {
           },
           mergeLiveShortsPlaylist(items) {
             if (this.networkMode !== 'online' || this.shortsSource !== 'live' || !this.liveShortsPlaylistActive) return;
-            const available = (Array.isArray(items) ? items : []).filter(video => video?.kind === 'short' && !video.notInterested && !video.channelBlocked);
+            const available = (Array.isArray(items) ? items : []).filter(video => video?.kind === 'short' && !video.notInterested && !video.channelBlocked && !video.deferredFromShorts);
             const availableIds = new Set(available.map(video => video.id));
             const nextIds = this.liveShortsPlaylistIds.filter(id => availableIds.has(id));
             const knownIds = new Set(nextIds);
             const candidates = available.filter(video => {
               if (Number(video.viewCount) !== 0 || knownIds.has(video.id)) return false;
               if (Number(video.downloaded) !== 1) return true;
-              const acquiredAt = Date.parse(video.acquiredAt || '');
+              const acquiredAt = Date.parse(video.lastAcquiredAt || video.acquiredAt || '');
               return this.liveShortsSessionIds.includes(video.id) && Number.isFinite(acquiredAt) && acquiredAt >= this.shortsLiveSessionStartedAt;
             }).sort((a, b) => {
-              const seenAt = video => Date.parse(Number(video.downloaded) === 1 ? video.acquiredAt || '' : video.seenAt || video.sourceSeenAt || '') || 0;
+              const seenAt = video => Date.parse(Number(video.downloaded) === 1 ? video.lastAcquiredAt || video.acquiredAt || '' : video.seenAt || video.sourceSeenAt || '') || 0;
               return seenAt(b) - seenAt(a) || String(a.id).localeCompare(String(b.id));
             });
             for (const video of candidates) {
@@ -2654,7 +2847,9 @@ function normalizeChannelDisplay(value) {
           async openShortsFeed({ replace = false } = {}) {
             const request = ++shortsFeedOpenRequest;
             const startedAtUrl = location.href;
+            if (this.shortsSource === 'live') window.yourtubeResetDeferredShortsSession?.();
             await this.loadShorts();
+            if (this.networkMode === 'online' && this.shortsSource === 'live') void window.yourtubeRetryDeferredShorts?.(this.shortsVideos);
             if (request !== shortsFeedOpenRequest || location.href !== startedAtUrl) return;
             const playable = this.shortsPageVideos[0];
             if (!playable?.id) {
@@ -2669,6 +2864,7 @@ function normalizeChannelDisplay(value) {
             if (!window.yourtubeNavigate?.(path, { replace })) location.assign(path);
           },
           clearLiveShortsPlaylistState() {
+            window.yourtubeResetDeferredShortsSession?.();
             this.liveShortsPlaylistIds = [];
             this.liveShortsPlaylistActive = false;
             try {
@@ -2754,20 +2950,6 @@ function normalizeChannelDisplay(value) {
               event.currentTarget.blur();
             }
           },
-          onSearchDropdownScroll(event) {
-            const element = event.currentTarget;
-            const movedDown = element.scrollTop > (this.searchDropdownLastScrollTop || 0);
-            this.searchDropdownLastScrollTop = element.scrollTop;
-            if (movedDown && element.scrollTop + element.clientHeight >= element.scrollHeight - 72) void this.loadMoreSearch();
-          },
-          onSearchDropdownWheel(event) {
-            const element = event.currentTarget;
-            const atBottom = element.scrollHeight <= element.clientHeight || element.scrollTop + element.clientHeight >= element.scrollHeight - 72;
-            if (event.deltaY > 0 && atBottom && !this.searchLoading && this.searchHasMore) {
-              event.preventDefault();
-              void this.loadMoreSearch();
-            }
-          },
           openFullSearchResults() {
             const term = this.searchTerm;
             this.finishSearchFlow();
@@ -2826,7 +3008,7 @@ function normalizeChannelDisplay(value) {
             this.localSearchPreview = cached?.localVideos?.slice() || [];
             this.localSearchTotal = Number(cached?.localTotal) || 0;
             this.searchOffset = Number(cached?.offset) || 0;
-            this.searchVisibleCount = 4;
+            this.searchVisibleRows = 3;
             this.searchTotal = Number(cached?.total) || 0;
             this.searchHasMore = Boolean(cached?.hasMore) || this.searchVideos.length > this.searchVisibleCount || Boolean(cached && !cached.complete) || Boolean(cached && this.activeSearchSource === 'youtube' && this.networkMode === 'online');
             this.searchResultsReady = Boolean(cached?.complete) || this.searchVideos.length >= 4;
@@ -3026,7 +3208,9 @@ function normalizeChannelDisplay(value) {
           async loadMoreSearch() {
             if (!this.searchResultsReady || !this.searchHasMore || this.searchLoading) return;
             this.searchLoading = true;
-            this.searchVisibleCount += 4;
+            this.searchError = '';
+            const previousVisibleRows = this.searchVisibleRows;
+            this.searchVisibleRows += 3;
             const token = this.searchRequestToken;
             try {
               if (this.searchVisibleCount <= this.searchVideos.length) {
@@ -3049,32 +3233,15 @@ function normalizeChannelDisplay(value) {
               this.searchTotal = Number(result.total) || this.searchTotal;
               this.searchHasMore = Boolean(result.hasMore) || this.searchVisibleCount < this.searchVideos.length || !this.searchSessionComplete;
               this.saveSearchCache();
-            } catch (error) { this.searchError = error.message || 'More search results could not be loaded.'; }
+            } catch (error) {
+              if (token === this.searchRequestToken) {
+                this.searchVisibleRows = previousVisibleRows;
+                this.searchError = error.message || 'More search results could not be loaded.';
+              }
+            }
             finally {
               if (token === this.searchRequestToken) this.searchLoading = false;
             }
-          },
-          onSearchScroll() {
-            const currentY = window.scrollY || 0;
-            const movedDown = currentY > (this.searchLastScrollY || 0);
-            this.searchLastScrollY = currentY;
-            if (movedDown && this.currentView === 'home' && this.activeChip === 'all' && this.homeVideosHasMore
-              && !this.homeVideosLoadingMore && window.innerHeight + currentY >= document.documentElement.scrollHeight - 900) {
-              void this.loadMoreHomeVideos();
-            }
-            if (movedDown && this.currentView === 'downloaded' && !['channel', 'topic'].includes(this.downloadedKindFilter)
-              && this.downloadedHasMoreVisible && Date.now() - this.downloadedAutoLoadAt > 250
-              && window.innerHeight + currentY >= document.documentElement.scrollHeight - 700) {
-              this.showMoreDownloadedVideos();
-            }
-            if (this.currentView !== 'search' || this.searchLoading || !this.searchHasMore || !movedDown) return;
-            const trigger = document.querySelector('#search-load-trigger');
-            if (trigger && trigger.getBoundingClientRect().top <= window.innerHeight + 120) void this.loadMoreSearch();
-          },
-          onSearchPageWheel(event) {
-            if (event.deltaY <= 0 || this.currentView !== 'search' || this.searchLoading || !this.searchHasMore) return;
-            const trigger = document.querySelector('#search-load-trigger');
-            if (trigger && trigger.getBoundingClientRect().top <= window.innerHeight + 120) void this.loadMoreSearch();
           },
           onVisibilityChange() { if (document.visibilityState === 'visible') this.onPageResume(); },
           selectHomepageChip(chip) {
@@ -3121,10 +3288,18 @@ function normalizeChannelDisplay(value) {
               if (requestToken === this.homepageCategoryRequestToken) this.homepageCategoryLoading = false;
             }
           },
-          showMoreHomepageCategory() {
+          async showMoreHomepageCategory() {
+            if (this.homepageCategoryLoading) return;
+            if (this.homepageCategoryError) {
+              await this.loadHomepageCategory(!this.homepageCategoryVideos.length);
+              return;
+            }
             const key = `category-${this.activeChip}`;
-            this.toggleHomeMore(key, this.homepageCategoryVideos.length, 'video');
-            if (this.homepageCategoryHasMore) void this.loadHomepageCategory(false);
+            if (this.homepageCategoryVideos.length < this.homeNextTarget(key) && this.homepageCategoryHasMore) {
+              await this.loadHomepageCategory(false);
+              if (this.homepageCategoryError) return;
+            }
+            this.toggleHomeMore(key);
           },
           orderHomepageLayout(layout, shuffle) {
             if (!shuffle || !Array.isArray(layout?.sections)) return layout;
@@ -3153,12 +3328,19 @@ function normalizeChannelDisplay(value) {
             return { ...layout, sections };
           },
           matching(list = []) { const videos = Array.isArray(list) ? list : []; const query = String(this.query || '').trim().toLowerCase(); return query ? videos.filter(video => `${video?.title || ''} ${video?.channel || ''}`.toLowerCase().includes(query)) : videos; },
-          toggleForYouAgeFilter(filter) { this.forYouAgeFilter = this.forYouAgeFilter === filter ? '' : filter; this.homeExpanded = { ...this.homeExpanded, 'for-you': 1 }; },
+          toggleForYouAgeFilter(filter) { this.forYouAgeFilter = this.forYouAgeFilter === filter ? '' : filter; this.homeExpanded = { ...this.homeExpanded, 'for-you': 3 }; },
           homepageRowSize(kind = 'video') { if (kind === 'shorts') return this.homeViewportWidth <= 620 ? 3 : this.homeViewportWidth <= 1200 ? 5 : 6; return this.homeViewportWidth <= 620 ? 2 : this.homeViewportWidth <= 900 ? 3 : 4; },
-          homeVisibleCount(key, available, kind = 'video') { const rows = Math.max(1, Number(this.homeExpanded[key]) || 1); return Math.min(Math.max(0, Number(available) || 0), rows * this.homepageRowSize(kind)); },
-          homeVideoVisibleCount(key, available, magicCount = (this.homepageMagicAssignments[key] || []).length) { const rowSize = this.homepageRowSize('video'); const fillerCount = Math.max(0, Number(magicCount) || 0) * Math.max(0, rowSize - 1); return Math.min(Math.max(0, Number(available) || 0), this.homeVisibleCount(key, available, 'video') + fillerCount); },
+          homeRowCount(key) { return Math.max(3, Number(this.homeExpanded[key]) || 3); },
+          homeNextTarget(key, kind = 'video') { return (this.homeRowCount(key) + 3) * this.homepageRowSize(kind); },
+          homeVisibleCount(key, available, kind = 'video') { return Math.min(Math.max(0, Number(available) || 0), this.homeRowCount(key) * this.homepageRowSize(kind)); },
+          homeVideoVisibleCount(key, available, magicCount = (this.homepageMagicAssignments[key] || []).length) {
+            const rowSize = this.homepageRowSize('video');
+            const slots = this.homeRowCount(key) * rowSize;
+            const magicSlots = Math.min(Math.max(0, Number(magicCount) || 0), Math.floor((slots - 1) / rowSize));
+            return Math.min(Math.max(0, Number(available) || 0), slots - magicSlots);
+          },
           homeHasMore(key, available, kind = 'video') { const visibleCount = kind === 'video' ? this.homeVideoVisibleCount(key, available) : this.homeVisibleCount(key, available, kind); return (Number(available) || 0) > visibleCount; },
-          toggleHomeMore(key) { const currentRows = Math.max(1, Number(this.homeExpanded[key]) || 1); const nextRows = currentRows === 1 ? 3 : currentRows + 2; this.homeExpanded = { ...this.homeExpanded, [key]: nextRows }; },
+          toggleHomeMore(key) { this.homeExpanded = { ...this.homeExpanded, [key]: this.homeRowCount(key) + 3 }; },
           onHomeResize() { this.homeViewportWidth = window.innerWidth || this.homeViewportWidth; },
           isCollapsed(key) { return Boolean(this.collapsedSections[key]); },
           toggleSection(key) { this.collapsedSections = { ...this.collapsedSections, [key]: !this.isCollapsed(key) }; },

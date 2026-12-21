@@ -58,9 +58,11 @@
       // which otherwise survived this job definition change in local storage.
       if (definition.id === 'x-trends' && ['scheduled', 'retry'].includes(job.status)) {
         const successful = job.lastOutcome === 'success' || (!job.lastOutcome && Boolean(job.lastSuccessAt));
-        const previousBase = successful ? job.lastSuccessAt : job.lastAttemptAt || job.lastSuccessAt;
+        const previousBase = successful ? job.lastSuccessAt : job.lastFinishedAt || job.lastAttemptAt || job.lastSuccessAt;
         const previousTime = timeMs(previousBase);
-        const delay = successful || job.status !== 'retry' ? definition.intervalMs : definition.retryMs;
+        const delay = job.lastOutcome === 'partial'
+          ? Math.min(definition.intervalMs, Math.max(definition.retryMs, Number(job.partialRetryMs) || definition.retryMs))
+          : successful || job.status !== 'retry' ? definition.intervalMs : definition.retryMs;
         const expectedRunAt = Number.isFinite(previousTime) ? previousTime + delay : now + delay;
         const currentRunAt = timeMs(job.nextRunAt);
         if (!Number.isFinite(currentRunAt) || currentRunAt > expectedRunAt) job.nextRunAt = isoAt(expectedRunAt);
@@ -120,16 +122,21 @@
     return schedule;
   }
 
-  function markFinished(raw, jobId, { success = false, message = '', now = Date.now() } = {}) {
+  function markFinished(raw, jobId, { success = false, partial = false, message = '', now = Date.now() } = {}) {
     const schedule = normalize(raw, now);
     const definition = JOBS.find(job => job.id === jobId);
     if (!definition) return schedule;
     const job = schedule.jobs[jobId];
-    const interval = success ? definition.intervalMs : definition.retryMs;
-    job.status = success ? 'scheduled' : 'retry';
-    job.lastOutcome = success ? 'success' : 'failure';
+    const partialStreak = partial ? Math.min(3, (Number(job.partialStreak) || 0) + 1) : 0;
+    const interval = partial ? Math.min(definition.intervalMs, definition.retryMs * 2 ** (partialStreak - 1))
+      : success ? definition.intervalMs : definition.retryMs;
+    job.partialStreak = partialStreak;
+    job.partialRetryMs = partial ? interval : 0;
+    job.status = success && !partial ? 'scheduled' : 'retry';
+    job.lastOutcome = partial ? 'partial' : success ? 'success' : 'failure';
+    job.lastFinishedAt = isoAt(now);
     job.lastMessage = String(message || '').slice(0, 400);
-    if (success) job.lastSuccessAt = isoAt(now);
+    if (success && !partial) job.lastSuccessAt = isoAt(now);
     job.nextRunAt = isoAt(now + interval);
     schedule.updatedAt = isoAt(now);
     return schedule;

@@ -11,14 +11,14 @@ Thanks for helping improve YourTube. It is currently a single-user, local-first 
 
 ## Development setup
 
-Requirements: Node.js 22.5 or newer. The app has no npm package dependencies; Vue is bundled with its license notice. `yt-dlp` and `ffmpeg` are needed for acquisition features.
+Requirements: Node.js 22.5 or newer. Install the locked npm dependencies with `npm ci`. Vue is bundled with its license notice. `yt-dlp` and `ffmpeg` are needed for acquisition features.
 
 ```sh
 npm run dev
 ```
 
-Open <http://127.0.0.1:4173>. For Docker setup, follow [Run in Docker](README.md#run-in-docker). Load the unpacked browser extension from `extension/` for browser-capture changes.
+Open <http://127.0.0.1:4173>. For Docker setup, follow [Run in Docker](docs/README-TECHNICAL.md#run-in-docker). Load the unpacked browser extension from `extension/` for browser-capture changes.
 
 ## Pull requests
 
-Describe the problem and the change, list the user-visible effects, and include the manual verification you performed. Keep changes focused. Do not claim a check passed unless you ran it. There is not yet an automated test suite; release-build and deployment checks are coordinated with the maintainer.
+Describe the problem and the change, list the user-visible effects, and include the manual verification you performed. Keep changes focused. Do not claim a check passed unless you ran it. Run the automated tests in `test/` with `node --test` when relevant. Release-build and deployment checks are coordinated with the maintainer.

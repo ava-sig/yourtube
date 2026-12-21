@@ -34,6 +34,7 @@ const AUTO_ACQUISITION_ENABLED_KEY = 'yourtubeAutoAcquisitionEnabled';
 const AUTO_ACQUISITION_STATE_KEY = 'yourtubeAutoAcquisitionState';
 const AUTO_ACQUISITION_SCHEDULE_KEY = 'yourtubeAutoAcquisitionSchedule';
 const AUTO_ACQUISITION_LEDGER_QUEUE_KEY = 'yourtubeAutoAcquisitionLedgerQueue';
+const AUTO_ACQUISITION_LEDGER_REJECTED_KEY = 'yourtubeAutoAcquisitionLedgerRejected';
 const AUTO_ACQUISITION_ACTIVE_TAB_KEY = 'yourtubeAutoAcquisitionActiveTab';
 const AUTO_ACQUISITION_TABS_KEY = 'yourtubeAutoAcquisitionTabs';
 const AUTO_ACQUISITION_X_TREND_CYCLE_KEY = 'yourtubeAutoAcquisitionXTrendCycle';
@@ -565,19 +566,21 @@ async function captureXReplies(message, sender) {
       throw new Error('This X reply capture is not assigned to the current tab.');
     }
   }
-  const response = await fetch('http://127.0.0.1:4173/api/external-media/replies', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sourceUrl, comments, complete: message?.complete === true,
-      readerVersion: String(message?.readerVersion || ''), ...(captureId ? { captureId } : {}) })
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || `YourTube returned HTTP ${response.status}`);
+  const request = { path: '/api/external-media/replies', body: { sourceUrl, comments, complete: message?.complete === true,
+    readerVersion: String(message?.readerVersion || ''), ...(captureId ? { captureId } : {}) } };
+  let result;
+  try { result = await postSync(request); }
+  catch (error) {
+    if (error.status && error.status < 500) throw error;
+    await enqueueFailedSync(request, error.message || 'The local server is disconnected.');
+    result = { ok: true, queued: true, captured: false, message: 'X replies saved in the extension delivery queue.' };
+  }
   if (captureId) {
     const active = metadataCaptureEntries((await chrome.storage.local.get(METADATA_CAPTURE_KEY))[METADATA_CAPTURE_KEY])
       .find(item => item.captureId === captureId);
     await removeMetadataCapture(active?.videoId || '', sender.tab.id, captureId);
-    if (result.partial) await recordExtensionEvent('capture-retry', result.message || 'Partial X reply snapshot saved; remaining replies will be captured on retry.', active?.videoId || '');
+    if (result.queued) await recordExtensionEvent('capture-retry', result.message, active?.videoId || '');
+    else if (result.partial) await recordExtensionEvent('capture-retry', result.message || 'Partial X reply snapshot saved; remaining replies will be captured on retry.', active?.videoId || '');
     else if (result.captured) await recordExtensionEvent('capture-completed', 'X reply thread snapshot saved to the local metadata library.', active?.videoId || '');
     else if (result.retry) await recordExtensionEvent('capture-retry', result.message || 'X did not render replies yet; the metadata job was rescheduled.', active?.videoId || '');
     else await recordExtensionEvent('capture-cancelled', result.message || 'The saved X source is no longer available for reply capture.', active?.videoId || '');
@@ -888,12 +891,24 @@ async function armAutomaticAcquisitionAlarm(schedule, enabled, online) {
   return when;
 }
 
-async function flushAutomaticAcquisitionLedgerQueue() {
+let acquisitionLedgerMutation = Promise.resolve();
+function serializeAcquisitionLedger(operation) {
+  const result = acquisitionLedgerMutation.then(operation, operation);
+  acquisitionLedgerMutation = result.catch(() => {});
+  return result;
+}
+
+function flushAutomaticAcquisitionLedgerQueue() {
+  return serializeAcquisitionLedger(flushAutomaticAcquisitionLedgerQueueUnlocked);
+}
+
+async function flushAutomaticAcquisitionLedgerQueueUnlocked() {
   const stored = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_QUEUE_KEY);
   const pending = Array.isArray(stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY])
     ? stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY] : [];
   if (!pending.length) return 0;
   const remaining = [];
+  const rejected = [];
   let saved = 0;
   for (let index = 0; index < pending.length; index += 1) {
     const entry = pending[index];
@@ -901,6 +916,11 @@ async function flushAutomaticAcquisitionLedgerQueue() {
       const response = await fetch('http://127.0.0.1:4173/api/extension/acquisition-event', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(entry)
       });
+      if (response.status === 400) {
+        console.warn('[YourTube acquisition][ledger] Retained an invalid ledger entry for inspection.', entry.action);
+        rejected.push({ ...entry, rejectedAt: new Date().toISOString(), status: 400 });
+        continue;
+      }
       if (!response.ok) throw new Error(`YourTube returned HTTP ${response.status}`);
       await response.json().catch(() => ({}));
       saved += 1;
@@ -910,16 +930,23 @@ async function flushAutomaticAcquisitionLedgerQueue() {
       break;
     }
   }
+  if (rejected.length) {
+    const storedRejected = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_REJECTED_KEY);
+    const previous = Array.isArray(storedRejected[AUTO_ACQUISITION_LEDGER_REJECTED_KEY]) ? storedRejected[AUTO_ACQUISITION_LEDGER_REJECTED_KEY] : [];
+    await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_REJECTED_KEY]: [...previous, ...rejected].slice(-1000) });
+  }
   await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_QUEUE_KEY]: remaining.slice(-1000) });
   return saved;
 }
 
-async function recordAutomaticAcquisitionLedgerEntry(entry) {
-  const stored = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_QUEUE_KEY);
-  const queue = Array.isArray(stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY]) ? stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY] : [];
-  queue.push({ ...entry, eventUuid: entry.eventUuid || newAcquisitionUuid(), occurredAt: entry.occurredAt || new Date().toISOString() });
-  await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_QUEUE_KEY]: queue.slice(-1000) });
-  await flushAutomaticAcquisitionLedgerQueue();
+function recordAutomaticAcquisitionLedgerEntry(entry) {
+  return serializeAcquisitionLedger(async () => {
+    const stored = await chrome.storage.local.get(AUTO_ACQUISITION_LEDGER_QUEUE_KEY);
+    const queue = Array.isArray(stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY]) ? stored[AUTO_ACQUISITION_LEDGER_QUEUE_KEY] : [];
+    queue.push({ ...entry, eventUuid: entry.eventUuid || newAcquisitionUuid(), occurredAt: entry.occurredAt || new Date().toISOString() });
+    await chrome.storage.local.set({ [AUTO_ACQUISITION_LEDGER_QUEUE_KEY]: queue.slice(-1000) });
+    await flushAutomaticAcquisitionLedgerQueueUnlocked();
+  });
 }
 
 async function logInterruptedAcquisitionJobs(jobs = []) {
@@ -1577,15 +1604,18 @@ function automaticXTopicSearchUrl(topic) {
 }
 
 async function syncAutomaticXTrendingTopics(tabId, acquisition = {}) {
+  const savedCycle = (await chrome.storage.local.get(AUTO_ACQUISITION_X_TREND_CYCLE_KEY))[AUTO_ACQUISITION_X_TREND_CYCLE_KEY];
+  // Every run must read Explore again. A saved cycle can outlive its trends.
   console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}] Reading the current Explore trend list in tab ${tabId}.`);
   const response = await sendAcquisitionCommand(tabId, {
     type: 'yourtube:read-x-trending-topics', limit: AUTO_ACQUISITION_X_TREND_LIMIT
   }, 45_000);
   if (!response?.ok) throw new Error(response?.error || 'X trending topics could not be read after waiting for the page to render.');
+  console.info(`[YourTube acquisition][X] Explore returned ${response.topics?.length || 0}/${AUTO_ACQUISITION_X_TREND_LIMIT} topics.`, response.diagnostic || {});
   const discovered = (Array.isArray(response.topics) ? response.topics : [])
     .filter(topic => isMeaningfulXTrendQuery(topic?.query || topic?.label) && isXTrendClickSearchUrl(topic?.searchUrl))
     .slice(0, AUTO_ACQUISITION_X_TREND_LIMIT);
-  if (discovered.length < 3) throw new Error(`X exposed only ${discovered.length} usable Explore topics; its homepage topic list was left unchanged.`);
+  if (!discovered.length) throw new Error('X exposed no usable Explore topics; its homepage topic list was left unchanged.');
   const syncResponse = await fetch('http://127.0.0.1:4173/api/x-trending-topics/sync', {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ runId: acquisition.runId || '', complete: response.complete === true, topics: discovered })
@@ -1595,7 +1625,7 @@ async function syncAutomaticXTrendingTopics(tabId, acquisition = {}) {
     throw new Error(saved.error || `YourTube returned HTTP ${syncResponse.status} while saving X Explore topics.`);
   }
   const byQuery = new Map(saved.topics.map(topic => [String(topic.query || '').toLocaleLowerCase().replace(/\s+/g, ' ').trim(), topic]));
-  const topics = discovered.flatMap(topic => {
+  let topics = discovered.flatMap(topic => {
     const stored = byQuery.get(String(topic.query || '').toLocaleLowerCase().replace(/\s+/g, ' ').trim());
     return stored ? [{
       ...topic,
@@ -1606,24 +1636,49 @@ async function syncAutomaticXTrendingTopics(tabId, acquisition = {}) {
       path: [String(stored.label || topic.label)]
     }] : [];
   });
-  if (topics.length < 3) throw new Error('YourTube saved the X trend snapshot, but fewer than three topics could be matched for acquisition.');
-  const storedCycle = (await chrome.storage.local.get(AUTO_ACQUISITION_X_TREND_CYCLE_KEY))[AUTO_ACQUISITION_X_TREND_CYCLE_KEY];
+  if (!topics.length) throw new Error('YourTube saved no matching X topics for acquisition.');
+  // Give unfinished topics priority only when they appear in the fresh list.
+  const remainingKeys = new Set([
+    ...(Array.isArray(savedCycle?.retryTopicKeys) ? savedCycle.retryTopicKeys : []),
+    ...(!savedCycle?.completedAt && Array.isArray(savedCycle?.topics)
+      ? savedCycle.topics.slice(Math.max(0, Number(savedCycle.nextIndex) || 0)).map(topic => topic.topicKey) : [])
+  ]);
+  topics = [...topics.filter(topic => remainingKeys.has(topic.topicKey)), ...topics.filter(topic => !remainingKeys.has(topic.topicKey))];
   await chrome.storage.local.set({ [AUTO_ACQUISITION_X_TREND_CYCLE_KEY]: {
-    cycleNumber: (Number(storedCycle?.cycleNumber) || 0) + 1,
-    topics, nextIndex: 0, startedAt: new Date().toISOString(), completedAt: ''
+    cycleNumber: (Number(savedCycle?.cycleNumber) || 0) + 1,
+    topics, nextIndex: 0, retryTopicKeys: [], complete: saved.complete === true,
+    topicProgress: Object.fromEntries(Object.entries(savedCycle?.topicProgress || {})
+      .filter(([key, value]) => topics.some(topic => topic.topicKey === key) && Date.now() - Number(value?.startedAt || 0) < 60 * 60_000)),
+    startedAt: new Date().toISOString(), completedAt: ''
   } });
-  console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}] Saved ${topics.length} ${saved.complete ? 'current Explore topics' : 'visible Explore topics without retiring unseen topics'}; capturing each now.`,
+  console.info(`[YourTube acquisition][X][run ${acquisition.runId || 'unassigned'}] Saved ${topics.length} freshly observed Explore topics; capturing each now.`,
     topics.map(topic => ({ topicKey: topic.topicKey, label: topic.label, url: topic.searchUrl })));
-  return topics;
+  return { topics, complete: saved.complete === true };
 }
 
 async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionContext, progress = {}) {
   const results = [];
+  const cycle = (await chrome.storage.local.get(AUTO_ACQUISITION_X_TREND_CYCLE_KEY))[AUTO_ACQUISITION_X_TREND_CYCLE_KEY];
+  const startIndex = Math.max(0, Math.min(topics.length, Number(cycle?.nextIndex) || 0));
   let successfulTopics = 0;
   let capturedCount = 0;
-  for (let index = 0; index < topics.length; index += 1) {
+  let pendingTopics = 0;
+  for (let index = startIndex; index < topics.length; index += 1) {
     if (autoAcquisitionCancelRequested || extensionMode !== 'online') break;
     const topic = topics[index];
+    const prior = cycle?.topicProgress?.[topic.topicKey];
+    const progressEntry = prior && Date.now() - Number(prior.startedAt) < 60 * 60_000
+      ? { ...prior } : { startedAt: Date.now(), added: 0 };
+    const remaining = Math.max(0, source.limit - (Number(progressEntry.added) || 0));
+    if (!remaining) {
+      successfulTopics += 1;
+      if (cycle) {
+        cycle.nextIndex = index + 1;
+        if (cycle.nextIndex >= topics.length) cycle.completedAt = new Date().toISOString();
+        await chrome.storage.local.set({ [AUTO_ACQUISITION_X_TREND_CYCLE_KEY]: cycle });
+      }
+      continue;
+    }
     const topicAcquisitionId = newAcquisitionUuid();
     const topicContext = { ...acquisitionContext, acquisitionId: topicAcquisitionId, topicKey: topic.topicKey };
     const topicLabel = String(topic.label || topic.query || 'X Explore topic');
@@ -1654,26 +1709,65 @@ async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionCont
         throw new Error('X did not open the selected trend-click search results.');
       }
       console.info(`[YourTube acquisition][run ${acquisitionContext.runId}][acquisition ${topicAcquisitionId}][x-trends] Capturing topic ${index + 1}/${topics.length}: ${topicLabel}.`);
-      const capture = await sendAcquisitionCommand(tabId, {
-        type: 'yourtube:auto-acquire', provider: 'x', limit: source.limit,
+      const captureCommand = {
+        type: 'yourtube:auto-acquire', provider: 'x', limit: remaining,
         acquisitionRunId: acquisitionContext.runId, acquisitionId: topicAcquisitionId,
         acquisitionJobId: acquisitionContext.jobId,
         acquisitionTopic: topic.path.join(' › '), acquisitionTopicKey: topic.topicKey,
         acquisitionTopicLabel: topicLabel, acquisitionTopicUrl: topic.searchUrl,
         acquisitionDepth: 0, acquisitionPath: topic.path
-      }, 75_000);
+      };
+      let capture = await sendAcquisitionCommand(tabId, captureCommand, 75_000);
+      // Text-heavy and already-saved results can both leave a topic underfilled.
+      // Search the same topic's video results for the remaining associations.
+      if ((!capture?.ok && capture?.diagnostics?.scannedPosts > 0)
+        || (capture?.ok && Number(capture.topicAdded || 0) < remaining)) {
+        const videoSearch = new URL('https://x.com/search');
+        videoSearch.searchParams.set('q', `${topic.query} filter:videos`);
+        videoSearch.searchParams.set('src', 'typed_query');
+        videoSearch.searchParams.set('f', 'live');
+        videoSearch.searchParams.set('yourtube_acquisition_id', acquisitionContext.acquisitionId);
+        console.info(`[YourTube acquisition][X] Topic ${topicLabel} has gaps; trying video-filtered search.`);
+        const firstCapture = capture;
+        try {
+          await navigateAutomaticAcquisitionTab('x', tabId, videoSearch.href);
+          const extra = await sendAcquisitionCommand(tabId, {
+            ...captureCommand, limit: Math.max(1, remaining - (Number(firstCapture?.topicAdded) || 0))
+          }, 75_000);
+          if (extra?.ok) capture = {
+            ...extra, ok: true,
+            count: (Number(firstCapture?.count) || 0) + (Number(extra.count) || 0),
+            topicAdded: (Number(firstCapture?.topicAdded) || 0) + (Number(extra.topicAdded) || 0),
+            message: [firstCapture?.ok && firstCapture.message, extra.message].filter(Boolean).join(' · ')
+          };
+          else if (!firstCapture?.ok) capture = extra;
+        } catch (error) {
+          if (!firstCapture?.ok) throw error;
+          console.warn(`[YourTube acquisition][X] Video search for ${topicLabel} failed:`, error?.message || error);
+        }
+      }
       if (!capture?.ok) throw new Error(capture?.error || capture?.message || 'No X videos could be saved from this trend.');
       successfulTopics += 1;
       capturedCount += Math.max(0, Number(capture.count) || 0);
+      progressEntry.added = (Number(progressEntry.added) || 0) + (Number(capture.topicAdded) || 0);
+      if (cycle) {
+        cycle.topicProgress ||= {};
+        cycle.topicProgress[topic.topicKey] = progressEntry;
+      }
+      if (progressEntry.added < source.limit) {
+        pendingTopics += 1;
+        if (cycle) cycle.retryTopicKeys = [...new Set([...(cycle.retryTopicKeys || []), topic.topicKey])];
+      }
       const result = {
         ...topicContext, provider: 'x', count: Math.max(0, Number(capture.count) || 0),
-        topicLabel, message: `${index + 1}/${topics.length} · ${topicLabel}${capture.message ? ` · ${capture.message}` : ''}`
+        topicLabel, topicAdded: Number(capture.topicAdded) || 0,
+        message: `${index + 1}/${topics.length} · ${topicLabel}${capture.message ? ` · ${capture.message}` : ''}`
       };
       results.push(result);
       await recordAutomaticAcquisitionLedgerEntry({
         ...topicContext, action: 'acquisition.topic.completed', outcome: 'success', reasonCode: 'x-explore-trend',
         sourceComponent: 'extension-acquisition-scheduler', details: {
-          topicLabel, topicQuery: topic.query, topicUrl: topic.searchUrl, count: result.count,
+          topicLabel, topicQuery: topic.query, topicUrl: topic.searchUrl, count: result.count, topicAdded: result.topicAdded,
           durationMs: Date.now() - startedAt, message: capture.message || ''
         }
       });
@@ -1685,6 +1779,8 @@ async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionCont
       const message = String(error?.message || error).slice(0, 300);
       const result = { ...topicContext, provider: 'x', count: 0, topicLabel, message: `Capture unavailable: ${message}` };
       results.push(result);
+      pendingTopics += 1;
+      if (cycle) cycle.retryTopicKeys = [...new Set([...(cycle.retryTopicKeys || []), topic.topicKey])];
       console.warn(`[YourTube acquisition][run ${acquisitionContext.runId}][acquisition ${topicAcquisitionId}][x-trends] Topic ${index + 1}/${topics.length} failed: ${message}`);
       await recordAutomaticAcquisitionLedgerEntry({
         ...topicContext, action: 'acquisition.topic.failed', outcome: 'failure', reasonCode: 'capture-error',
@@ -1697,6 +1793,12 @@ async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionCont
         activeAcquisitionId: topicAcquisitionId, results: [...progress.results, ...results]
       });
     }
+    if (autoAcquisitionCancelRequested || extensionMode !== 'online') break;
+    if (cycle) {
+      cycle.nextIndex = index + 1;
+      if (cycle.nextIndex >= topics.length) cycle.completedAt = new Date().toISOString();
+      await chrome.storage.local.set({ [AUTO_ACQUISITION_X_TREND_CYCLE_KEY]: cycle });
+    }
   }
   if (!successfulTopics) {
     const interrupted = autoAcquisitionCancelRequested || extensionMode !== 'online';
@@ -1707,11 +1809,10 @@ async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionCont
       topicResults: results
     };
   }
-  const completed = results.filter(result => !String(result.message || '').startsWith('Capture unavailable:')).length;
   return {
     ok: true, count: capturedCount,
-    message: `${successfulTopics}/${topics.length} X Explore topics completed · ${capturedCount} new stubs saved${completed < topics.length ? ` · ${topics.length - completed} topic(s) will retry next hour` : ''}`,
-    topicResults: results
+    message: `${successfulTopics}/${topics.length} X Explore topics processed · ${capturedCount} new stubs saved${pendingTopics ? ` · ${pendingTopics} topic(s) still have gaps` : ''}`,
+    topicResults: results, partial: pendingTopics > 0, pendingTopics
   };
 }
 
@@ -1722,10 +1823,13 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
   // the same turn; reading storage before taking this lock let them all start
   // duplicate runs.
   autoAcquisitionRunning = true;
+  // Keep the extension worker active while a multi-topic browser run is in progress.
+  const workerHeartbeat = setInterval(() => { void chrome.runtime.getPlatformInfo().catch(() => {}); }, 20_000);
   let settings;
   try {
     settings = await readAutomaticAcquisitionState();
   } catch (error) {
+    clearInterval(workerHeartbeat);
     autoAcquisitionRunning = false;
     throw error;
   }
@@ -1733,6 +1837,7 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
     .filter(id => YourTubeAcquisitionScheduler.JOBS.some(job => job.id === id));
   const manualRun = reason === 'manual' && manualJobIds.length > 0;
   if (!settings.enabled && !manualRun) {
+    clearInterval(workerHeartbeat);
     autoAcquisitionRunning = false;
     await chrome.alarms.clear(AUTO_ACQUISITION_ALARM);
     return { ok: true, skipped: true, reason: 'disabled' };
@@ -1832,6 +1937,7 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
       }
       let tabId = null;
       let sourceSucceeded = false;
+      let sourcePartial = false;
       const sourceStartedAt = Date.now();
       let result = { ...acquisitionContext, count: 0, message: '' };
       try {
@@ -1843,10 +1949,12 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
           tab = await openAutomaticAcquisitionTab(source, acquisitionId);
           tabId = tab.id;
           await autoAcquisitionTabStorage.set({ [AUTO_ACQUISITION_ACTIVE_TAB_KEY]: { tabId, provider: source.provider, startedAt: Date.now() } });
-          const topics = await syncAutomaticXTrendingTopics(tabId, acquisitionContext);
-          capture = await runAutomaticXTrendingBatch(tabId, topics, source, acquisitionContext, { results });
+          const snapshot = await syncAutomaticXTrendingTopics(tabId, acquisitionContext);
+          capture = await runAutomaticXTrendingBatch(tabId, snapshot.topics, source, acquisitionContext, { results });
           if (!capture.ok) throw new Error(capture.error || 'X trending topics could not be captured.');
-          lastXTrendRunAt = new Date().toISOString();
+          sourcePartial = !snapshot.complete || capture.partial === true;
+          if (sourcePartial) capture.message += ` · ${snapshot.topics.length}/${AUTO_ACQUISITION_X_TREND_LIMIT} topics observed${snapshot.complete ? '' : ' in a partial snapshot'} · retry scheduled`;
+          if (!sourcePartial) lastXTrendRunAt = new Date().toISOString();
         } else {
           tab = await openAutomaticAcquisitionTab(acquisitionSource, acquisitionId);
           tabId = tab.id;
@@ -1868,11 +1976,11 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
         console.info(`[YourTube acquisition] ${acquisitionSource.label} tab ${tabId} reported success: ${JSON.stringify(result)}`);
         console.info(`[YourTube acquisition][run ${runId}][acquisition ${acquisitionId}][${job.id}] Completed in ${Date.now() - sourceStartedAt}ms.`);
         results.push(result);
-        schedule = YourTubeAcquisitionScheduler.markFinished(schedule, job.id, { success: true, message: result.message });
+        schedule = YourTubeAcquisitionScheduler.markFinished(schedule, job.id, { success: true, partial: sourcePartial, message: result.message });
         await saveAcquisitionSchedule(schedule);
         await recordExtensionEvent('auto-acquisition-completed', `${acquisitionSource.label}: ${result.count} item${result.count === 1 ? '' : 's'} captured · acquisition ${acquisitionId}${result.message ? ` · ${result.message}` : ''}.`, '', acquisitionContext);
         await recordAutomaticAcquisitionLedgerEntry({
-          ...acquisitionContext, action: 'acquisition.job.completed', outcome: 'success',
+          ...acquisitionContext, action: 'acquisition.job.completed', outcome: sourcePartial ? 'partial' : 'success',
           sourceComponent: 'extension-acquisition-scheduler', details: {
             count: result.count, durationMs: Date.now() - sourceStartedAt,
             topicCount: Array.isArray(capture.topicResults) ? capture.topicResults.length : 0,
@@ -1932,6 +2040,7 @@ async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = [
     await recordAutomaticAcquisitionLedgerEntry({ runId, action: 'acquisition.run.failed', outcome: 'failure', reasonCode: 'scheduler-error', sourceComponent: 'extension-acquisition-scheduler', details: { message: cycleError } }).catch(() => {});
     return { ok: false, error: cycleError, results };
   } finally {
+    clearInterval(workerHeartbeat);
     autoAcquisitionCancelRequested = false;
     let enabled = autoAcquisitionLastState.enabled === true;
     try { enabled = (await readAutomaticAcquisitionState()).enabled; } catch {}
@@ -1991,15 +2100,14 @@ async function reportMetadataCaptureFailure(captureOrVideoId, message) {
   const capture = captureOrVideoId && typeof captureOrVideoId === 'object'
     ? captureOrVideoId : { provider: 'youtube', videoId: String(captureOrVideoId || '') };
   await recordExtensionEvent('error', message, capture.videoId);
-  try {
-    const xAdapter = capture.provider === 'x';
-    await fetch(`http://127.0.0.1:4173/api/extension/${xAdapter ? 'metadata-capture-result' : 'video-metadata'}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(xAdapter
-        ? { captureId: capture.captureId, failed: true, message: String(message || '').slice(0, 400) }
-        : { videoId: capture.videoId, failed: true, message: String(message || '').slice(0, 400) })
-    });
-  } catch {}
+  const xAdapter = capture.provider === 'x';
+  const request = { path: `/api/extension/${xAdapter ? 'metadata-capture-result' : 'video-metadata'}`,
+    body: xAdapter ? { captureId: capture.captureId, failed: true, message: String(message || '').slice(0, 400) }
+      : { videoId: capture.videoId, failed: true, message: String(message || '').slice(0, 400) } };
+  try { await postSync(request); }
+  catch (error) {
+    if (!error.status || error.status >= 500) await enqueueFailedSync(request, error.message).catch(() => {});
+  }
 }
 
 async function pollMetadataCaptureQueue() {
@@ -2774,8 +2882,21 @@ async function drainRetryQueue() {
             const attempt = (item.attempts || 0) + 1;
             await channelCaptureState(item.body.captureId, 'queued', 'retrying', `Retrying channel data delivery (attempt ${attempt}).`);
           }
-          await postSync(item);
+          try { await postSync(item); }
+          catch (error) {
+            // A server restart can retire the original capture assignment while
+            // the actual thread is still safely stored in this delivery queue.
+            if (error.status !== 409 || item.path !== '/api/external-media/replies' || !item.body?.captureId) throw error;
+            const { captureId, ...body } = item.body;
+            await postSync({ ...item, body });
+          }
         } catch (error) {
+          if ([400, 404, 409, 413].includes(error.status) &&
+              (['/api/external-media/replies', '/api/extension/metadata-capture-result'].includes(item.path)
+                || (item.path === '/api/extension/video-metadata' && item.body?.failed === true))) {
+            await recordExtensionEvent('sync-discarded', `Queued metadata was no longer applicable: ${error.message}`);
+            continue;
+          }
           if (error.mode === 'offline' || error.mode === 'preparing') {
             if (item.path === '/api/channel-sync' && item.body?.captureId) {
               const preparing = error.mode === 'preparing';

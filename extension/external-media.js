@@ -884,23 +884,87 @@
       // topic label arrives. Never treat punctuation or an icon as a query.
       || !/[\p{L}\p{N}]/u.test(text)
       || /^\d+(?:[.,]\d+)?$/.test(text)
+      || /^trending\s+in\b/i.test(text)
+      || /^(?:trend(?:s|ing)?\s+in|im trend|trends? auf|nur auf x|angesagt in)\b/i.test(text)
       || /^(?:trending(?:\s+in)?\b|only on x\b|\d[\d,.]*\s*(?:posts?|tweets?)\b|posts?\s*:?|what'?s happening|show more|more)$/i.test(text)
-      || /\b(?:posts?|tweets?)\b/i.test(text)
+      || /^\d[\d.,\s]*[kmb]?\s*(?:posts?|tweets?)\b/i.test(text)
       || /\btrending\s*$/i.test(text)
       || /^promoted$/i.test(text);
+  }
+
+  function hasXTrendHeading(value) {
+    return /\btrending\s+in\b|\bonly on x\b|(?:^|[\s·])trending(?:\s*(?:$|[\n·]))|\b(?:im trend|nur auf x|trends? in|trends? auf)\b/im.test(String(value || ''));
+  }
+
+  function xTrendCardTextParts(element) {
+    const parts = [];
+    // X's cards often concatenate their text in innerText. Preserve the
+    // individual rendered text nodes so headings, names and counts stay separate.
+    function visit(node) {
+      if (node.nodeType === 3) {
+        const text = cleanText(node.nodeValue || '', 180).replace(/\uFFFC/g, '').trim();
+        if (text) parts.push(text);
+        return;
+      }
+      if (node.nodeType !== 1 || node !== element && node.matches?.('button, [role="button"], svg, [aria-hidden="true"]')) return;
+      for (const child of node.childNodes || []) visit(child);
+    }
+    if (element.childNodes?.length) visit(element);
+    if (!parts.length) parts.push(...String(element.innerText || element.textContent || '').split(/\n+/)
+      .map(value => cleanText(value, 180).replace(/\uFFFC/g, '').trim()).filter(Boolean));
+    return parts;
+  }
+
+  function xTrendCardsFromHeadings(root) {
+    const cards = new Set();
+    // Some Explore layouts have no link or trend test ID on ordinary cards.
+    // Find the smallest wrapper containing a trend heading and its name.
+    for (const heading of root.querySelectorAll('[dir="auto"], span')) {
+      const text = String(heading.textContent || '').trim();
+      if (text.length > 100 || !hasXTrendHeading(text) || heading.closest?.('nav, [role="navigation"], [data-testid="sidebarColumn"]')) continue;
+      for (let card = heading.parentElement, depth = 0; card && card !== root && depth < 8; card = card.parentElement, depth += 1) {
+        const parts = xTrendCardTextParts(card);
+        if (String(card.textContent || '').length > 350) break;
+        const hasName = parts.some(part => !isNonTopicTrendLine(part.replace(/^\s*[·.)-]\s*/, '')));
+        if (hasName && hasXTrendHeading(parts.join('\n'))) {
+          cards.add(card);
+          break;
+        }
+      }
+    }
+    return [...cards];
   }
 
   function readXTrendingTopics(limit = 30) {
     if (!/^\/explore\/tabs\/trending\/?$/i.test(location.pathname)) {
       return { ok: false, error: 'Open X Explore → Trending before reading the trend list.' };
     }
-    const containers = [...document.querySelectorAll('[data-testid="trend"], [data-testid="trendContainer"]')];
-    const trendLinks = [...document.querySelectorAll('a[href*="/search?q="]')];
+    const root = document.querySelector('[data-testid="primaryColumn"]') || document;
+    const containers = [...root.querySelectorAll('[data-testid="trend"], [data-testid="trendContainer"]')];
+    const trendLinks = [...root.querySelectorAll('a[href*="/search?q="]')];
+    // Explore also renders trends as clickable divs without a trend test ID
+    // or an anchor. Require a visible trend heading before accepting these.
+    const semanticCards = [...root.querySelectorAll('[data-testid="cellInnerDiv"], [role="link"], [role="button"]')]
+      .filter(element => {
+        const text = String(element.innerText || element.textContent || '');
+        return hasXTrendHeading(text) || hasXTrendHeading(xTrendCardTextParts(element).join('\n'))
+          ? text.length <= 600 && !element.closest?.('nav, [role="navigation"], [data-testid="sidebarColumn"]')
+          : false;
+      });
     // X sometimes moves the clickable search link outside the visible trend
     // card wrapper. Keep those links as candidates too, while avoiding a
     // second entry for links already covered by a trend container.
-    const standaloneLinks = trendLinks.filter(link => !containers.some(container => container.contains(link)));
-    const candidates = containers.length ? [...containers, ...standaloneLinks] : trendLinks;
+    const standaloneLinks = trendLinks.filter(link => !containers.some(container => container.contains(link))
+      && !semanticCards.some(card => card.contains(link)));
+    const individualContainers = containers.filter(container => !semanticCards.some(card => container !== card && container.contains(card)));
+    const semanticOnly = semanticCards.filter(card => !individualContainers.some(container => container === card || container.contains(card) || card.contains(container))
+      && !standaloneLinks.some(link => card === link || card.contains(link))
+      && !semanticCards.some(other => other !== card && card.contains(other)));
+    const candidates = [...new Set([...individualContainers, ...standaloneLinks, ...semanticOnly, ...xTrendCardsFromHeadings(root)])];
+    candidates.sort((a, b) => {
+      const position = a.compareDocumentPosition?.(b) || 0;
+      return position & 4 ? -1 : position & 2 ? 1 : 0;
+    });
     const topics = [];
     const seen = new Set();
     for (const container of candidates) {
@@ -908,7 +972,11 @@
         .replace(/\r/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ').trim();
       const text = cleanText(rawText, 600);
       if (!text || /\b(promoted|sponsored|advertisement)\b/i.test(text)) continue;
-      const lines = rawText.split(/\n+/).map(line => cleanText(line, 180)).filter(Boolean);
+      const lines = [
+        ...[...(container.querySelectorAll?.('[data-testid="trendName"]') || [])]
+          .map(element => element.innerText || element.textContent || ''),
+        ...xTrendCardTextParts(container)
+      ].map(line => cleanText(line, 180).replace(/\uFFFC/g, '').trim()).filter(Boolean);
       const searchLink = container.matches?.('a[href*="/search?q="]')
         ? container : container.querySelector?.('a[href*="/search?q="]');
       let query = '';
@@ -927,33 +995,50 @@
         }
       } catch {}
       const visibleLabel = lines
-        .map(line => line.replace(/^\s*\d+\s*[·.)-]\s*/, '').trim())
+        .map(line => line.replace(/^\s*(?:\d+\s*)?[·.)-]\s*/, '').trim())
         .find(line => !isNonTopicTrendLine(line));
       const label = (query.replace(/^"|"$/g, '') || visibleLabel || '').slice(0, 140);
       if (!label || label.length > 140) continue;
-      if (!query) query = label;
+      if (!query) {
+        if (isNonTopicTrendLine(label)) continue;
+        query = label;
+        // Some Explore layouts render a clickable card without an anchor.
+        // Keep the visible topic usable with X's trend-click search route.
+        const trendUrl = new URL('https://x.com/search');
+        trendUrl.searchParams.set('q', query);
+        trendUrl.searchParams.set('src', 'trend_click');
+        trendUrl.searchParams.set('vertical', 'trends');
+        searchUrl = trendUrl.href;
+      }
       const normalized = label.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
       topics.push({ label, query, searchUrl, depth: 0, path: [label] });
       if (topics.length >= Math.max(1, Math.min(30, Number(limit) || 30))) break;
     }
+    const diagnostic = {
+      trendCardCount: containers.length, trendLinkCount: trendLinks.length,
+      semanticCardCount: semanticCards.length, candidateCount: candidates.length,
+      usableTopicCount: topics.length
+    };
     return topics.length
-      ? { ok: true, topics, count: topics.length, url: location.href }
+      ? { ok: true, topics, count: topics.length, url: location.href, diagnostic }
       : {
         ok: false,
         error: 'X Explore is open, but its trend cards have not rendered yet.',
         diagnostic: {
           path: location.pathname,
           pageTitle: cleanText(document.title, 120),
-          trendCardCount: containers.length,
-          trendLinkCount: trendLinks.length
+          ...diagnostic
         }
       };
   }
 
   function xExploreScrollTarget() {
-    const firstTrend = document.querySelector('[data-testid="trend"], [data-testid="trendContainer"], a[href*="/search?q="]');
+    const root = document.querySelector('[data-testid="primaryColumn"]') || document;
+    const firstTrend = root.querySelector('[data-testid="trend"], [data-testid="trendContainer"], a[href*="/search?q="]')
+      || [...root.querySelectorAll('[data-testid="cellInnerDiv"], [role="link"], [role="button"]')]
+        .find(element => /\btrending\s+in\b|\bonly on x\b|\b(?:im trend|nur auf x|trends? in|trends? auf)\b|[·\n]\s*trending\s*(?:$|[·\n])/im.test(String(element.innerText || '')));
     for (let element = firstTrend?.parentElement; element && element !== document.body; element = element.parentElement) {
       const style = getComputedStyle(element);
       if (/(?:auto|scroll|overlay)/.test(style.overflowY)
@@ -964,7 +1049,6 @@
 
   function waitForXTrendingTopics(limit = 30, timeoutMs = 35_000) {
     const maximum = Math.max(1, Math.min(30, Number(limit) || 30));
-    const minimumTopics = Math.min(3, maximum);
     const startedAt = Date.now();
     const topicsByQuery = new Map();
     let previousCount = 0;
@@ -973,12 +1057,13 @@
     return (async () => {
       for (let round = 0; round < 55 && Date.now() - startedAt < timeoutMs; round += 1) {
         const result = readXTrendingTopics(maximum);
+        lastDiagnostic = result.diagnostic || lastDiagnostic;
         if (result.ok) {
           for (const topic of result.topics || []) {
             const key = String(topic.query || topic.label).toLocaleLowerCase().replace(/\s+/g, ' ').trim();
             if (key && !topicsByQuery.has(key)) topicsByQuery.set(key, topic);
           }
-        } else lastDiagnostic = result.diagnostic || null;
+        }
         const scrollTarget = xExploreScrollTarget();
         const isDocumentScroller = scrollTarget === document.scrollingElement || scrollTarget === document.documentElement || scrollTarget === document.body;
         const currentY = isDocumentScroller ? Math.max(window.scrollY || 0, scrollTarget.scrollTop || 0) : scrollTarget.scrollTop;
@@ -988,8 +1073,13 @@
         const count = topicsByQuery.size;
         stableAtBottom = atBottom && count === previousCount ? stableAtBottom + 1 : 0;
         previousCount = count;
-        if (count >= maximum || stableAtBottom >= 3 && count >= minimumTopics) {
-          return { ok: true, complete: true, topics: [...topicsByQuery.values()].slice(0, maximum), count: Math.min(count, maximum), url: location.href };
+        if (count >= maximum) {
+          return { ok: true, complete: true, topics: [...topicsByQuery.values()].slice(0, maximum), count: Math.min(count, maximum), url: location.href, diagnostic: lastDiagnostic };
+        }
+        // A sparse page is still useful. Preserve unseen homepage topics when
+        // returning it as a partial snapshot.
+        if (count > 0 && stableAtBottom >= 12) {
+          return { ok: true, complete: false, topics: [...topicsByQuery.values()].slice(0, maximum), count, url: location.href, diagnostic: lastDiagnostic };
         }
         const nextY = Math.min(maximumY, currentY + Math.max(500, Math.floor(viewportHeight * 0.75)));
         if (nextY > currentY + 2) {
@@ -999,11 +1089,11 @@
         await wait(650);
       }
       const topics = [...topicsByQuery.values()].slice(0, maximum);
-      return topics.length >= minimumTopics
+      return topics.length > 0
         ? { ok: true, complete: false, topics, count: topics.length, url: location.href, diagnostic: lastDiagnostic }
         : {
           ok: false,
-          error: `X Explore did not render at least ${minimumTopics} usable trend topics within ${Math.round(timeoutMs / 1000)} seconds.`,
+          error: `X Explore did not render any usable trend topics within ${Math.round(timeoutMs / 1000)} seconds.`,
           diagnostic: { ...(lastDiagnostic || {}), usableTopicCount: topics.length, path: location.pathname }
         };
     })();
@@ -1061,7 +1151,45 @@
     const promotedVideoPosts = new Set();
     const statusLinkIds = new Set();
     const diagnosticSamples = new Map();
-    const scanTarget = Math.min(50, Math.max(limit, limit * 5));
+    const submittedIds = new Set();
+    let acquired = 0;
+    let updated = 0;
+    let alreadyKnown = 0;
+    let topicAdded = 0;
+    const issues = [];
+    const quotaReached = () => (acquisition.topicKey ? topicAdded : acquired) >= limit;
+    const safePath = Array.isArray(acquisitionPath)
+      ? acquisitionPath.map(part => cleanText(part, 100)).filter(Boolean).slice(0, 3) : [];
+    async function submitVisibleCandidates() {
+      for (const capture of capturesById.values()) {
+        if (quotaReached()) break;
+        if (submittedIds.has(capture.sourceId)) continue;
+        submittedIds.add(capture.sourceId);
+        try {
+          const result = await sendRuntimeMessage({
+            type: 'yourtube:queue-external-media',
+            capture: {
+              ...capture, metadataOnly: true, acquisitionTopic,
+              acquisitionTopicKey: String(acquisition.topicKey || ''),
+              acquisitionTopicLabel: String(acquisition.topicLabel || ''),
+              acquisitionTopicUrl: String(acquisition.topicUrl || ''), acquisitionPath: safePath
+            }
+          });
+          if (!result?.ok) throw new Error(result?.error || 'YourTube did not save the X stub.');
+          if (result.topicAdded) topicAdded += 1;
+          if (result.duplicate) alreadyKnown += 1;
+          else if (result.updated) updated += 1;
+          else acquired += 1;
+        } catch (error) {
+          const message = String(error?.message || error).slice(0, 180);
+          issues.push(message);
+          acquisitionLog('Capture failed.', { sourceId: capture.sourceId, message });
+        }
+      }
+    }
+    // Previously saved posts can occupy the first result batch. Scan farther
+    // before submitting so a topic has more chances to yield new stubs.
+    const scanTarget = 50;
     let previousCount = 0;
     let previousPostCount = 0;
     let stableRounds = 0;
@@ -1092,7 +1220,8 @@
         const capture = capturePost(article, player);
         if (capture?.sourceId && !capturesById.has(capture.sourceId)) capturesById.set(capture.sourceId, capture);
       }
-      if (capturesById.size >= scanTarget) break;
+      await submitVisibleCandidates();
+      if (quotaReached() || capturesById.size >= scanTarget) break;
       stableRounds = capturesById.size === previousCount && scannedPostIds.size === previousPostCount
         ? stableRounds + 1 : 0;
       previousCount = capturesById.size;
@@ -1117,9 +1246,6 @@
 
     const candidates = [...capturesById.values()].slice(0, scanTarget);
     const safeDepth = Math.max(0, Math.min(2, Number(acquisitionDepth) || 0));
-    const safePath = Array.isArray(acquisitionPath)
-      ? acquisitionPath.map(part => cleanText(part, 100)).filter(Boolean).slice(0, 3)
-      : [];
     const discoveredTopics = discoverXHashtagTopics(candidates, safeDepth, safePath, 3);
     const diagnostics = {
       renderedPosts: latestPostCount,
@@ -1163,43 +1289,6 @@
         diagnostics
       };
     }
-    let acquired = 0;
-    let updated = 0;
-    let alreadyKnown = 0;
-    const issues = [];
-    for (const capture of candidates) {
-      if (acquired >= limit) break;
-      try {
-        acquisitionLog('Submitting metadata-only capture.', { sourceId: capture.sourceId });
-        const result = await sendRuntimeMessage({
-          type: 'yourtube:queue-external-media',
-          capture: {
-            ...capture,
-            metadataOnly: true,
-            acquisitionTopic,
-            acquisitionTopicKey: String(acquisition.topicKey || ''),
-            acquisitionTopicLabel: String(acquisition.topicLabel || ''),
-            acquisitionTopicUrl: String(acquisition.topicUrl || ''),
-            acquisitionPath: safePath
-          }
-        });
-        if (!result?.ok) throw new Error(result?.error || 'YourTube did not save the X stub.');
-        if (result.duplicate) {
-          alreadyKnown += 1;
-          acquisitionLog('Already saved; skipped.', { sourceId: capture.sourceId });
-        } else if (result.updated) {
-          updated += 1;
-          acquisitionLog('Existing capture enriched.', { sourceId: capture.sourceId });
-        } else {
-          acquired += 1;
-          acquisitionLog('New capture saved.', { sourceId: capture.sourceId, localId: result.id || '' });
-        }
-      } catch (error) {
-        const message = String(error?.message || error).slice(0, 180);
-        issues.push(message);
-        acquisitionLog('Capture failed.', { sourceId: capture.sourceId, message });
-      }
-    }
     const notes = [];
     if (alreadyKnown) notes.push(`${alreadyKnown} already-saved post${alreadyKnown === 1 ? '' : 's'} skipped`);
     if (updated) notes.push(`${updated} saved post${updated === 1 ? '' : 's'} enriched`);
@@ -1209,6 +1298,7 @@
     const result = {
       ok: savedOrKnown > 0,
       count: acquired,
+      topicAdded,
       message: notes.join(' · '),
       error: savedOrKnown > 0 ? '' : (issues[0] || 'X video posts were found, but none could be saved to YourTube.'),
       discoveredTopics,

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensureTorrentMediaSchema } from '../lib/torrent-schema.js';
 import { torrentFileList } from '../lib/torrent-manifest.js';
+import { assertMediaFingerprint, ensureMediaIntegrityHistorySchema, getMediaFingerprint, migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint } from '../lib/media-integrity-history.js';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const usage = 'Usage: npm run torrent:import -- <file.torrent> <completed-video.mp4|completed-video.webm|completed-video.mkv> [--subtitle <subtitle-file>]...\nFor automated multi-file acquisition, YourTube selects and verifies each manifest path through its configured torrent client.\nMatching .srt, .ass, .ssa, and .vtt files beside the video are found automatically.';
@@ -876,8 +877,10 @@ async function main() {
     database = new DatabaseSync(databasePath);
     database.exec('PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL;');
     ensureTorrentMediaSchema(database);
+    ensureMediaIntegrityHistorySchema(database);
     importId = assignLocalId(database, infoHash, torrentIdentityPath);
     const id = importId;
+    migrateMediaIntegrityHistory(database, { videoId: id });
     priorDownload = database.prepare(`SELECT status, progress, message, stage, origin,
       integrity_status AS integrityStatus, integrity_checksum AS integrityChecksum,
       integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs,
@@ -1078,6 +1081,15 @@ async function main() {
       }
     }
     const now = new Date().toISOString();
+    const savedFingerprint = getMediaFingerprint(database, id);
+    const torrentFingerprint = normalizedForPlayback ? '' : torrentFileFingerprint(infoHash, torrentIdentityPath, length);
+    if (savedFingerprint && !localMediaPayload.checksum) {
+      reportProgress('Checking previous media fingerprint', 0, 'Comparing with the first verified copy.', 'Checking the saved SHA-256 fingerprint.');
+      localMediaPayload = await sha256StableFile(localMediaPath);
+      finishProgressLine();
+    }
+    // Compare before installing or replacing any library file.
+    assertMediaFingerprint(database, id, { sha256: localMediaPayload.checksum, torrentFingerprint });
     const videoUrl = `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(title)}${torrentIdentityPath ? `&torrentPath=${encodeURIComponent(torrentIdentityPath)}` : ''}`;
     const alreadyReadyAndVerified = !replaceVerifiedExisting && ((priorDownload?.status === 'ready'
       && ['verified', 'container-checked'].includes(priorDownload.integrityStatus)
@@ -1205,13 +1217,17 @@ async function main() {
       if (!installedStat.isFile() || installedStat.size !== localMediaPayload.stat.size) {
         fail('The installed media size did not match the torrent-verified payload.');
       }
+      if (savedFingerprint && torrentFingerprint && localMediaPayload.checksum) {
+        rememberMediaFingerprint(database, id, { checkedAt: new Date().toISOString(),
+          sha256: localMediaPayload.checksum, torrentFingerprint });
+      }
       const canTrustTorrentPieces = !normalizedForPlayback
         && !/^(1|true|yes|on)$/i.test(String(process.env.YOURTUBE_KEEP_TRANSCRIPTION_AUDIO || 'off').trim());
       if (!alreadyReadyAndVerified && canTrustTorrentPieces) {
         const proofSaved = database.prepare(`UPDATE downloads SET integrity_status = 'torrent-verified', integrity_checked_at = ?,
-          integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = '',
+          integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = ?,
           updated_at = ? WHERE video_id = ? AND status = 'importing' AND origin = 'torrent-import'`)
-          .run(new Date().toISOString(), installedStat.size, installedStat.mtimeMs, fileIdentity(installedStat), new Date().toISOString(), id);
+          .run(new Date().toISOString(), installedStat.size, installedStat.mtimeMs, fileIdentity(installedStat), localMediaPayload.checksum, new Date().toISOString(), id);
         if (proofSaved.changes !== 1) fail('Could not bind the verified torrent pieces to the installed media file.');
       }
       if (alreadyReadyAndVerified) {
@@ -1220,11 +1236,21 @@ async function main() {
       } else {
         if (canTrustTorrentPieces) {
           const readyAt = new Date().toISOString();
-          database.prepare(`UPDATE downloads SET status = 'ready', previously_downloaded = 1,
+          const firstCheckedAt = rememberMediaFingerprint(database, id, { checkedAt: readyAt,
+            sha256: localMediaPayload.checksum, torrentFingerprint });
+          const ready = database.prepare(`UPDATE downloads SET status = 'ready', previously_downloaded = 1,
             acquired_at = ?, expires_at = '', expiry_paused_ms = NULL, started_at = '',
             message = ?, progress = 100, stage = 'Ready to play', updated_at = ?, origin = 'torrent-import'
             WHERE video_id = ? AND integrity_status = 'torrent-verified' AND integrity_file_identity = ?`)
-            .run(readyAt, 'Torrent pieces verified; media is ready without a duplicate full-file scan.', readyAt, id, fileIdentity(installedStat));
+            .run(firstCheckedAt, 'Torrent pieces verified; media is ready without a duplicate full-file scan.', readyAt, id, fileIdentity(installedStat));
+          if (ready.changes === 1) {
+            const previousCount = database.prepare('SELECT COUNT(*) AS count FROM media_acquisition_events WHERE video_id = ?').get(id).count;
+            const eventIdentity = createHash('sha256').update(`${id}\0${randomUUID()}`).digest('hex');
+            database.prepare(`INSERT INTO media_acquisition_events
+              (video_id, provider, kind, file_size_bytes, file_checksum, file_mtime_ms, file_identity, is_redownload, acquired_at, method)
+              VALUES (?, 'torrent', 'video', ?, ?, ?, ?, ?, ?, 'torrent-import')`)
+              .run(id, installedStat.size, localMediaPayload.checksum, installedStat.mtimeMs, eventIdentity, previousCount ? 1 : 0, readyAt);
+          }
           database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
           database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
           reportProgress('Ready to play', 100, `${formatBytes(installedStat.size)} · torrent verified`, 'Torrent-verified media is ready; no separate FFmpeg integrity decode was run.');
