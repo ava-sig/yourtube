@@ -556,7 +556,7 @@ async function captureXReplies(message, sender) {
   if (!isXPageSender(sender) || sender.tab?.id === undefined) throw new Error('Reply capture only works on an X or Twitter page.');
   const sourceUrl = parseExternalStatusUrl(message?.sourceUrl);
   const sourceId = sourceUrl?.match(/\/status\/(\d+)(?:\/video\/\d+)?(?:[?#]|$)/)?.[1] || '';
-  const comments = Array.isArray(message?.comments) ? message.comments.slice(0, 1000) : [];
+  const comments = Array.isArray(message?.comments) ? message.comments.slice(0, 1001) : [];
   if (!sourceUrl || !sourceId || !comments.length) throw new Error('The captured X thread is empty or its post URL is invalid.');
   const captureId = String(message?.captureId || '');
   if (captureId) {
@@ -567,15 +567,17 @@ async function captureXReplies(message, sender) {
     }
   }
   const request = { path: '/api/external-media/replies', body: { sourceUrl, comments, complete: message?.complete === true,
-    readerVersion: String(message?.readerVersion || ''), ...(captureId ? { captureId } : {}) } };
+    readerVersion: String(message?.readerVersion || ''), ...(captureId ? { captureId } : {}),
+    ...(message?.checkpoint === true ? { checkpoint: true, batchId: message.batchId } : {}),
+    ...(message?.metrics ? { metrics: message.metrics } : {}) } };
   let result;
   try { result = await postSync(request); }
   catch (error) {
-    if (error.status && error.status < 500) throw error;
+    if (message?.checkpoint === true || error.status && error.status < 500) throw error;
     await enqueueFailedSync(request, error.message || 'The local server is disconnected.');
     result = { ok: true, queued: true, captured: false, message: 'X replies saved in the extension delivery queue.' };
   }
-  if (captureId) {
+  if (captureId && message?.checkpoint !== true) {
     const active = metadataCaptureEntries((await chrome.storage.local.get(METADATA_CAPTURE_KEY))[METADATA_CAPTURE_KEY])
       .find(item => item.captureId === captureId);
     await removeMetadataCapture(active?.videoId || '', sender.tab.id, captureId);
@@ -734,7 +736,7 @@ const browserMetadataCaptureAdapters = {
     },
     startMessage(capture) {
       return { type: 'yourtube:start-metadata-capture', provider: 'x', videoId: capture.videoId,
-        sourceId: capture.sourceId, captureId: capture.captureId };
+        sourceId: capture.sourceId, captureId: capture.captureId, checkpointSupported: capture.checkpointSupported === true };
     }
   }
 };
@@ -2177,8 +2179,9 @@ async function pollMetadataCaptureQueue() {
       }
     }
     await saveMetadataCaptureEntries(active);
+    const metadataRunId = newAcquisitionUuid();
     while (active.length < metadataCaptureLimit && extensionMode === 'online' && !metadataCapturePaused) {
-      const response = await fetch('http://127.0.0.1:4173/api/extension/metadata-capture-jobs', { cache: 'no-store' });
+      const response = await fetch('http://127.0.0.1:4173/api/extension/metadata-capture-jobs?runId=' + metadataRunId, { cache: 'no-store' });
       if (!response.ok) {
         await updateMetadataQueueState('error', `The server returned HTTP ${response.status} for the capture queue.`);
         break;

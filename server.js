@@ -13,6 +13,8 @@ import { readActivityBubbles } from './lib/activity-bubbles.js';
 import { createStorageCapacityMonitor, isStorageFullError, isWithinStorageRoot,
   storageFreeBytes, writeStorageAsset } from './lib/storage-capacity.js';
 import { isDeferredXShort } from './lib/shorts-deferred.js';
+import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill } from './lib/x-reply-backfill.js';
+import { isCaptureUuid, summarizeCaptureMetrics, xCaptureMetrics } from './lib/x-capture-metrics.js';
 import {
   classifyYouTubeInfoFailure,
   classifyYouTubeSourceFailure,
@@ -2799,6 +2801,7 @@ database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'retry', ca
   next_attempt_at = '', message = 'Browser metadata capture resumed after a server restart.', updated_at = ?
   WHERE status = 'capturing'`).run(browserCaptureRestartAt);
 for (const capture of interruptedBrowserCaptures) {
+  finishBrowserCaptureAudit(capture.captureId, 'interrupted', 'server-restart');
   recordSystemAction({ actor: 'system', action: 'metadata.capture_retry_scheduled', entityType: 'video',
     entityId: capture.videoId, outcome: 'retry', reasonCode: 'server-restart',
     sourceComponent: `metadata-adapter.${capture.provider}`, ruleId: 'browser-metadata-recovery-v1',
@@ -6946,7 +6949,7 @@ function commentBackfillConcurrency() {
     : commentBackfillDefaultConcurrency;
 }
 
-const xReplyReaderVersion = 'x-dom-replies-v5';
+const xReplyReaderVersion = X_REPLY_READER_VERSION;
 const xReplyReaderRefreshRequested = new Set();
 function hasCompleteXReplySnapshot(videoId) {
   const row = database.prepare(`SELECT provider_item_id AS sourceId, comments_json AS commentsJson, status,
@@ -6956,12 +6959,7 @@ function hasCompleteXReplySnapshot(videoId) {
   let comments = [];
   try { comments = JSON.parse(row.commentsJson || '[]'); } catch {}
   if (!Array.isArray(comments)) return false;
-  const root = comments.find(comment => String(comment?.id || '') === String(row.sourceId || '')) || comments[0];
-  if (!root || /^(?:Original X post|X user)$/i.test(String(root.text || '').trim())) return false;
-  const expected = Math.min(999, Number(root.replyCount) || 0);
-  if (expected && comments.length - 1 < expected) return false;
-  if (comments.length > 1) return true;
-  return root?.replyCountKnownZero === true;
+  return xReplySnapshotComplete(comments, row.sourceId);
 }
 
 const browserMetadataAdapters = {
@@ -7026,11 +7024,30 @@ function finishBrowserMetadataCapture(captureId, { message = '', failed = false,
   database.prepare(`UPDATE browser_metadata_capture_queue SET status = ?, capture_id = '', next_attempt_at = ?,
     message = ?, updated_at = ? WHERE capture_id = ? AND status = 'capturing'`)
     .run(status, nextAttemptAt, cleanMessage, now, captureId);
+  finishBrowserCaptureAudit(captureId, failed ? 'partial-or-retry' : 'completed', reasonCode || status);
   recordSystemAction({ actor: 'extension', action: failed ? 'metadata.capture_retry_scheduled' : 'metadata.capture_completed',
     entityType: 'video', entityId: job.videoId, outcome: status, reasonCode: reasonCode || `${job.provider}-${job.objective}`,
     sourceComponent: `metadata-adapter.${job.provider}`, ruleId: 'browser-metadata-result-v1', evidence: cleanMessage,
     details: { provider: job.provider, objective: job.objective, attempts: Number(job.attempts) || 0, nextAttemptAt } });
   return { videoId: job.videoId, provider: job.provider, objective: job.objective, status, nextAttemptAt, message: cleanMessage };
+}
+
+function finishBrowserCaptureAudit(captureId, outcome, reason) {
+  const audit = database.prepare(`SELECT run_id AS runId, video_id AS videoId, metrics_json AS metricsJson
+    FROM browser_capture_audit WHERE capture_id = ? AND outcome = 'running'`).get(captureId || '');
+  if (!audit) return;
+  const finishedAt = new Date().toISOString();
+  database.prepare('UPDATE browser_capture_audit SET outcome = ?, finished_at = ? WHERE capture_id = ?')
+    .run(outcome, finishedAt, captureId);
+  let metrics = {};
+  try { metrics = JSON.parse(audit.metricsJson); } catch {}
+  metrics.stopReason ||= reason;
+  database.prepare('UPDATE browser_capture_audit SET metrics_json = ? WHERE capture_id = ?')
+    .run(JSON.stringify(metrics), captureId);
+  const origin = database.prepare('SELECT run_id AS runId, acquisition_id AS acquisitionId FROM browser_capture_origins WHERE capture_id = ?').get(captureId);
+  recordSystemAction({ action: 'acquisition.capture.finished', entityType: 'browser-capture', entityId: captureId,
+    outcome, reasonCode: reason, sourceComponent: 'metadata-browser-queue',
+    details: { runId: audit.runId, acquisitionId: captureId, videoId: audit.videoId, origin: origin || null, metrics } });
 }
 
 function getComments(id) {
@@ -7162,8 +7179,18 @@ function xPostVideoTitle(text) {
   return String(text || '').trim().split(/\s+/u).slice(0, 10).join(' ').slice(0, 500);
 }
 
-function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = true, message = '' } = {}) {
-  const incoming = cleanComments(rawComments).map(comment => ({
+function rememberXAcquisition(videoId, body, now) {
+  const runId = String(body.acquisitionRunId || '');
+  const acquisitionId = String(body.acquisitionId || '');
+  if (!isCaptureUuid(runId) || !isCaptureUuid(acquisitionId)) return;
+  database.prepare(`INSERT INTO x_acquisition_observations
+    (video_id, run_id, acquisition_id, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(video_id, run_id, acquisition_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`)
+    .run(videoId, runId, acquisitionId, now, now);
+}
+
+function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = true, message = '', audit = null } = {}) {
+  const incoming = cleanComments(rawComments, X_SNAPSHOT_LIMIT).map(comment => ({
     ...comment,
     authorThumbnail: comment.authorThumbnail && isAllowedXImageSource(comment.authorThumbnail) ? comment.authorThumbnail : ''
   }));
@@ -7171,6 +7198,13 @@ function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = t
   const parserVersion = xReplyReaderVersion;
   database.exec('BEGIN IMMEDIATE');
   try {
+    if (audit?.batchId) {
+      const receipt = database.prepare('SELECT event_id FROM system_action_ledger_receipts WHERE client_event_uuid = ?').get(audit.batchId);
+      if (receipt) {
+        database.exec('COMMIT');
+        return { changed: false, complete: false, count: 0, capturedCount: 0, duplicate: true };
+      }
+    }
     const root = incoming.find(comment => comment.id === sourceId);
     if (root && root.text && root.text !== 'Media post') {
       database.prepare('UPDATE videos SET title = ? WHERE video_id = ?').run(xPostVideoTitle(root.text), id);
@@ -7186,6 +7220,7 @@ function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = t
     for (const comment of Array.isArray(previousComments) ? previousComments : []) {
       if (comment?.id) mergedById.set(String(comment.id), comment);
     }
+    const previousIds = new Set(mergedById.keys());
     for (const comment of incoming) {
       if (!comment.id) continue;
       const previous = mergedById.get(comment.id) || {};
@@ -7207,7 +7242,7 @@ function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = t
         replyCount: Math.max(Number(previous.replyCount) || 0, Number(comment.replyCount) || 0)
       });
     }
-    const comments = cleanComments([...mergedById.values()]);
+    const comments = cleanComments([...mergedById.values()], X_SNAPSHOT_LIMIT);
     const commentsJson = JSON.stringify(comments);
     const snapshotComplete = complete || hasCompleteXReplySnapshot(id);
     const snapshotStatus = snapshotComplete ? 'ready' : 'partial';
@@ -7232,10 +7267,37 @@ function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = t
         version = excluded.version, content_hash = excluded.content_hash, comments_json = excluded.comments_json,
         message = excluded.message, last_scraped_at = excluded.last_scraped_at, updated_at = excluded.updated_at`)
       .run(id, sourceId, snapshotStatus, sourceUrl, parserVersion, version, contentHash, commentsJson, snapshotMessage, now, now);
-    recordSystemAction({ actor: 'extension', action: 'x.replies_captured', entityType: 'video', entityId: id,
+    const eventId = recordSystemAction({ actor: 'extension', action: 'x.replies_captured', entityType: 'video', entityId: id,
       outcome: snapshotComplete ? changed ? 'updated' : 'unchanged' : 'partial', reasonCode: snapshotComplete ? 'x-dom-thread-snapshot' : 'x-dom-thread-partial-snapshot', sourceComponent: 'extension.x-replies',
       evidence: snapshotMessage,
-      details: { sourceId, capturedCount: incoming.length, storedCount: comments.length, complete: snapshotComplete, version, contentHash } });
+      details: { sourceId, captureId: audit?.captureId || '', runId: audit?.runId || '', capturedCount: incoming.length,
+        storedCount: comments.length, complete: snapshotComplete, version, contentHash } });
+    if (audit) {
+      const row = database.prepare('SELECT metrics_json AS metricsJson FROM browser_capture_audit WHERE capture_id = ?').get(audit.captureId);
+      if (row) {
+        let previousMetrics = {};
+        try { previousMetrics = JSON.parse(row.metricsJson); } catch {}
+        const replyIds = new Set(incoming.filter(comment => comment.id !== sourceId).map(comment => comment.id));
+        const storedIds = new Set(comments.map(comment => comment.id));
+        const newReplies = [...replyIds].filter(replyId => !previousIds.has(replyId) && storedIds.has(replyId)).length;
+        const metrics = xCaptureMetrics(previousMetrics, audit.metrics, {
+          newReplies, repeatedReplies: audit.checkpoint ? [...replyIds].filter(replyId => previousIds.has(replyId)).length : 0,
+          discardedReplies: [...replyIds].filter(replyId => !previousIds.has(replyId) && !storedIds.has(replyId)).length,
+          checkpoint: audit.checkpoint
+        });
+        if (previousMetrics.lastCheckpointAt) metrics.lastCheckpointAt = previousMetrics.lastCheckpointAt;
+        if (audit.checkpoint) metrics.lastCheckpointAt = now;
+        database.prepare('UPDATE browser_capture_audit SET metrics_json = ? WHERE capture_id = ?')
+          .run(JSON.stringify(metrics), audit.captureId);
+        const auditEvent = recordSystemAction({ actor: 'extension', action: 'acquisition.capture.batch',
+          entityType: 'browser-capture', entityId: audit.captureId, outcome: audit.checkpoint ? 'checkpoint' : 'submitted',
+          reasonCode: audit.checkpoint ? 'scroll-checkpoint' : 'final-submission', sourceComponent: 'extension.x-replies',
+          details: { runId: audit.runId, acquisitionId: audit.captureId, videoId: id, batchId: audit.batchId || '',
+            submittedReplies: replyIds.size, newReplies, metrics } });
+        if (audit.batchId) database.prepare('INSERT INTO system_action_ledger_receipts (client_event_uuid, event_id, received_at) VALUES (?, ?, ?)')
+          .run(audit.batchId, auditEvent || eventId, now);
+      }
+    }
     database.exec('COMMIT');
     invalidateHistoryOverviewCache();
     return { changed, complete: snapshotComplete, version, count: comments.length, capturedCount: incoming.length, updatedAt: now, message: snapshotMessage };
@@ -7561,8 +7623,8 @@ function limitCommentSnapshot(comments, limit = commentSnapshotLimit) {
   return entries.filter(entry => selected.has(entry)).map(entry => entry.comment);
 }
 
-function cleanComments(rawComments) {
-  const comments = (Array.isArray(rawComments) ? rawComments : []).slice(0, commentSnapshotLimit * 2).map(comment => ({
+function cleanComments(rawComments, limit = commentSnapshotLimit) {
+  const comments = (Array.isArray(rawComments) ? rawComments : []).slice(0, limit * 2).map(comment => ({
     id: String(comment.id || '').slice(0, 300),
     parent: String(comment.parent || '').slice(0, 300),
     ...(['original', 'status-link', 'conversation-group', 'reply-context', 'thread-root'].includes(comment.parentEvidence)
@@ -7588,7 +7650,7 @@ function cleanComments(rawComments) {
     seen.add(key);
     return true;
   });
-  return limitCommentSnapshot(uniqueComments, commentSnapshotLimit);
+  return limitCommentSnapshot(uniqueComments, limit);
 }
 
 function stableExtractorMetadata(value, key = '', depth = 0) {
@@ -8563,6 +8625,9 @@ function seedCommentBackfillQueue() {
   if (added) console.info(`[comments] Queued ${added} existing snapshots for gradual expansion to ${commentSnapshotLimit}.`);
 }
 seedCommentBackfillQueue();
+const xReplyBackfillQueued = seedAvailableXReplyBackfill(database, id => Boolean(getStoredMediaPath(id)),
+  id => queueBrowserMetadataCapture(id, 'x', 'replies', { reason: `Backfilling available X media toward ${X_REPLY_LIMIT.toLocaleString('en-US')} replies.` }));
+if (xReplyBackfillQueued) console.info(`[comments] Queued ${xReplyBackfillQueued} available X videos for reply backfill.`);
 
 function runCommentBackfillQueue() {
   if (serverShuttingDown || commentBackfillWorkerRunning || networkMode !== 'online' || offlinePreparationRequested || offlinePreparation.status === 'running' ||
@@ -12681,9 +12746,10 @@ const server = createServer(async (request, response) => {
     const staleBefore = new Date(Date.now() - 10 * 60_000).toISOString();
     // The extension also retires capture tabs after ten minutes. Recover jobs
     // whose result or failure could not reach us while the server was down.
-    const staleCaptures = database.prepare(`SELECT video_id AS videoId, provider, objective
+    const staleCaptures = database.prepare(`SELECT video_id AS videoId, provider, objective, capture_id AS captureId
       FROM browser_metadata_capture_queue WHERE status = 'capturing' AND updated_at <= ?`).all(staleBefore);
     for (const capture of staleCaptures) {
+      finishBrowserCaptureAudit(capture.captureId, 'interrupted', 'capture-expired');
       database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'retry', capture_id = '',
         next_attempt_at = '', message = 'The previous browser capture expired. Retrying automatically.', updated_at = ?
         WHERE video_id = ? AND provider = ? AND objective = ? AND status = 'capturing' AND updated_at <= ?`)
@@ -12767,11 +12833,21 @@ const server = createServer(async (request, response) => {
           AND (status = 'queued' OR (status = 'retry' AND (next_attempt_at = '' OR next_attempt_at <= ?)))`)
         .run(captureId, claimedAt, externalJob.videoId, externalJob.provider, externalJob.objective, now);
       if (claimed.changes) {
-        recordSystemAction({ action: 'metadata.capture_started', entityType: 'video', entityId: externalJob.videoId,
+        const requestedRunId = String(url.searchParams.get('runId') || '');
+        const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestedRunId)
+          ? requestedRunId : randomUUID();
+        database.prepare(`INSERT INTO browser_capture_audit
+          (capture_id, run_id, video_id, provider, objective, started_at) VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(captureId, runId, externalJob.videoId, externalJob.provider, externalJob.objective, claimedAt);
+        const origin = database.prepare(`SELECT run_id AS runId, acquisition_id AS acquisitionId
+          FROM x_acquisition_observations WHERE video_id = ? ORDER BY last_seen_at DESC, run_id, acquisition_id LIMIT 1`).get(externalJob.videoId);
+        if (origin) database.prepare('INSERT INTO browser_capture_origins (capture_id, run_id, acquisition_id) VALUES (?, ?, ?)')
+          .run(captureId, origin.runId, origin.acquisitionId);
+      recordSystemAction({ action: 'metadata.capture_started', entityType: 'video', entityId: externalJob.videoId,
           outcome: 'capturing', reasonCode: `${externalJob.provider}-${externalJob.objective}`,
           sourceComponent: `metadata-adapter.${externalJob.provider}`,
-          ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId } });
-        sendJson(response, 200, { job: { ...externalJob, captureId }, mode: reportedNetworkMode() });
+          ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId, runId, acquisitionId: captureId, origin: origin || null } });
+        sendJson(response, 200, { job: { ...externalJob, captureId, runId, acquisitionId: captureId, checkpointSupported: true }, mode: reportedNetworkMode() });
         return;
       }
     }
@@ -13695,11 +13771,31 @@ const server = createServer(async (request, response) => {
     sendJson(response, 200, readActivityBubbles(database, raw === null ? null : Number(raw)));
     return;
   }
+  const acquisitionRunMatch = /^\/api\/acquisition-runs\/([0-9a-f-]{36})$/i.exec(url.pathname);
+  if (request.method === 'GET' && acquisitionRunMatch) {
+    const runId = acquisitionRunMatch[1];
+    if (!isCaptureUuid(runId)) { sendJson(response, 400, { error: 'A valid run UUID is required.' }); return; }
+    const rows = database.prepare(`SELECT a.capture_id AS captureId, a.run_id AS runId, a.video_id AS videoId,
+      a.provider, a.objective, a.started_at AS startedAt, a.finished_at AS finishedAt, a.outcome,
+      a.metrics_json AS metricsJson, o.run_id AS originRunId, o.acquisition_id AS originAcquisitionId
+      FROM browser_capture_audit a LEFT JOIN browser_capture_origins o ON o.capture_id = a.capture_id
+      WHERE a.run_id = ? OR o.run_id = ? ORDER BY a.started_at DESC`).all(runId, runId);
+    const captures = rows.map(({ metricsJson, ...row }) => {
+      let metrics = {};
+      try { metrics = JSON.parse(metricsJson); } catch {}
+      return { ...row, metrics };
+    });
+    sendJson(response, 200, { runId, browserCaptures: captures, totals: summarizeCaptureMetrics(captures),
+      totalsScope: 'Sum of per-attempt observations. Unreported work after the last checkpoint is unknown.' });
+    return;
+  }
   if (request.method === 'GET' && url.pathname === '/api/system-ledger') {
     const videoId = String(url.searchParams.get('videoId') || '').trim();
     const entityId = String(url.searchParams.get('entityId') || '').trim().slice(0, 200);
     const entityType = String(url.searchParams.get('entityType') || '').trim().slice(0, 80);
     const action = String(url.searchParams.get('action') || '').trim().slice(0, 120);
+    const runId = String(url.searchParams.get('runId') || '').trim();
+    if (runId && !isCaptureUuid(runId)) { sendJson(response, 400, { error: 'A valid run UUID is required.' }); return; }
     const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get('limit') || '50', 10) || 50));
     const before = Math.max(0, Number.parseInt(url.searchParams.get('before') || '0', 10) || 0);
     if (videoId && !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
@@ -13708,6 +13804,10 @@ const server = createServer(async (request, response) => {
     }
     const filters = [];
     const parameters = [];
+    if (runId) {
+      filters.push("(json_extract(details_json, '$.runId') = ? OR json_extract(details_json, '$.origin.runId') = ? OR (entity_type = 'browser-capture' AND entity_id IN (SELECT capture_id FROM browser_capture_origins WHERE run_id = ?)))");
+      parameters.push(runId, runId, runId);
+    }
     if (videoId) { filters.push("entity_type = 'video' AND entity_id = ?"); parameters.push(videoId); }
     if (entityId) { filters.push('entity_id = ?'); parameters.push(entityId); }
     if (entityType) { filters.push('entity_type = ?'); parameters.push(entityType); }
@@ -15717,10 +15817,15 @@ const server = createServer(async (request, response) => {
 
   if (request.method === 'POST' && url.pathname === '/api/external-media/replies' && localExtensionRequest) {
     try {
-      const body = await readBody(request, 8_000_000);
+      const body = await readBody(request, 24_000_000);
       const parsed = parseXStatusUrl(body.sourceUrl);
       if (!parsed) { sendJson(response, 400, { error: 'A valid X status URL is required to save replies.' }); return; }
       const captureId = String(body.captureId || '');
+      const checkpoint = body.checkpoint === true;
+      const batchId = String(body.batchId || '');
+      if (checkpoint && (!captureId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(batchId))) {
+        sendJson(response, 400, { error: 'A capture ID and batch UUID are required for a checkpoint.' }); return;
+      }
       let assignedJob = null;
       if (captureId) {
         assignedJob = database.prepare(`SELECT video_id AS videoId, provider, objective FROM browser_metadata_capture_queue
@@ -15746,7 +15851,11 @@ const server = createServer(async (request, response) => {
       if (assignedJob && assignedJob.videoId !== source.id) {
         sendJson(response, 409, { error: 'The X post does not match the assigned metadata capture.' }); return;
       }
-      const rawComments = Array.isArray(body.comments) ? body.comments.slice(0, 1000) : [];
+      const auditRow = captureId ? database.prepare('SELECT run_id AS runId FROM browser_capture_audit WHERE capture_id = ? AND video_id = ?')
+        .get(captureId, source.id) : null;
+      const audit = auditRow ? { captureId, runId: auditRow.runId, checkpoint, batchId: checkpoint ? batchId : '',
+        metrics: body.metrics && typeof body.metrics === 'object' ? body.metrics : {} } : null;
+      const rawComments = Array.isArray(body.comments) ? body.comments.slice(0, X_SNAPSHOT_LIMIT) : [];
       const safeComments = rawComments.flatMap(comment => {
         if (!comment || typeof comment !== 'object') return [];
         const commentId = String(comment.id || '').trim();
@@ -15782,10 +15891,19 @@ const server = createServer(async (request, response) => {
         sendJson(response, 400, { error: 'The captured X thread must include its original post.' });
         return;
       }
+      if (checkpoint) {
+        if (!audit) { sendJson(response, 409, { error: 'The capture audit is unavailable.' }); return; }
+        const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, {
+          complete: false, message: 'X reply capture is in progress.', audit
+        });
+        if (!saved.duplicate) database.prepare(`UPDATE browser_metadata_capture_queue SET updated_at = ?
+          WHERE capture_id = ? AND status = 'capturing'`).run(new Date().toISOString(), captureId);
+        sendJson(response, 200, { ok: true, captured: true, checkpoint: true, ...saved }); return;
+      }
       const rootReplyCount = Number(safeComments.find(comment => comment.id === parsed.sourceId)?.replyCount) || 0;
       const rootHasKnownNoReplies = body.comments?.find?.(comment => String(comment?.id || '') === parsed.sourceId)?.replyCountKnownZero === true;
       const complete = body.readerVersion === xReplyReaderVersion && (rootHasKnownNoReplies
-        || (body.complete === true && (!rootReplyCount || safeComments.length - 1 >= Math.min(commentSnapshotLimit - 1, rootReplyCount))));
+        || (body.complete === true && xReplySnapshotComplete(safeComments, parsed.sourceId)));
       const partialOnlyRoot = safeComments.length === 1 && !rootHasKnownNoReplies;
       if (!complete || partialOnlyRoot) {
         const message = partialOnlyRoot
@@ -15793,7 +15911,7 @@ const server = createServer(async (request, response) => {
             ? `X showed the original post but only part of its ${rootReplyCount} replies. YourTube saved what was visible and will retry.`
             : 'X showed the original post and the replies visible so far. YourTube saved this partial thread and will retry.'
           : `X replies are still loading. YourTube saved ${safeComments.length - 1} replies so far and will retry for the rest.`;
-        const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: false, message });
+        const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: false, message, audit });
         if (assignedJob) {
           const retry = finishBrowserMetadataCapture(captureId, {
             failed: true, message, reasonCode: 'x-replies-partial-snapshot'
@@ -15808,7 +15926,7 @@ const server = createServer(async (request, response) => {
         }
         return;
       }
-      const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: true });
+      const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: true, audit });
       const queue = assignedJob ? finishBrowserMetadataCapture(captureId, {
         failed: false, message: `Captured ${saved.count} X posts in the thread.`, reasonCode: 'x-replies-captured'
       }) : null;
@@ -15903,6 +16021,7 @@ const server = createServer(async (request, response) => {
         || validXImage(body.avatar) && !String(existingVideo?.avatar || '').trim()
         || durationSeconds > 0 && !String(existingVideo?.duration || '').trim();
       if (body.metadataOnly === true && alreadyHasCapture && !metadataAddsInformation) {
+        rememberXAcquisition(priorSource.id, body, new Date().toISOString());
         sendJson(response, 200, { ok: true, id: priorSource.id, duplicate: true, metadataOnly: true, message: 'This X post was already captured; no duplicate update was needed.' });
         return;
       }
@@ -15924,6 +16043,7 @@ const server = createServer(async (request, response) => {
       try {
         upsertVideo.run(id, parsed.sourceUrl, title, author, '', '', thumbnail, avatar, duration,
           'Captured from X by the YourTube browser extension.', 'short', 'search', '', 0, now, now);
+        rememberXAcquisition(id, body, now);
         database.prepare(`INSERT INTO video_provisions (video_id, category, first_seen, last_seen) VALUES (?, 'external', ?, ?)
           ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
         recordVideoProvenance(id, { sourceType: 'external', sourceKey: `x:${parsed.sourceId}`, sourceLabel: 'X', sourceUrl: parsed.sourceUrl }, now,
