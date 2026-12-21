@@ -97,6 +97,16 @@ test('X checkpoints survive retries and link to their originating acquisition', 
     assert.equal(finished.totals.newRepliesSaved, 2);
     assert.equal(finished.totals.checkpoints, 1);
     assert.equal(finished.browserCaptures[0].metrics.stopReason, 'timeline-settled');
+
+    // A later refresh gets the saved IDs and may finish with only the root
+    // when the previously persisted replies already satisfy the count.
+    db.prepare(`UPDATE browser_metadata_capture_queue SET status = 'queued', updated_at = ? WHERE video_id = ?`)
+      .run(new Date(Date.now() + 1000).toISOString(), videoId);
+    const refresh = await (await fetch(origin + '/api/extension/metadata-capture-jobs?runId=' + randomUUID())).json();
+    assert.deepEqual(refresh.job?.knownReplyIds, ['123456790', '123456791']);
+    const refreshed = await post({ captureId: refresh.job.captureId, sourceUrl, readerVersion: 'x-dom-replies-v6',
+      complete: true, comments: [batch.comments[0]], metrics: { observedReplies: 0, knownRepliesObserved: 0 } });
+    assert.equal(refreshed.complete, true);
   } finally {
     const exit = once(child, 'exit');
     child.kill('SIGTERM');

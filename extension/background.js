@@ -602,8 +602,8 @@ async function readXReplyBranch(message, sender) {
   if (!active || !branchId || branchId === active.sourceId) throw new Error('Invalid X reply branch.');
   const tab = await chrome.tabs.create({ url: branchUrl, active: false });
   try {
-    await waitForTabComplete(tab.id, 30_000);
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    await waitForTabComplete(tab.id, 10_000);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         const result = await chrome.tabs.sendMessage(tab.id, { type: 'yourtube:read-x-reply-branch', sourceId: branchId });
         if (result?.ok) return result;
@@ -736,7 +736,8 @@ const browserMetadataCaptureAdapters = {
     },
     startMessage(capture) {
       return { type: 'yourtube:start-metadata-capture', provider: 'x', videoId: capture.videoId,
-        sourceId: capture.sourceId, captureId: capture.captureId, checkpointSupported: capture.checkpointSupported === true };
+        sourceId: capture.sourceId, captureId: capture.captureId, checkpointSupported: capture.checkpointSupported === true,
+        knownReplyIds: capture.knownReplyIds, settledBranchIds: capture.settledBranchIds, lastBranchId: capture.lastBranchId };
     }
   }
 };
@@ -2098,13 +2099,13 @@ async function setAutomaticAcquisitionEnabled(enabled) {
   return readAutomaticAcquisitionState();
 }
 
-async function reportMetadataCaptureFailure(captureOrVideoId, message) {
+async function reportMetadataCaptureFailure(captureOrVideoId, message, metrics = null) {
   const capture = captureOrVideoId && typeof captureOrVideoId === 'object'
     ? captureOrVideoId : { provider: 'youtube', videoId: String(captureOrVideoId || '') };
   await recordExtensionEvent('error', message, capture.videoId);
   const xAdapter = capture.provider === 'x';
   const request = { path: `/api/extension/${xAdapter ? 'metadata-capture-result' : 'video-metadata'}`,
-    body: xAdapter ? { captureId: capture.captureId, failed: true, message: String(message || '').slice(0, 400) }
+    body: xAdapter ? { captureId: capture.captureId, failed: true, message: String(message || '').slice(0, 400), metrics }
       : { videoId: capture.videoId, failed: true, message: String(message || '').slice(0, 400) } };
   try { await postSync(request); }
   catch (error) {
@@ -3186,7 +3187,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const capture = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]).find(item => item.captureId === captureId && item.provider === 'x' && item.tabId === sender.tab.id);
       if (!capture) throw new Error('This X metadata capture is no longer active.');
       const detail = String(message.message || 'X did not render its replies.').replace(/[\r\n]+/g, ' ').slice(0, 400);
-      await reportMetadataCaptureFailure(capture, detail);
+      await reportMetadataCaptureFailure(capture, detail, message.metrics || null);
       await recordExtensionEvent('capture-retry', detail, capture.videoId);
       await removeMetadataCapture(capture.videoId, sender.tab.id, captureId);
       try { await removeTabUnlessLocalhost(sender.tab.id); } catch {}

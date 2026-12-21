@@ -3,7 +3,21 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION,
-  xReplySnapshotComplete, seedAvailableXReplyBackfill } from '../lib/x-reply-backfill.js';
+  xReplySnapshotComplete, seedAvailableXReplyBackfill, savedXReplyIds, xCaptureRetryDelay } from '../lib/x-reply-backfill.js';
+
+test('saved reply hints exclude the root and only mark explicit zero-reply branches', () => {
+  assert.deepEqual(savedXReplyIds([
+    { id: '1' }, { id: '2', replyCountKnownZero: true }, { id: '3', replyCount: 0 },
+    { id: '2', replyCountKnownZero: true }, { id: 'invalid' }
+  ], '1'), { knownReplyIds: ['2', '3'], settledBranchIds: ['2'] });
+});
+
+test('stalled captures back off without delaying productive retries', () => {
+  assert.equal(xCaptureRetryDelay(1, 'root-not-rendered'), 30 * 60_000);
+  assert.equal(xCaptureRetryDelay(2, 'stalled-no-new-replies'), 120 * 60_000);
+  assert.equal(xCaptureRetryDelay(8, 'branch-budget'), 360 * 60_000);
+  assert.equal(xCaptureRetryDelay(1, 'branch-budget', 1), 5 * 60_000);
+});
 
 test('requires the original post and counts unique replies up to 1,000', () => {
   const root = { id: '1', text: 'Original', replyCount: 1500 };

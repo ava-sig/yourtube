@@ -13,7 +13,7 @@ import { readActivityBubbles } from './lib/activity-bubbles.js';
 import { createStorageCapacityMonitor, isStorageFullError, isWithinStorageRoot,
   storageFreeBytes, writeStorageAsset } from './lib/storage-capacity.js';
 import { isDeferredXShort } from './lib/shorts-deferred.js';
-import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill } from './lib/x-reply-backfill.js';
+import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill, savedXReplyIds, xCaptureRetryDelay } from './lib/x-reply-backfill.js';
 import { isCaptureUuid, summarizeCaptureMetrics, xCaptureMetrics } from './lib/x-capture-metrics.js';
 import {
   classifyYouTubeInfoFailure,
@@ -7018,7 +7018,12 @@ function finishBrowserMetadataCapture(captureId, { message = '', failed = false,
   if (failed) {
     status = 'retry';
     const attempt = Math.max(1, Number(job.attempts) || 1);
-    const retryDelayMs = attempt >= 3 ? 6 * 60 * 60_000 : Math.min(60 * 60_000, 5 * 60_000 * (2 ** (attempt - 1)));
+    const auditRow = database.prepare('SELECT metrics_json AS metricsJson FROM browser_capture_audit WHERE capture_id = ?').get(captureId);
+    let metrics = {};
+    try { metrics = JSON.parse(auditRow?.metricsJson || '{}'); } catch {}
+    const retryDelayMs = job.provider === 'x'
+      ? xCaptureRetryDelay(attempt, metrics.stopReason, Number(metrics.newRepliesSaved) || 0)
+      : attempt >= 3 ? 6 * 60 * 60_000 : Math.min(60 * 60_000, 5 * 60_000 * (2 ** (attempt - 1)));
     nextAttemptAt = new Date(nowDate.getTime() + retryDelayMs).toISOString();
   }
   database.prepare(`UPDATE browser_metadata_capture_queue SET status = ?, capture_id = '', next_attempt_at = ?,
@@ -7281,7 +7286,7 @@ function saveXReplySnapshot(id, sourceId, sourceUrl, rawComments, { complete = t
         const storedIds = new Set(comments.map(comment => comment.id));
         const newReplies = [...replyIds].filter(replyId => !previousIds.has(replyId) && storedIds.has(replyId)).length;
         const metrics = xCaptureMetrics(previousMetrics, audit.metrics, {
-          newReplies, repeatedReplies: audit.checkpoint ? [...replyIds].filter(replyId => previousIds.has(replyId)).length : 0,
+          newReplies, repeatedReplies: [...replyIds].filter(replyId => previousIds.has(replyId)).length,
           discardedReplies: [...replyIds].filter(replyId => !previousIds.has(replyId) && !storedIds.has(replyId)).length,
           checkpoint: audit.checkpoint
         });
@@ -12847,7 +12852,18 @@ const server = createServer(async (request, response) => {
           outcome: 'capturing', reasonCode: `${externalJob.provider}-${externalJob.objective}`,
           sourceComponent: `metadata-adapter.${externalJob.provider}`,
           ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId, runId, acquisitionId: captureId, origin: origin || null } });
-        sendJson(response, 200, { job: { ...externalJob, captureId, runId, acquisitionId: captureId, checkpointSupported: true }, mode: reportedNetworkMode() });
+        let savedReplies = {};
+        if (externalJob.provider === 'x' && externalJob.objective === 'replies') {
+          const feed = database.prepare("SELECT comments_json AS commentsJson FROM media_comment_feeds WHERE video_id = ? AND provider = 'x'").get(externalJob.videoId);
+          let comments = [];
+          try { comments = JSON.parse(feed?.commentsJson || '[]'); } catch {}
+          savedReplies = savedXReplyIds(comments, externalJob.sourceId);
+          const priorAudit = database.prepare(`SELECT metrics_json AS metricsJson FROM browser_capture_audit
+            WHERE video_id = ? AND provider = 'x' AND capture_id <> ? ORDER BY started_at DESC LIMIT 1`)
+            .get(externalJob.videoId, captureId);
+          try { savedReplies.lastBranchId = String(JSON.parse(priorAudit?.metricsJson || '{}').lastBranchId || ''); } catch {}
+        }
+        sendJson(response, 200, { job: { ...externalJob, ...savedReplies, captureId, runId, acquisitionId: captureId, checkpointSupported: true }, mode: reportedNetworkMode() });
         return;
       }
     }
@@ -12873,6 +12889,15 @@ const server = createServer(async (request, response) => {
       const parsed = await readBody(request, 32_000);
       const captureId = String(parsed.captureId || '');
       if (!/^[a-f0-9-]{36}$/i.test(captureId)) { sendJson(response, 400, { error: 'A valid metadata capture ID is required.' }); return; }
+      if (parsed.metrics && typeof parsed.metrics === 'object') {
+        const row = database.prepare("SELECT metrics_json AS metricsJson FROM browser_capture_audit WHERE capture_id = ? AND outcome = 'running'").get(captureId);
+        if (row) {
+          let previous = {};
+          try { previous = JSON.parse(row.metricsJson); } catch {}
+          database.prepare('UPDATE browser_capture_audit SET metrics_json = ? WHERE capture_id = ?')
+            .run(JSON.stringify(xCaptureMetrics(previous, parsed.metrics)), captureId);
+        }
+      }
       const result = finishBrowserMetadataCapture(captureId, {
         failed: parsed.failed !== false,
         message: String(parsed.message || 'The provider page did not return the requested metadata.'),
@@ -15902,15 +15927,20 @@ const server = createServer(async (request, response) => {
       }
       const rootReplyCount = Number(safeComments.find(comment => comment.id === parsed.sourceId)?.replyCount) || 0;
       const rootHasKnownNoReplies = body.comments?.find?.(comment => String(comment?.id || '') === parsed.sourceId)?.replyCountKnownZero === true;
+      const priorFeed = database.prepare("SELECT comments_json AS commentsJson FROM media_comment_feeds WHERE video_id = ? AND provider = 'x'").get(source.id);
+      let priorComments = [];
+      try { priorComments = JSON.parse(priorFeed?.commentsJson || '[]'); } catch {}
+      const combined = new Map((Array.isArray(priorComments) ? priorComments : []).filter(c => c?.id).map(c => [String(c.id), c]));
+      for (const comment of safeComments) combined.set(comment.id, comment);
       const complete = body.readerVersion === xReplyReaderVersion && (rootHasKnownNoReplies
-        || (body.complete === true && xReplySnapshotComplete(safeComments, parsed.sourceId)));
-      const partialOnlyRoot = safeComments.length === 1 && !rootHasKnownNoReplies;
+        || (body.complete === true && xReplySnapshotComplete([...combined.values()], parsed.sourceId)));
+      const partialOnlyRoot = combined.size === 1 && !rootHasKnownNoReplies;
       if (!complete || partialOnlyRoot) {
         const message = partialOnlyRoot
           ? rootReplyCount > 0
             ? `X showed the original post but only part of its ${rootReplyCount} replies. YourTube saved what was visible and will retry.`
             : 'X showed the original post and the replies visible so far. YourTube saved this partial thread and will retry.'
-          : `X replies are still loading. YourTube saved ${safeComments.length - 1} replies so far and will retry for the rest.`;
+          : `X replies are still loading. YourTube saved ${combined.size - 1} replies so far and will retry for the rest.`;
         const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: false, message, audit });
         if (assignedJob) {
           const retry = finishBrowserMetadataCapture(captureId, {

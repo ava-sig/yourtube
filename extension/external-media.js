@@ -464,7 +464,7 @@
     const posts = new Map();
     const branches = new Map();
     let stable = 0;
-    for (let round = 0; round < 24; round += 1) {
+    for (let round = 0; round < 12; round += 1) {
       if (currentStatusIdentity()?.sourceId !== sourceId) break;
       for (const branch of visibleXReplyBranches()) branches.set(branch.id, branch);
       expandVisibleReplies();
@@ -480,20 +480,26 @@
       const height = documentScroll ? innerHeight : target.clientHeight;
       const bottom = Math.max(0, target.scrollHeight - height);
       stable = top >= bottom - 48 ? stable + 1 : 0;
-      if (stable >= 5) break;
+      if (stable >= 4) break;
       const next = Math.min(bottom, top + Math.max(450, height * .75));
       if (documentScroll) window.scrollTo({ top: next, behavior: 'instant' });
       else target.scrollTo({ top: next, behavior: 'instant' });
       await wait(700);
     }
-    return { ok: posts.has(sourceId), complete: stable >= 5, comments: [...posts.values()], branches: [...branches.values()] };
+    return { ok: posts.has(sourceId), complete: stable >= 4, comments: [...posts.values()], branches: [...branches.values()] };
   }
 
-  async function runQueuedXReplyCapture(captureId, sourceId, checkpointSupported = false) {
+  async function runQueuedXReplyCapture(captureId, sourceId, checkpointSupported = false, saved = {}) {
     const startedAt = Date.now();
     let snapshot = null;
     const commentsById = new Map();
-    const acknowledgedIds = new Set();
+    const validIds = values => (Array.isArray(values) ? values : []).filter(id => /^\d+$/.test(String(id))).slice(0, 1000).map(String);
+    const knownIds = new Set(validIds(saved.knownReplyIds));
+    const settledIds = new Set(validIds(saved.settledBranchIds));
+    const acknowledgedIds = new Set(knownIds);
+    let lastBranchId = /^\d+$/.test(String(saved.lastBranchId || '')) ? String(saved.lastBranchId) : '';
+    let lastNovelAt = startedAt;
+    let rootSeen = false;
     let lastCheckpointAt = 0;
     let scrollSteps = 0;
     let idleRounds = 0;
@@ -502,6 +508,8 @@
       const root = commentsById.get(sourceId);
       return {
         observedReplies: Math.max(0, commentsById.size - (root ? 1 : 0)),
+        knownRepliesObserved: [...commentsById.keys()].filter(id => knownIds.has(id)).length,
+        lastBranchId,
         expectedReplies: root?.replyCountKnownZero ? 0 : Number(root?.replyCount) || null,
         elapsedMs: Date.now() - startedAt, scrollSteps, idleRounds, stopReason
       };
@@ -534,6 +542,10 @@
         if (!comment?.id) continue;
         const id = String(comment.id);
         if (!commentsById.has(id) && commentsById.size >= 1001) continue;
+        if (!commentsById.has(id)) {
+          if (id === rootId && !rootSeen) { rootSeen = true; lastNovelAt = Date.now(); }
+          else if (id !== rootId && !knownIds.has(id)) lastNovelAt = Date.now();
+        }
         const previous = commentsById.get(id) || {};
         const incomingParent = String(comment.parent || '');
         const priorParent = String(previous.parent || '');
@@ -584,6 +596,10 @@
       }
       await checkpoint();
       const root = commentsById.get(sourceId);
+      if (!root && Date.now() - startedAt >= 30_000) {
+        stopReason = 'root-not-rendered';
+        break;
+      }
       if (root?.replyCountKnownZero === true || commentsById.size >= 1001) {
         mainComplete = true;
         stopReason = root?.replyCountKnownZero ? 'explicit-zero' : 'reply-limit';
@@ -595,6 +611,10 @@
       const viewportHeight = isDocumentScroller ? window.innerHeight : scrollTarget.clientHeight;
       const maximumY = Math.max(0, scrollTarget.scrollHeight - viewportHeight);
       const atBottom = currentY >= maximumY - 48;
+      if (root && Date.now() - lastNovelAt >= (atBottom ? 25_000 : 60_000)) {
+        stopReason = 'stalled-no-new-replies';
+        break;
+      }
       const replyCount = Math.max(0, commentsById.size - 1);
       const aggregate = collectedSnapshot();
       if (aggregate?.signature && aggregate.signature === previousSignature && replyCount === previousReplyCount && atBottom) stableAtBottom += 1;
@@ -620,10 +640,24 @@
     if (!mainComplete && commentsById.has(sourceId) && commentsById.size > 1) mainComplete = true;
     const visited = new Set([sourceId]);
     let branchIncomplete = false;
-    while (mainComplete && branches.size && commentsById.size < 1001 && Date.now() - startedAt < 420_000) {
-      const branch = [...branches.values()].find(item => !visited.has(item.id));
+    const replyTargetReached = () => {
+      const expected = Number(commentsById.get(sourceId)?.replyCount) || 0;
+      const ids = new Set([...knownIds, ...[...commentsById.keys()].filter(id => id !== sourceId)]);
+      return ids.size >= 1000 || (expected > 0 && ids.size >= Math.min(1000, expected));
+    };
+    const branchDeadline = Date.now() + 45_000;
+    let branchAttempts = 0;
+    while (mainComplete && !replyTargetReached() && branches.size && commentsById.size < 1001 && Date.now() < branchDeadline && branchAttempts < 3) {
+      const candidates = [...branches.values()];
+      const cursor = candidates.findIndex(item => item.id === lastBranchId);
+      const ordered = cursor < 0 ? candidates : [...candidates.slice(cursor + 1), ...candidates.slice(0, cursor + 1)];
+      const branch = ordered.find(item => !visited.has(item.id));
       if (!branch) break;
       visited.add(branch.id);
+      lastBranchId = branch.id;
+      const observed = commentsById.get(branch.id);
+      if (settledIds.has(branch.id) && observed?.replyCountKnownZero === true) continue;
+      branchAttempts += 1;
       const result = await sendRuntimeMessage({ type: 'yourtube:read-x-reply-branch', captureId, sourceUrl: branch.url }).catch(() => null);
       if (!result?.ok) { branchIncomplete = true; continue; }
       if (!result.complete) branchIncomplete = true;
@@ -631,11 +665,15 @@
       await checkpoint();
       for (const child of result.branches || []) if (!visited.has(child.id)) branches.set(child.id, child);
     }
-    if (commentsById.size < 1001 && (branchIncomplete || [...branches.keys()].some(id => !visited.has(id)))) mainComplete = false;
+    const branchBudgetReached = [...branches.keys()].some(id => !visited.has(id));
     const root = commentsById.get(sourceId);
     const expected = Number(root?.replyCount) || 0;
+    const allReplyIds = new Set([...knownIds, ...[...commentsById.keys()].filter(id => id !== sourceId)]);
+    const enoughReplies = allReplyIds.size >= 1000 || (expected > 0 && allReplyIds.size >= Math.min(1000, expected));
+    if (root && enoughReplies) mainComplete = true;
+    if (!enoughReplies && !root?.replyCountKnownZero && (branchIncomplete || branchBudgetReached)) mainComplete = false;
     if (!root?.replyCountKnownZero && commentsById.size < 1001
-      && (!expected || commentsById.size - 1 < Math.min(1000, expected))) mainComplete = false;
+      && !enoughReplies) mainComplete = false;
     stopReason ||= 'time-or-round-limit';
     if (mainComplete) {
       await captureXThreadReplies(true, captureId, collectedSnapshot(), true, captureMetrics());
@@ -652,10 +690,11 @@
       rootFound: commentsById.has(sourceId)
     });
     if (partial) await captureXThreadReplies(true, captureId, partial, false, {
-      ...captureMetrics(), stopReason: branchIncomplete ? 'branch-incomplete' : stopReason === 'timeline-settled' ? 'expected-replies-missing' : stopReason
+      ...captureMetrics(), stopReason: branchBudgetReached ? 'branch-budget' : branchIncomplete ? 'branch-incomplete' : stopReason === 'timeline-settled' ? 'expected-replies-missing' : stopReason
     });
     else {
       await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
+        metrics: { ...captureMetrics(), stopReason: 'root-not-rendered' },
         message: 'X did not render the original post in the assigned status thread within 30 seconds. YourTube will retry the reply capture.' });
     }
   }
@@ -1376,7 +1415,7 @@
         metadataCaptureJobArmed = true;
         clearTimeout(replyCaptureTimer);
         console.info('[YourTube acquisition][X replies] Assigned metadata job started.', { sourceId, captureId });
-        void runQueuedXReplyCapture(captureId, sourceId, message.checkpointSupported === true);
+        void runQueuedXReplyCapture(captureId, sourceId, message.checkpointSupported === true, message);
         sendResponse({ ok: true });
         return;
       }
