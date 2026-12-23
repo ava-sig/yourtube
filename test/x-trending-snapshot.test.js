@@ -8,7 +8,8 @@ function database() {
   db.exec(`CREATE TABLE x_trending_topics (topic_key TEXT PRIMARY KEY, label TEXT NOT NULL,
     query TEXT NOT NULL, search_url TEXT NOT NULL, sort_position INTEGER NOT NULL,
     first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, active INTEGER NOT NULL);
-    CREATE TABLE x_trending_topic_videos (topic_key TEXT, video_id TEXT);`);
+    CREATE TABLE x_trending_topic_videos (topic_key TEXT, video_id TEXT);
+    CREATE TABLE x_trending_topic_observations (topic_key TEXT PRIMARY KEY, context_json TEXT NOT NULL, observed_at TEXT NOT NULL);`);
   return db;
 }
 const topic = (key, position = 0) => ({ topicKey: key, label: key, query: key, searchUrl: `https://x.com/search?q=${key}`, position });

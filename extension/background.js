@@ -1,4 +1,5 @@
 importScripts('acquisition-scheduler.js');
+importScripts('tab-groups.js');
 
 const RETRY_KEY = 'yourtubeSyncRetryQueue';
 const RETRY_ALARM = 'yourtube-sync-retry';
@@ -408,7 +409,7 @@ async function startFilelistSignin(sender) {
       return { ok: true, state: 'permission' };
     } catch {}
   }
-  const tab = await chrome.tabs.create({ url: chrome.runtime.getURL('filelist-connect.html'), active: false });
+  const tab = await createYourTubeTab({ url: chrome.runtime.getURL('filelist-connect.html'), active: false }, 'connection');
   await chrome.storage.local.set({
     [FILELIST_SIGNIN_STATE_KEY]: { appTabId: sender.tab.id, appOrigin, connectTabId: tab.id, startedAt: Date.now() }
   });
@@ -598,7 +599,7 @@ async function readXReplyBranch(message, sender) {
   const branchUrl = parseExternalStatusUrl(message.sourceUrl);
   const branchId = branchUrl?.match(/\/status\/(\d+)/)?.[1];
   if (!active || !branchId || branchId === active.sourceId) throw new Error('Invalid X reply branch.');
-  const tab = await chrome.tabs.create({ url: branchUrl, active: false });
+  const tab = await createYourTubeTab({ url: branchUrl, active: false });
   try {
     await waitForTabComplete(tab.id, 30_000);
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -1487,7 +1488,7 @@ async function openAutomaticAcquisitionTab(source, acquisitionId) {
     throw new Error(`Refusing to navigate a local or non-HTTPS tab for ${source.label} acquisition.`);
   }
   if (/^[a-f0-9-]{36}$/i.test(String(acquisitionId || ''))) sourceUrl.searchParams.set('yourtube_acquisition_id', acquisitionId);
-  const tab = await chrome.tabs.create({ url: sourceUrl.href, active: false });
+  const tab = await createYourTubeTab({ url: sourceUrl.href, active: false });
   try {
     await rememberAutomaticAcquisitionTab(source.provider, tab.id, acquisitionId);
     const openedAt = Date.now();
@@ -2212,7 +2213,7 @@ async function pollMetadataCaptureQueue() {
       await saveMetadataCaptureEntries(active);
       try {
         const captureUrl = browserMetadataCaptureAdapters[provider].buildUrl(capture);
-        const tab = await chrome.tabs.create({ url: captureUrl, active: false });
+        const tab = await createYourTubeTab({ url: captureUrl, active: false });
         active = active.map(item => item.captureId === capture.captureId || (!capture.captureId && item.videoId === videoId)
           ? { ...item, tabId: tab.id, startedAt: Date.now() } : item);
         await saveMetadataCaptureEntries(active);
@@ -2296,7 +2297,7 @@ async function launchHomepageCategoryCapture(categories) {
     const startedAt = Date.now();
     await chrome.storage.local.set({ [HOMEPAGE_CATEGORY_CAPTURE_KEY]: { captureId, tabId: null, startedAt } });
     try {
-      const tab = await chrome.tabs.create({ url: captureUrl.href, active: false });
+      const tab = await createYourTubeTab({ url: captureUrl.href, active: false });
       await chrome.storage.local.set({ [HOMEPAGE_CATEGORY_CAPTURE_KEY]: { captureId, tabId: tab.id, startedAt } });
     } catch (error) {
       await chrome.storage.local.set({ [HOMEPAGE_CATEGORY_CAPTURE_KEY]: null });
@@ -2667,7 +2668,7 @@ async function launchNextChannelCapture() {
       if (!job) return;
       await chrome.storage.local.set({ [CHANNEL_ACTIVE_KEY]: { ...job, tabId: null, startedAt: Date.now() } });
       try {
-        const created = await chrome.tabs.create({ url: channelCaptureUrl(job), active: false });
+        const created = await createYourTubeTab({ url: channelCaptureUrl(job), active: false });
         let latest = await chrome.storage.local.get(CHANNEL_ACTIVE_KEY);
         if (latest[CHANNEL_ACTIVE_KEY]?.captureId !== job.captureId) {
           try { await removeTabUnlessLocalhost(created.id); } catch {}
@@ -3162,7 +3163,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const download = await readDownloadProgress(id);
       if (download.status !== 'ready') throw new Error('The local copy is not ready to play yet.');
-      const tab = await chrome.tabs.create({ url: `http://127.0.0.1:4173/watch/${encodeURIComponent(id)}`, active: true });
+      const tab = await createYourTubeTab({ url: `http://127.0.0.1:4173/watch/${encodeURIComponent(id)}`, active: true }, 'viewing');
       sendResponse({ ok: true, tabId: tab.id });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the local video.' }));
     return true;
@@ -3236,7 +3237,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const download = await readDownloadProgress(id);
       if (download.status !== 'ready') throw new Error('The local X copy is not ready to play yet.');
-      const tab = await chrome.tabs.create({ url: `http://127.0.0.1:4173/shorts/${encodeURIComponent(id)}`, active: true });
+      const tab = await createYourTubeTab({ url: `http://127.0.0.1:4173/shorts/${encodeURIComponent(id)}`, active: true }, 'viewing');
       sendResponse({ ok: true, tabId: tab.id });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the local X media.' }));
     return true;
@@ -3265,7 +3266,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const download = await readDownloadProgress(id);
       if (download.status !== 'ready') throw new Error('The local Yahoo copy is not ready to play yet.');
-      const tab = await chrome.tabs.create({ url: `http://127.0.0.1:4173/watch/${encodeURIComponent(id)}`, active: true });
+      const tab = await createYourTubeTab({ url: `http://127.0.0.1:4173/watch/${encodeURIComponent(id)}`, active: true }, 'viewing');
       sendResponse({ ok: true, tabId: tab.id });
     })().catch(error => sendResponse({ ok: false, error: error?.message || 'Could not open the local Yahoo video.' }));
     return true;
@@ -3461,7 +3462,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     url.searchParams.set('yourtube_search_id', message.searchId);
     (async () => {
       await rememberSearchCapture(message.searchId, null, sender.tab?.id);
-      const tab = await chrome.tabs.create({ url: url.href, active: false });
+      const tab = await createYourTubeTab({ url: url.href, active: false });
       await rememberSearchCapture(message.searchId, tab.id, sender.tab?.id);
       sendResponse({ ok: true, tabId: tab.id });
     })().catch(async error => {
@@ -3537,7 +3538,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await chrome.storage.local.set({ [PLAYLIST_CAPTURE_KEY]: activeCaptures });
       let tab;
       try {
-        tab = await chrome.tabs.create({ url: captureUrl.href, active: false });
+        tab = await createYourTubeTab({ url: captureUrl.href, active: false });
       } catch (error) {
         await chrome.storage.local.set({ [PLAYLIST_CAPTURE_KEY]: activeCaptures.filter(capture => capture.requestId !== captureId) });
         throw error;

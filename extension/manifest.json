@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "YourTube Local Feed",
-  "version": "0.5.78",
+  "version": "0.5.79",
   "description": "Capture YouTube details and acquire videos from YouTube, X, or Yahoo into YourTube.",
-  "permissions": ["storage", "alarms", "clipboardWrite", "activeTab"],
+  "permissions": ["storage", "alarms", "clipboardWrite", "activeTab", "tabGroups"],
   "optional_permissions": ["cookies", "webRequest"],
   "optional_host_permissions": ["https://filelist.io/*", "https://*.filelist.io/*"],
   "action": { "default_title": "YourTube capture diagnostics", "default_popup": "popup.html" },

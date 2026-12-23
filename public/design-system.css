@@ -427,6 +427,15 @@ body .watch-content { max-width: 1840px; }
 .history-comment-samples blockquote { min-width: 0; margin: 0; padding: 3px 12px; border-left: 2px solid #d9c77c8a; color: #d8dfe7; }
 .history-comment-samples blockquote p { display: -webkit-box; margin: 0 0 7px; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; font-size: 12px; line-height: 1.55; }
 .history-comment-samples cite { color: #aab7c4; font-size: 11px; font-style: normal; }
+.history-comment-carousel { display: grid; gap: 14px; padding-top: 17px; border-top: 1px solid #ffffff12; }
+.history-comment-carousel blockquote { margin: 0 0 10px; padding: 3px 12px; border-left: 2px solid #d9c77c8a; color: #d8dfe7; }
+.history-comment-carousel blockquote p { margin: 0 0 7px; font-size: 13px; line-height: 1.55; }
+.history-comment-carousel cite { color: #aab7c4; font-size: 11px; font-style: normal; }
+.history-carousel-controls { display: flex; align-items: center; gap: 9px; }
+.history-carousel-controls button { display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid #ffffff25; border-radius: 50%; background: #ffffff0a; color: #e7edf4; font-size: 21px; cursor: pointer; }
+.history-carousel-controls button:hover, .history-carousel-controls button:focus-visible { background: #ffffff19; border-color: #d9c77c8a; }
+.history-comment-video-link { color: #d9c77c; font-size: 12px; text-decoration: none; overflow-wrap: anywhere; }
+.history-comment-video-link:hover, .history-comment-video-link:focus-visible { text-decoration: underline; }
 .history-overview-loading,
 .history-overview-error { display: flex; min-height: 70px; align-items: center; justify-content: center; gap: 12px; color: #c1cbd5; font-size: 14px; }
 .history-overview-loading .spinner { width: 22px; height: 22px; margin: 0; }
@@ -1040,3 +1049,15 @@ body > .app-notice-layer .action-notice {
 @media (prefers-reduced-motion: reduce) {
   .connection-notice-copy, .connection-notice-mark { animation: none; }
 }
+
+/* Transient activity appears in the upper-right notice stack. */
+.activity-bubbles {
+  top: 72px; right: 20px; bottom: auto; left: auto; z-index: 1100;
+}
+body > .app-notice-layer {
+  top: max(72px, var(--activity-notice-bottom, 72px)) !important;
+}
+body > .player-notice-layer {
+  top: max(var(--player-notice-stack-top, 72px), var(--activity-notice-bottom, 72px)) !important;
+}
+@media (max-width: 600px) { .activity-bubbles { right: 16px; } }

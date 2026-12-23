@@ -5,7 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="/favicon.ico" type="image/x-icon" />
     <title>YourTube Player</title>
+    <script src="/sidebar-compact.js"></script>
+    <link rel="stylesheet" href="/sidebar-compact.css" />
+    <link rel="stylesheet" href="/notification-center.css" />
+    <script src="/notification-center.js"></script>
+    <script defer src="/connection-notice.js"></script>
     <script src="/background-traffic.js"></script>
+    <script defer src="/activity-bubbles.js" data-center-only></script>
     <script src="/extension-acquisition.js"></script>
     <style>
       :root { color-scheme: dark; font: 14px/1.45 Roboto, Arial, sans-serif; background: #0f0f0f; color: #f1f1f1; }
@@ -45,7 +51,7 @@
       .header-value-line.is-animating { animation: header-value-cycle 5s ease both; }
       @keyframes header-value-cycle { 0%, 8% { opacity: 0; transform: translateY(8px); } 16%, 80% { opacity: 1; transform: translateY(0); } 100% { opacity: 0; transform: translateY(-7px); } }
       .header-mode-controls { z-index: 6; display: flex; align-items: center; gap: 4px; margin-left: auto; }
-      .player-notice-layer { position: fixed !important; top: var(--player-notice-stack-top, 72px); left: 50%; z-index: 1201; display: grid; width: min(600px, calc(100vw - 32px)); gap: 8px; transform: translateX(-50%); pointer-events: none; }
+      .player-notice-layer { position: fixed !important; top: var(--player-notice-stack-top, 72px); right: 20px; z-index: 1201; display: grid; width: min(390px, calc(100vw - 32px)); gap: 8px; pointer-events: none; }
       .player-notice-layer[hidden] { display: none !important; }
       .player-notice-layer > :empty, .player-notice-layer > [hidden] { display: none !important; }
       .player-notice-layer > * { max-height: min(38vh, 240px); overflow: auto; border: 1px solid #ffffff1c; border-radius: 12px; background: #20242a; box-shadow: 0 16px 42px #0009; pointer-events: auto; }
@@ -651,6 +657,11 @@
       .playback-queue-panel button:focus-visible { outline: 2px solid #ff8993; outline-offset: 2px; }
       .expand-toggle[aria-pressed="true"] { background: #ffffff26; }
       .comments { grid-area: comments; align-self: start; min-width: 0; max-height: min(82vh, 900px); margin-top: 26px; padding: 1px; overflow: hidden; border: 1px solid #ffffff13; border-radius: 18px; background: #17191d; box-shadow: 0 16px 40px #0004; }
+      @media (min-width: 981px) {
+        body:not(.yourtube-shorts-page) .watch-app:not(.expanded) .watch-layout > #watch-comments {
+          margin-right: -16px;
+        }
+      }
       .comments-inner { display: flex; min-height: 0; max-height: inherit; flex-direction: column; overflow: hidden; padding: 18px 19px 16px; border-radius: 17px; background: linear-gradient(160deg, #202329 0%, #191b20 48%, #17191d 100%); }
       .comments-header { display: grid; flex: 0 0 auto; gap: 10px; }
       .comments-header-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -723,6 +734,12 @@
       body.yourtube-shorts-page .watch-app { height: calc(100vh - 56px); height: calc(100dvh - 56px); grid-template-rows: minmax(0, 1fr); align-items: stretch; }
       body.yourtube-shorts-page .watch-navigation { height: calc(100vh - 56px); height: calc(100dvh - 56px); }
       body.yourtube-shorts-page .watch-content { display: flex; width: 100%; height: 100%; min-height: 0; align-items: stretch; justify-content: center; padding: 0; overflow: hidden; }
+      body.yourtube-shorts-page .watch-content { position: relative; isolation: isolate; background: #08090a; }
+      body.yourtube-shorts-page .watch-layout { position: relative; z-index: 1; }
+      .shorts-wallpaper { display: none; }
+      body.yourtube-shorts-page .shorts-wallpaper { position: absolute; inset: 0; z-index: 0; display: block; overflow: hidden; pointer-events: none; user-select: none; }
+      .shorts-wallpaper span { position: absolute; max-width: 24%; overflow: hidden; color: var(--wallpaper-ink); font-size: var(--wallpaper-size); font-weight: 650; line-height: 1.15; letter-spacing: -.035em; white-space: nowrap; text-overflow: ellipsis; transform: translateY(-50%); }
+      @media (max-width: 900px) { body.yourtube-shorts-page .shorts-wallpaper { display: none; } }
       body.yourtube-shorts-page .watch-layout { display: block; width: 100%; height: 100%; min-height: 0; padding: 10px; }
       body.yourtube-shorts-page .watch-main { display: grid; width: 100%; height: 100%; min-height: 0; place-items: center; }
       body.yourtube-shorts-page #watch-stage { position: relative; width: auto; height: 100%; max-width: calc(100% - 64px); max-height: 100%; aspect-ratio: 9 / 16; margin-right: 64px; overflow: visible; }
@@ -772,10 +789,23 @@
       .shorts-caption-original-link:hover { border-color: #ffffff82; background: #24262bdc; }
       .shorts-caption-original-link:focus-visible { outline: 2px solid #9bc8ff; outline-offset: 2px; }
       .shorts-caption-original-link[hidden] { display: none !important; }
-      body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments { position: fixed; top: 76px; right: 22px; bottom: 18px; z-index: 30; display: flex; width: min(380px, calc(100vw - 116px)); max-height: calc(100dvh - 94px); flex-direction: column; margin: 0; padding: 1px; overflow: hidden; border: 1px solid #393a40; border-radius: 20px; background: #17191d; box-shadow: 0 22px 60px #000b, 0 0 0 1px #0008; }
+      body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments { position: fixed; top: 76px; right: 16px; z-index: 30; display: flex; width: min(380px, calc(100vw - 24px)); height: min(720px, calc(100vh - 92px)); height: min(720px, calc(100dvh - 92px)); max-height: none; flex-direction: column; margin: 0; padding: 1px; overflow: hidden; border: 1px solid #393a40; border-radius: 20px; background: #17191d; box-shadow: 0 22px 60px #000b, 0 0 0 1px #0008; }
+      .shorts-comments-drag { display: none; }
+      body.yourtube-shorts-page .shorts-comments-drag { display: grid; width: 30px; height: 28px; flex: 0 0 30px; place-items: center; padding: 0; border: 1px solid #ffffff20; border-radius: 8px; background: #ffffff08; color: #b6bbc5; cursor: grab; touch-action: none; }
+      .shorts-comments-drag svg { width: 17px; height: 17px; }
+      .shorts-comments-drag:active { cursor: grabbing; }
+      .shorts-comments-drag:focus-visible { outline: 2px solid #9bc8ff; outline-offset: 2px; }
+      .shorts-comments-close { display: none; }
+      body.yourtube-shorts-page .shorts-comments-close { display: grid; width: 28px; height: 28px; flex: 0 0 28px; place-items: center; padding: 0; border: 1px solid #ffffff20; border-radius: 50%; background: #ffffff08; color: #b6bbc5; font-size: 19px; cursor: pointer; }
+      .shorts-comments-close:hover { background: #ffffff18; color: #fff; }
+      body.yourtube-shorts-page .comments-header-top .comments-kicker { margin-right: auto; }
       body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comments-inner { display: flex; height: 100%; min-height: 0; flex: 1 1 auto; flex-direction: column; padding: 18px 16px 16px; border-radius: 19px; }
       body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comments-scrollport { max-height: none; }
-      body.yourtube-shorts-page.yourtube-shorts-comments-open .watch-content { padding-right: min(400px, 34vw); }
+      @media (max-width: 900px) {
+        body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments {
+          top: 68px; right: 12px; height: min(600px, calc(100dvh - 80px));
+        }
+      }
       body.yourtube-shorts-page .stage.is-acquiring { display: grid; min-height: 0; padding: 12px; place-items: center; background: radial-gradient(ellipse at 50% 0%, #382329, #111 72%); }
       body.yourtube-shorts-page .acquisition-card { width: 100%; min-height: 0; grid-template-columns: 1fr; border-radius: 13px; }
       body.yourtube-shorts-page .acquisition-art { display: none; }
@@ -785,13 +815,11 @@
         body.yourtube-shorts-page #shorts-rail { right: -48px; width: 42px; gap: 8px; }
         .shorts-rail-button { width: 40px; height: 40px; }
         .shorts-rail-label { font-size: 9px; }
-        body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments { top: auto; right: 8px; bottom: 8px; left: 66px; width: auto; height: min(52dvh, 520px); max-height: calc(100dvh - 90px); }
         body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comments-header { gap: 8px; }
         body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comments-heading { font-size: 20px; }
         body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comments-local-stamp { gap: 5px; padding: 6px 8px; font-size: 9px; }
         body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comment { grid-template-columns: 32px minmax(0, 1fr); gap: 9px; padding: 0; }
         body.yourtube-shorts-page.yourtube-shorts-comments-open #watch-comments .comment-avatar { width: 32px; height: 32px; }
-        body.yourtube-shorts-page.yourtube-shorts-comments-open .watch-content { padding-right: 2px; }
       }
       @media (prefers-reduced-motion: reduce) { .shorts-rail-button { transition: none; } }
       @media (prefers-reduced-motion: reduce) { .comments-skeleton-line { animation: none; } .comment { transition: none; } }
@@ -890,6 +918,11 @@
         <button id="auto-acquisition-toggle" class="auto-acquisition-toggle" type="button" role="switch" data-auto-acquisition-toggle aria-checked="false" aria-label="Automatic source acquisition" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2M20.5 12h-2M12 20.5v-2M3.5 12h2M17.9 6.1l-1.4 1.4"/></svg></button>
         <button id="background-traffic-toggle" class="background-traffic-toggle" type="button" role="switch" aria-checked="false" aria-label="Pause automatic updates" title="Pause automatic in-app requests across tabs. Server jobs and extension activity continue."><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="traffic-icon-pause" d="M8 5v14M16 5v14" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.2"/><path class="traffic-icon-play" d="M7 4.8v14.4L19 12 7 4.8Z" fill="currentColor"/></svg></button>
         <button id="network-mode-toggle" class="network-mode-toggle" type="button" role="switch" aria-checked="true"><span id="network-mode-label">Online</span><span class="network-mode-switch" aria-hidden="true"></span></button>
+        <div class="notification-center" data-notification-center><button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false" aria-controls="notification-panel" title="Notifications"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 20a2.2 2.2 0 0 0 4 0"/></svg><span class="notification-count" hidden></span></button><section id="notification-panel" class="notification-panel" aria-label="Notifications" hidden>
+          <header class="notification-panel-head"><div><strong>Notifications</strong><small>Recent activity</small></div><button type="button" data-mark-all>Mark all read</button></header>
+          <div id="notification-live-status" class="notification-live-status"></div>
+          <div class="notification-list"></div>
+        </section></div>
       </div>
     </header>
     <div id="watch-app" class="watch-app">
@@ -901,6 +934,7 @@
         <div id="playback-queue-save-status" class="playback-queue-save-status" role="status" hidden></div>
       </div>
     <aside class="watch-navigation" aria-label="Main navigation">
+      <button class="sidebar-collapse-toggle" type="button" data-sidebar-toggle aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m7-12-3 4 3 4"/></svg><span>Collapse sidebar</span></button>
       <a id="watch-nav-home" class="watch-nav-link" href="/"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-home"></use></svg></span><span class="watch-nav-label">Home</span></a>
       <div class="watch-shorts-nav-row">
         <a id="watch-nav-shorts" class="watch-nav-link" href="/?view=shorts"><span class="watch-nav-icon"><svg class="ui-icon"><use href="#yt-icon-shorts"></use></svg></span><span class="watch-nav-label">Shorts</span></a>
@@ -943,6 +977,7 @@
       </footer>
     </aside>
     <div class="watch-content">
+    <div id="shorts-wallpaper" class="shorts-wallpaper" aria-hidden="true"></div>
     <main class="watch-layout">
       <section class="watch-main">
         <div id="watch-stage" class="watch-only">
@@ -1082,8 +1117,10 @@
         <div class="comments-inner">
           <header class="comments-header">
             <div class="comments-header-top">
+              <button class="shorts-comments-drag" type="button" aria-label="Move comments panel" title="Drag to move comments. Arrow keys move the panel, Home resets its position."><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg></button>
               <span class="comments-kicker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-9.5A7.5 7.5 0 0 1 10.5 4H12a8 8 0 0 1 8 7.5Z"/><path d="M8 10h8M8 14h5"/></svg><span id="comments-kicker-label">Local conversation</span></span>
               <span class="comments-local-stamp"><span class="comments-local-dot" aria-hidden="true"></span>Saved locally</span>
+              <button class="shorts-comments-close" type="button" aria-label="Close comments" title="Close comments">×</button>
             </div>
             <h2 class="comments-heading" id="comments-heading">Comments <span id="comments-count" class="comments-count"></span></h2>
             <p class="comments-summary" id="comments-summary">A conversation snapshot kept with this video.</p>

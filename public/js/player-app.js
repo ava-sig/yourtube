@@ -353,6 +353,9 @@ const initialPlayerRouteUrl = (() => {
         clearTimeout(networkModeFeedbackTimer);
         networkModeFeedbackTimer = null;
         lastNetworkModeFeedback = value;
+        window.dispatchEvent(new CustomEvent('yourtube-notification', { detail: {
+          title: value, tone: 'info'
+        } }));
         networkModeFeedback.textContent = value;
         networkModeFeedback.hidden = false;
         if (value.includes('HTTP 429') || value.includes('YourTube local server is unreachable')) return;
@@ -1226,6 +1229,8 @@ const initialPlayerRouteUrl = (() => {
         if (!shortsMode) {
           watchApp.classList.remove('shorts-comments-open');
           document.body.classList.remove('yourtube-shorts-comments-open');
+          const comments = watchApp.querySelector('#watch-comments');
+          if (comments) Object.assign(comments.style, { left: '', top: '', right: '' });
           if (shortsCommentsButton) shortsCommentsButton.setAttribute('aria-pressed', 'false');
         }
         if (shortsRail) shortsRail.hidden = !shortsMode;
@@ -1378,6 +1383,68 @@ const initialPlayerRouteUrl = (() => {
       shortsKeepButton?.addEventListener('click', toggleShortsKeep);
       watchVideoLikeButton?.addEventListener('click', () => void toggleWatchVideoPreference('like'));
       watchVideoKeepButton?.addEventListener('click', () => void toggleWatchVideoPreference('keep'));
+      const shortsCommentsPanel = watchApp.querySelector('#watch-comments');
+      const shortsCommentsHandle = shortsCommentsPanel?.querySelector('.shorts-comments-drag');
+      shortsCommentsPanel?.querySelector('.shorts-comments-close')?.addEventListener('click', () => shortsCommentsButton?.click());
+      const commentsPositionKey = 'yourtube-shorts-comments-position-v1';
+      let commentsPosition = null;
+      let commentsDrag = null;
+      try {
+        const saved = JSON.parse(localStorage.getItem(commentsPositionKey));
+        if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) commentsPosition = saved;
+      } catch {}
+      function placeShortsComments(x, y) {
+        if (!shortsCommentsPanel) return;
+        const { width, height } = shortsCommentsPanel.getBoundingClientRect();
+        const left = Math.max(0, Math.min(x, Math.max(0, window.innerWidth - width)));
+        const maxTop = Math.max(0, window.innerHeight - height);
+        const top = Math.max(Math.min(64, maxTop), Math.min(y, maxTop));
+        Object.assign(shortsCommentsPanel.style, { left: `${left}px`, top: `${top}px`, right: 'auto' });
+        return { x: left, y: top };
+      }
+      function positionShortsComments() {
+        if (!document.body.classList.contains('yourtube-shorts-comments-open') || commentsDrag || !commentsPosition) return;
+        placeShortsComments(commentsPosition.x, commentsPosition.y);
+      }
+      function saveShortsCommentsPosition(position) {
+        if (!position) return;
+        commentsPosition = position;
+        try { localStorage.setItem(commentsPositionKey, JSON.stringify(position)); } catch {}
+      }
+      shortsCommentsHandle?.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || commentsDrag) return;
+        const rect = shortsCommentsPanel.getBoundingClientRect();
+        commentsDrag = { id: event.pointerId, startX: event.clientX, startY: event.clientY, x: rect.left, y: rect.top, position: null };
+        shortsCommentsHandle.setPointerCapture(event.pointerId);
+        event.preventDefault();
+      });
+      shortsCommentsHandle?.addEventListener('pointermove', event => {
+        if (!commentsDrag || event.pointerId !== commentsDrag.id) return;
+        commentsDrag.position = placeShortsComments(commentsDrag.x + event.clientX - commentsDrag.startX, commentsDrag.y + event.clientY - commentsDrag.startY);
+      });
+      function finishCommentsDrag(event) {
+        if (!commentsDrag || event.pointerId !== commentsDrag.id) return;
+        if (commentsDrag.position) saveShortsCommentsPosition(commentsDrag.position);
+        commentsDrag = null;
+      }
+      shortsCommentsHandle?.addEventListener('pointerup', finishCommentsDrag);
+      shortsCommentsHandle?.addEventListener('pointercancel', finishCommentsDrag);
+      shortsCommentsHandle?.addEventListener('lostpointercapture', finishCommentsDrag);
+      shortsCommentsHandle?.addEventListener('keydown', event => {
+        if (event.key === 'Home') {
+          event.preventDefault();
+          commentsPosition = null;
+          try { localStorage.removeItem(commentsPositionKey); } catch {}
+          Object.assign(shortsCommentsPanel.style, { left: '', top: '', right: '' });
+          return;
+        }
+        const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+        if (!direction) return;
+        event.preventDefault();
+        const rect = shortsCommentsPanel.getBoundingClientRect();
+        const step = event.shiftKey ? 40 : 10;
+        saveShortsCommentsPosition(placeShortsComments(rect.left + direction[0] * step, rect.top + direction[1] * step));
+      });
       shortsCommentsButton?.addEventListener('click', () => {
         const opened = !document.body.classList.contains('yourtube-shorts-comments-open');
         document.body.classList.toggle('yourtube-shorts-comments-open', opened);
@@ -1385,7 +1452,11 @@ const initialPlayerRouteUrl = (() => {
         shortsCommentsButton.setAttribute('aria-pressed', String(opened));
         shortsCommentsButton.setAttribute('aria-label', opened ? 'Hide comments' : 'Show comments');
         shortsCommentsButton.title = opened ? 'Hide comments' : 'Show comments';
-        if (opened && shortsCommentsLoadedFor !== videoId) void loadComments();
+        fitShortsStageToVideo();
+        if (opened) {
+          positionShortsComments();
+          if (shortsCommentsLoadedFor !== videoId) void loadComments();
+        }
       });
       const shortsStage = watchApp.querySelector('#watch-stage');
       // Fit the player to the largest available rectangle while preserving each Short's native aspect ratio.
@@ -1408,10 +1479,17 @@ const initialPlayerRouteUrl = (() => {
       }
       const shortsMain = watchApp.querySelector('.watch-main');
       if (shortsMain && 'ResizeObserver' in window) {
-        const shortsLayoutObserver = new ResizeObserver(() => fitShortsStageToVideo());
+        const shortsLayoutObserver = new ResizeObserver(() => {
+          fitShortsStageToVideo();
+          positionShortsComments();
+        });
         shortsLayoutObserver.observe(shortsMain);
+        if (shortsStage) shortsLayoutObserver.observe(shortsStage);
       }
-      window.addEventListener('resize', () => fitShortsStageToVideo(), { passive: true });
+      window.addEventListener('resize', () => {
+        fitShortsStageToVideo();
+        positionShortsComments();
+      }, { passive: true });
       let shortsTouchStartY = null;
       let shortsTouchPaused = false;
       let shortsWheelGestureNavigated = false;
@@ -2556,6 +2634,11 @@ const initialPlayerRouteUrl = (() => {
       }
 
       function showError(message, { recoveryAt = null, failedAt = null, inMiniPlayer = false, heading: errorHeading = 'Local playback unavailable' } = {}) {
+        window.dispatchEvent(new CustomEvent('yourtube-notification', { detail: {
+          title: errorHeading, detail: message, tone: 'error',
+          href: /^[A-Za-z0-9_-]{11}$/.test(videoId || '')
+            ? (shortsMode ? `/shorts/${videoId}?yourtubeShortsSelection=direct` : `/watch/${videoId}`) : ''
+        } }));
         preserveOutgoingShort();
         clearPlayerGlobalListeners('player-error');
         stage.removeAttribute('aria-busy');
@@ -2747,6 +2830,8 @@ const initialPlayerRouteUrl = (() => {
               id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '',
               thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration),
               sourceAvailability: info.sourceAvailability || null, liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, keptLocal: info.keptLocal || null, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '',
+              sourceDiscoveryLabel: info.sourceDiscoveryLabel || '', sourceViewCount: info.sourceViewCount ?? null, sourceLikeCount: info.sourceLikeCount ?? null,
+              sourceCommentCount: info.sourceCommentCount ?? null, trendContext: info.trendContext || null,
               publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '',
               viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null,
               subtitles: Array.isArray(info.subtitles) ? info.subtitles : []
@@ -5744,7 +5829,91 @@ const initialPlayerRouteUrl = (() => {
         sourceAvailabilityInfo.hidden = !publicStatus && !browserStatus && !recheckStatus;
       }
 
+      // Panopticon layouts are reused when a Short is revisited or hydrated.
+      const panopticonLayouts = new Map();
+      let renderedPanopticonKey = '';
+      function renderShortsWallpaper(info) {
+        const wallpaper = watchApp.querySelector('#shorts-wallpaper');
+        if (!wallpaper || !shortsMode) return;
+        const key = JSON.stringify([info?.id || '', info?.publishedAt || '',
+          info?.sourceDiscoveryLabel || '', info?.sourceViewCount ?? null,
+          info?.sourceLikeCount ?? null, info?.sourceCommentCount ?? null, info?.sourceProvider || '', info?.trendContext || null]);
+        if (key === renderedPanopticonKey) return;
+        renderedPanopticonKey = key;
+        const cached = panopticonLayouts.get(key);
+        if (cached) {
+          wallpaper.replaceChildren(cached.cloneNode(true));
+          return;
+        }
+        const labels = [];
+        const date = String(info?.publishedAt || '').trim();
+        if (date && /^\d{4}-\d{2}-\d{2}/.test(date)) {
+          const parsed = new Date(date);
+          if (Number.isFinite(parsed.getTime())) {
+            const exact = date.includes('T');
+            labels.push('Published ' + new Intl.DateTimeFormat(undefined, {
+              day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+              ...(exact ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : {})
+            }).format(parsed) + (exact ? ' UTC' : ''));
+          }
+        }
+        const trend = info?.trendContext;
+        const discovery = trend?.label || String(info?.sourceDiscoveryLabel || '').trim()
+          .replace(/^(?:X Explore|YouTube|Yahoo Finance)\s*[·›-]\s*/i, '').replace(/^YouTube\s+/i, '');
+        if (discovery && !/^(?:x|youtube|yahoo finance|bittorrent)(?: post)?$/i.test(discovery)) labels.push(discovery.slice(0, 100));
+        if (Array.isArray(trend?.lines)) for (const line of trend.lines) {
+          if (typeof line === 'string' && line.trim() && line !== discovery) labels.push(line.slice(0, 120));
+        }
+        if (trend?.observedAt && Number.isFinite(Date.parse(trend.observedAt))) {
+          labels.push('Trend observed ' + new Intl.DateTimeFormat(undefined, {
+            day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+            hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+          }).format(new Date(trend.observedAt)) + ' UTC');
+        }
+        const formatCount = value => {
+          if (value === null || value === undefined || value === '') return null;
+          const number = Number(value);
+          return Number.isFinite(number) && number >= 0
+            ? new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(number) : null;
+        };
+        const views = formatCount(info?.sourceViewCount);
+        const likes = formatCount(info?.sourceLikeCount);
+        const comments = formatCount(info?.sourceCommentCount);
+        if (views !== null) labels.push(views + ' views');
+        if (likes !== null) labels.push(likes + ' likes');
+        if (comments !== null) labels.push(comments + (info?.sourceProvider === 'x' ? ' replies' : ' comments'));
+        const provider = String(info?.sourceProvider || '').toLowerCase();
+        const platforms = { youtube: 'YouTube', x: 'X', yahoo: 'Yahoo Finance', torrent: 'BitTorrent' };
+        if (provider) labels.push(platforms[provider] || provider);
+        wallpaper.replaceChildren();
+        if (!labels.length) return;
+        // Stable per-video variation avoids the background jumping on refresh.
+        let seed = 2166136261;
+        for (const char of String(info?.id || '')) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619) >>> 0;
+        const random = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
+        const inks = ['#292b2e', '#34363a', '#414349', '#303236'];
+        const fragment = document.createDocumentFragment();
+        for (let row = 0; row < 7; row++) {
+          for (let side = 0; side < 2; side++) {
+            const span = document.createElement('span');
+            span.textContent = labels[(row * 2 + side) % labels.length];
+            span.style.top = `${8 + row * 14 + random() * 3}%`;
+            span.style[side ? 'right' : 'left'] = `${2 + random() * 7}%`;
+            span.style.setProperty('--wallpaper-size', `clamp(14px, ${1.15 + random() * 1.65}vw, 44px)`);
+            span.style.setProperty('--wallpaper-ink', inks[Math.floor(random() * inks.length)]);
+            fragment.append(span);
+          }
+        }
+        panopticonLayouts.set(key, fragment.cloneNode(true));
+        if (panopticonLayouts.size > 256) panopticonLayouts.delete(panopticonLayouts.keys().next().value);
+        wallpaper.append(fragment);
+      }
+
       function renderVideoDetails(info, resetDisclosure = true) {
+        renderShortsWallpaper(info);
         if (!videoDetails || !info) { if (videoDetails) videoDetails.hidden = true; return; }
         const descriptionWasOpen = videoDescriptionDetails.open;
         const metadataWasOpen = videoExtraDetails.open;

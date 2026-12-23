@@ -58,3 +58,9 @@ test('German Explore labels are recognized without using the heading as a query'
   assert.equal(result.topics[0].query, 'Beispiel');
   assert.equal(result.topics[1].query, '#Thema');
 });
+
+test('Explore preserves visible trend context and volume', async () => {
+  const result = await readTopics(['1 · Trending in Germany\nWeihnachten\nTrending with Frohes Fest\n26K posts']);
+  assert.equal(result.topics[0].label, 'Weihnachten');
+  assert.deepEqual(Array.from(result.topics[0].context), ['Trending in Germany', 'Trending with Frohes Fest', '26K posts']);
+});

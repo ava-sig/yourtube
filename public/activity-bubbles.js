@@ -1,11 +1,21 @@
 (() => {
   const traffic = window.yourtubeBackgroundTraffic;
   if (!traffic) return;
+  const centerOnly = document.currentScript?.hasAttribute('data-center-only');
   const stack = document.createElement('aside');
   stack.className = 'activity-bubbles';
   stack.setAttribute('aria-label', 'Background activity');
   stack.setAttribute('aria-live', 'polite');
-  document.body.append(stack);
+  if (!centerOnly) {
+    document.body.append(stack);
+    const syncNoticePosition = () => {
+      if (stack.children.length) {
+        document.body.style.setProperty('--activity-notice-bottom', `${Math.ceil(stack.getBoundingClientRect().bottom) + 8}px`);
+      } else document.body.style.removeProperty('--activity-notice-bottom');
+    };
+    if (typeof ResizeObserver === 'function') new ResizeObserver(syncNoticePosition).observe(stack);
+    new MutationObserver(syncNoticePosition).observe(stack, { childList: true });
+  }
   const seen = new Set();
   let cursor = null;
   try {
@@ -121,7 +131,16 @@
     if (!batch || !Array.isArray(batch.events)) return;
     if (Number.isSafeInteger(batch.cursor)) cursor = batch.reset ? batch.cursor : Math.max(cursor ?? 0, batch.cursor);
     if (batch.reset) seen.clear();
-    batch.events.slice(-3).forEach(showBubble);
+    for (const event of batch.events) {
+      if (!event) continue;
+      const id = /^[A-Za-z0-9_-]{11}$/.test(event.videoId || '') ? event.videoId : '';
+      window.dispatchEvent(new CustomEvent('yourtube-notification', { detail: {
+        id: `activity:${event.id}:${event.label}:${id}`,
+        title: event.label, detail: event.title || '', tone: 'info',
+        href: id ? (event.kind === 'short' ? `/shorts/${id}?yourtubeShortsSelection=direct` : `/watch/${id}`) : '/?view=status'
+      } }));
+    }
+    if (!centerOnly) batch.events.slice(-3).forEach(showBubble);
   }
   window.addEventListener('yourtube-local-status', event => {
     if (event.detail?.kind === 'activity-bubbles') receive(event.detail.value);

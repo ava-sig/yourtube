@@ -130,6 +130,18 @@
       .find(image => videoThumbnailPattern.test(image.currentSrc || image.src || ''))?.src;
     const poster = safeImage(video?.poster || playerImage || videoThumbnail || '');
     const durationSeconds = Number(video?.duration);
+    const time = article.querySelector('time[datetime]')?.getAttribute('datetime') || '';
+    const metric = selector => {
+      const element = article.querySelector(selector);
+      if (!element) return null;
+      const text = cleanText(`${element.getAttribute('aria-label') || ''} ${element.innerText || ''}`, 160);
+      const match = text.match(/(?:^|\s)(\d[\d,.]*\s*[KMB]?)(?=\s|$)/i);
+      if (!match) return null;
+      const value = match[1].replace(/\s|,/g, '');
+      const scale = /k$/i.test(value) ? 1000 : /m$/i.test(value) ? 1000000 : /b$/i.test(value) ? 1000000000 : 1;
+      const number = Number.parseFloat(value);
+      return Number.isFinite(number) ? Math.floor(number * scale) : null;
+    };
     return {
       ...identity,
       title,
@@ -137,6 +149,11 @@
       authorName,
       avatar,
       thumbnail: poster,
+      publishedAt: Number.isFinite(Date.parse(time)) ? new Date(time).toISOString() : '',
+      publishedAtPrecision: time ? 'exact' : '',
+      viewCount: metric('a[href*="/analytics"], [data-testid="viewCount"]'),
+      likeCount: metric('[data-testid="like"], [data-testid="unlike"]'),
+      commentCount: metric('[data-testid="reply"]'),
       durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? Math.floor(durationSeconds) : 0
     };
   }
@@ -1013,7 +1030,13 @@
       const normalized = label.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
-      topics.push({ label, query, searchUrl, depth: 0, path: [label] });
+      const context = [...new Set([...String(rawText).split(/\n+/), ...lines]
+        .map(line => cleanText(line, 180).replace(/^\s*\d+\s*[·.)-]\s*/, '').trim()).filter(Boolean))].filter(line => line !== label && line !== query && (
+        /^(?:trending\s+in|trending\s+with|only on x|im trend|trends? auf|nur auf x|angesagt in)\b/i.test(line)
+        || /\btrending\s*$/i.test(line)
+        || /^\d[\d.,\s]*[kmb]?\s*(?:posts?|tweets?)\b/i.test(line)
+      )).slice(0, 4);
+      topics.push({ label, query, searchUrl, context, depth: 0, path: [label] });
       if (topics.length >= Math.max(1, Math.min(30, Number(limit) || 30))) break;
     }
     const diagnostic = {

@@ -2,13 +2,23 @@
   let state = null;
   let notice = null;
   let dismissal;
-  const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(syncStack) : null;
-  function syncStack() {
-    if (notice?.isConnected) {
-      document.body.style.setProperty('--notice-stack-base', `${Math.ceil(notice.getBoundingClientRect().bottom) + 8}px`);
-    } else document.body.style.removeProperty('--notice-stack-base');
-    window.dispatchEvent(new Event('yourtube-notice-stack-change'));
+  function mountNotice() {
+    const target = document.querySelector('#notification-live-status');
+    if (target && notice && !notice.isConnected) target.prepend(notice);
   }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountNotice, { once: true });
+  function dismissRestoredAfterViewing() {
+    if (notice?.dataset.state !== 'restored') return;
+    clearTimeout(dismissal);
+    dismissal = setTimeout(() => {
+      notice?.remove();
+      notice = null;
+    }, 4000);
+  }
+  window.addEventListener('yourtube-notification-menu', event => {
+    if (event.detail?.open) dismissRestoredAfterViewing();
+    else clearTimeout(dismissal);
+  });
   function observe(reachable) {
     if (typeof reachable !== 'boolean' || reachable === state) return;
     const previous = state;
@@ -20,8 +30,7 @@
       notice.className = 'connection-notice';
       notice.setAttribute('role', 'status');
       notice.setAttribute('aria-live', 'polite');
-      document.body.append(notice);
-      resizeObserver?.observe(notice);
+      mountNotice();
     }
     notice.dataset.state = reachable ? 'restored' : 'offline';
     const mark = document.createElement('span');
@@ -41,13 +50,7 @@
     const dot = document.createElement('i');
     track.append(dot);
     notice.replaceChildren(mark, copy, track);
-    syncStack();
-    if (reachable) dismissal = setTimeout(() => {
-      if (notice) resizeObserver?.unobserve(notice);
-      notice?.remove();
-      notice = null;
-      syncStack();
-    }, 4000);
+    if (reachable && document.querySelector('.notification-bell[aria-expanded="true"]')) dismissRestoredAfterViewing();
   }
   window.addEventListener('yourtube-connection-observed', event => observe(event.detail?.reachable));
   window.addEventListener('yourtube-local-status', event => {

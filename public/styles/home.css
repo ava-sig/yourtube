@@ -524,3 +524,9 @@
 .home-load-fallback span { margin-left: 4px; }
 .home-context-notice.is-success { border-color: #59846a66; background: linear-gradient(120deg, #213329, #171f1b); }
 .home-context-notice.is-success .home-context-mark { color: #a6d9b5; }
+
+.playlist-detail-header { position: relative; isolation: isolate; overflow: hidden; min-height: 120px; padding: 16px; border: 1px solid #ffffff14; border-radius: 16px; background: #08090a; }
+.playlist-detail-header > :not(.playlist-wallpaper) { position: relative; z-index: 1; }
+.playlist-wallpaper { position: absolute; inset: 0; overflow: hidden; pointer-events: none; user-select: none; mask-image: linear-gradient(90deg, transparent 22%, #000 65%); }
+.playlist-wallpaper span { position: absolute; max-width: 20%; overflow: hidden; font-weight: 650; letter-spacing: -.035em; line-height: 1.15; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 800px) { .playlist-wallpaper { display: none; } }

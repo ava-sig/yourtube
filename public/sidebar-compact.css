@@ -1,0 +1,78 @@
+.sidebar-collapse-toggle {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 42px;
+  margin: 0 0 10px;
+  padding: 0 13px;
+  border: 1px solid var(--yt-border, #30363d);
+  border-radius: 11px;
+  background: #ffffff06;
+  color: var(--yt-text-secondary, #b8c0ca);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.sidebar-collapse-toggle svg { width: 20px; height: 20px; flex: 0 0 20px; }
+.sidebar-collapse-toggle:hover { background: #ffffff10; color: #fff; }
+.sidebar-collapse-toggle:focus-visible { outline: 2px solid #78baff; outline-offset: 2px; }
+.watch-app.expanded .sidebar-collapse-toggle { display: none; }
+
+html.sidebar-compact .layout > aside,
+html.sidebar-compact body .watch-app:not(.expanded) .watch-navigation {
+  width: 68px;
+  flex: 0 0 68px;
+  padding-inline: 8px;
+}
+html.sidebar-compact body .watch-app:not(.expanded) { grid-template-columns: 68px minmax(0, 1fr); }
+html.sidebar-compact .sidebar-collapse-toggle { justify-content: center; padding: 0; }
+html.sidebar-compact .sidebar-collapse-toggle span,
+html.sidebar-compact .layout > aside .nav-heading,
+html.sidebar-compact .layout > aside .sub-name,
+html.sidebar-compact .layout > aside .show-more-nav span,
+html.sidebar-compact .layout > aside .sidebar-stats,
+html.sidebar-compact body .watch-app:not(.expanded) :is(.watch-nav-label, .watch-nav-heading, .watch-sidebar-stats, .watch-sub-more span) { display: none; }
+html.sidebar-compact .layout > aside .nav-link,
+html.sidebar-compact body .watch-app:not(.expanded) .watch-nav-link {
+  flex-direction: row;
+  justify-content: center;
+  gap: 0;
+  min-height: 42px;
+  padding: 0;
+  font-size: 0;
+}
+html.sidebar-compact .layout > aside .nav-link .nav-icon,
+html.sidebar-compact body .watch-app:not(.expanded) .watch-nav-icon { font-size: 18px; }
+html.sidebar-compact .layout > aside :is(.sub-link, .show-more-nav) { display: flex; padding: 0; }
+html.sidebar-compact body .watch-app:not(.expanded) :is(.watch-subscriptions, .watch-sub-more, .watch-nav-more) { display: grid; }
+html.sidebar-compact body .watch-app:not(.expanded) :is(.watch-sub-more, .watch-nav-more) { display: flex; }
+html.sidebar-compact body .watch-app:not(.expanded) [hidden] { display: none; }
+html.sidebar-compact .layout > aside .shorts-nav-row,
+html.sidebar-compact body .watch-app:not(.expanded) .watch-shorts-nav-row {
+  flex-direction: column;
+  gap: 0;
+  padding: 2px;
+}
+html.sidebar-compact .layout > aside .shorts-nav-row .nav-link,
+html.sidebar-compact body .watch-app:not(.expanded) .watch-shorts-nav-row .watch-nav-link { width: 100%; flex: 0 0 auto; }
+html.sidebar-compact :is(.shorts-source-toggle, .watch-shorts-source-toggle) { min-height: 26px; padding: 0 3px; }
+html.sidebar-compact :is(.shorts-source-toggle, .watch-shorts-source-toggle) .shorts-source-label { display: none; }
+
+/* An explicitly expanded sidebar remains usable on narrow screens. */
+@media (max-width: 900px) {
+  html:not(.sidebar-compact) .layout > aside,
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) .watch-navigation { width: 220px; flex: 0 0 220px; padding-inline: 12px; }
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) { grid-template-columns: 220px minmax(0, 1fr); }
+  html:not(.sidebar-compact) .layout > aside .nav-link,
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) .watch-nav-link { flex-direction: row; justify-content: flex-start; gap: 14px; padding: 0 13px; font-size: 14px; }
+  html:not(.sidebar-compact) .layout > aside :is(.nav-heading, .sub-link, .show-more-nav, .sidebar-stats, .divider),
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) :is(.watch-nav-label, .watch-nav-heading, .watch-nav-divider, .watch-subscriptions, .watch-sub-more, .watch-nav-more) { display: revert; }
+  html:not(.sidebar-compact) .layout > aside .sub-link,
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) .watch-sub-more,
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) .watch-nav-more { display: flex; }
+  html:not(.sidebar-compact) .layout > aside .sidebar-stats,
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) .watch-subscriptions { display: grid; }
+  html:not(.sidebar-compact) body .watch-app:not(.expanded) [hidden] { display: none; }
+  html:not(.sidebar-compact) .watch-shorts-source-toggle .shorts-source-label { display: inline; }
+}

@@ -1,5 +1,17 @@
 # YourTube technical guide
 
+## Panopticon
+
+Shorts and playlist backgrounds display locally available source details. Panopticon queues newly inserted Shorts and processes at most two records every 15 seconds in a low-priority child process. Metadata updates refresh queued Shorts. Existing library entries are not scanned for backfill.
+
+On startup, the database migration removes earlier wallpaper triggers and replaces them with queue-based updates. This prevents legacy trigger conflicts during metadata upserts. Live X observations can also update cached fields for older Shorts.
+
+X Explore observations retain the visible trend context and observation time. Original-post publication dates and engagement are stored separately from trend volume. Missing values are omitted from the background.
+
+History loads 36 videos at a time using a stable cursor ordered by last viewing time and video ID. The server caches pages briefly and invalidates them on viewing and progress updates. The browser retains loaded pages while the first page remains unchanged. History statistics are calculated on request without a server cache. Playback totals refresh while History is open, and expanded library statistics are recalculated each time they are opened.
+
+The header notification bell opens a browser-local inbox of up to 100 recent notices and background activities. Opening an entry marks it read. The inbox also supports marking all entries read and synchronizes between tabs. Server disconnection and restoration share one entry.
+
 [Back to the feature overview](../README.md) · [Feature reference](FEATURES.md) · [Architecture](ARCHITECTURE.md) · [Decision record](DECISIONS.md)
 
 This guide covers installation, configuration, integrations, storage and operating details. For a tour of the app, start with the overview.
