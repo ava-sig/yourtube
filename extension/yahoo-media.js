@@ -10,6 +10,15 @@
   const cleanText = (value, max = 5000) => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
   const yahooHost = hostname => hostname === 'yahoo.com' || hostname.endsWith('.yahoo.com');
   const yahooUuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+  function currentCollection() {
+    const path = location.pathname.replace(/\/$/, '') || '/';
+    const match = /^\/videos(?:\/([a-z0-9-]+|series\/[a-z0-9-]+))?$/i.exec(path);
+    if (!match) return {};
+    const key = match[1] || 'catalogue';
+    const name = key === 'catalogue' ? 'Video catalogue' : key === 'latest' ? 'Latest'
+      : cleanText(document.querySelector('main h1, h1')?.textContent || key.replace(/^series\//, '').replace(/-/g, ' '), 100);
+    return { sourceCollectionKey: key, sourceCollectionLabel: 'Yahoo Finance · ' + name };
+  }
   const isYahooArticleUrl = value => {
     try {
       const url = new URL(String(value || ''), location.href);
@@ -228,6 +237,7 @@
   function readCollectionCaptures(knownCaptures) {
     if (!/^\/videos\/(?:[a-z0-9-]+|series\/[^/]+)\/?$/i.test(location.pathname)) return [];
 
+    const collection = currentCollection();
     const capturesByUrl = new Map(knownCaptures.map(capture => [capture.sourceUrl, capture]));
     const targetsByUrl = new Map();
     for (const link of document.querySelectorAll('a[href*="/video/"]')) {
@@ -267,6 +277,7 @@
           provider: 'yahoo',
           sourceId,
           sourceUrl,
+          ...collection,
           title: baseCapture.title || title,
           description: baseCapture.description || '',
           authorName: baseCapture.authorName || publisher || 'Yahoo Finance',
@@ -650,7 +661,8 @@
       await wait(1100);
     }
 
-    const candidates = [...capturesById.values()].slice(0, scanTarget);
+    const collection = currentCollection();
+    const candidates = [...capturesById.values()].slice(0, scanTarget).map(capture => ({ ...capture, ...collection }));
     acquisitionLog('Page scan finished.', {
       jsonLdVideos: readCaptures().length,
       domCards: readRelatedCaptures().length,

@@ -580,6 +580,9 @@
             <section class="feed-section">
               <template v-if="selectedPlaylist">
                 <header class="playlist-detail-header">
+                  <div class="playlist-wallpaper" aria-hidden="true">
+                    <span v-for="word in playlistWallpaperWords" :key="word.key" :style="word.style">{{ word.text }}</span>
+                  </div>
                   <div class="playlist-detail-art" aria-hidden="true"><img :src="selectedPlaylist.thumbnail || selectedPlaylist.items?.[0]?.thumbnail || '/image-placeholder.svg'" alt="" @error="thumbnailError($event, selectedPlaylist.items?.[0] || selectedPlaylist)" /><span class="playlist-detail-art-mark"><svg class="ui-icon"><use href="#yt-icon-playlist"></use></svg></span></div>
                   <div class="playlist-detail-copy">
                     <p class="playlist-detail-eyebrow">{{ selectedPlaylist.kind === 'daily-mix' ? 'DAILY MIX' : selectedPlaylist.kind === 'torrent-collection' ? 'TORRENT SERIES' : selectedPlaylist.kind === 'smart' ? 'AUTOMATIC PLAYLIST' : selectedPlaylist.source === 'youtube' ? (selectedPlaylist.kind === 'mix' ? 'YOUTUBE MIX' : 'CAPTURED PLAYLIST') : 'YOUR PLAYLIST' }}</p>

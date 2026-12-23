@@ -1,0 +1,164 @@
+{
+  "baselineAt": "2026-12-23T14:03:32.690Z",
+  "comparedAt": "2026-12-23T19:14:57.335Z",
+  "baselineRecentTotals": {
+    "attempts": 10,
+    "running": 5,
+    "interrupted": 4,
+    "observedReplies": 39,
+    "knownRepliesObserved": 6,
+    "newRepliesSaved": 33,
+    "repeatedRepliesSubmitted": 6,
+    "discardedReplies": 0,
+    "checkpoints": 10,
+    "elapsedMs": 24597,
+    "scrollSteps": 1,
+    "idleRounds": 20,
+    "outcomes": {
+      "running": 5,
+      "interrupted": 4,
+      "partial-or-retry": 1
+    },
+    "attemptsWithReportedMetrics": 9
+  },
+  "sinceBaseline": {
+    "attempts": 981,
+    "running": 0,
+    "interrupted": 8,
+    "observedReplies": 3443,
+    "knownRepliesObserved": 2099,
+    "newRepliesSaved": 1344,
+    "repeatedRepliesSubmitted": 3512,
+    "discardedReplies": 0,
+    "checkpoints": 956,
+    "elapsedMs": 30238023,
+    "scrollSteps": 481,
+    "idleRounds": 20132,
+    "outcomes": {
+      "partial-or-retry": 973,
+      "interrupted": 8
+    },
+    "attemptsWithReportedMetrics": 981
+  },
+  "comparison": {
+    "baselineAtMark": {
+      "attempts": 10,
+      "running": 5,
+      "interrupted": 4,
+      "observedReplies": 39,
+      "knownRepliesObserved": 6,
+      "newRepliesSaved": 33,
+      "repeatedRepliesSubmitted": 6,
+      "discardedReplies": 0,
+      "checkpoints": 10,
+      "elapsedMs": 24597,
+      "scrollSteps": 1,
+      "idleRounds": 20,
+      "outcomes": {
+        "running": 5,
+        "interrupted": 4,
+        "partial-or-retry": 1
+      },
+      "stopReasons": {
+        "(unreported)": 5,
+        "server-restart": 4,
+        "expected-replies-missing": 1
+      },
+      "attemptsWithReportedMetrics": 9,
+      "attemptsWithKnownExpectedReplies": 0,
+      "attemptsWithNewReplies": 7,
+      "newRepliesPerAttempt": 3.3,
+      "scrollStepsPerAttempt": 0.1,
+      "attemptsWithNewRepliesFraction": 0.7
+    },
+    "sinceBaseline": {
+      "attempts": 981,
+      "running": 0,
+      "interrupted": 8,
+      "observedReplies": 3443,
+      "knownRepliesObserved": 2099,
+      "newRepliesSaved": 1344,
+      "repeatedRepliesSubmitted": 3512,
+      "discardedReplies": 0,
+      "checkpoints": 956,
+      "elapsedMs": 30238023,
+      "scrollSteps": 481,
+      "idleRounds": 20132,
+      "outcomes": {
+        "partial-or-retry": 973,
+        "interrupted": 8
+      },
+      "stopReasons": {
+        "stalled-no-new-replies": 203,
+        "server-restart": 5,
+        "expected-replies-missing": 668,
+        "root-not-rendered": 82,
+        "adapter-capture-failed": 16,
+        "capture-expired": 3,
+        "time-or-round-limit": 4
+      },
+      "attemptsWithReportedMetrics": 981,
+      "attemptsWithKnownExpectedReplies": 0,
+      "attemptsWithNewReplies": 413,
+      "newRepliesPerAttempt": 1.37,
+      "scrollStepsPerAttempt": 0.49,
+      "attemptsWithNewRepliesFraction": 0.421
+    },
+    "latestMatchingWindow": {
+      "attempts": 10,
+      "running": 0,
+      "interrupted": 5,
+      "observedReplies": 42,
+      "knownRepliesObserved": 33,
+      "newRepliesSaved": 9,
+      "repeatedRepliesSubmitted": 20,
+      "discardedReplies": 0,
+      "checkpoints": 9,
+      "elapsedMs": 128840,
+      "scrollSteps": 0,
+      "idleRounds": 3,
+      "outcomes": {
+        "partial-or-retry": 5,
+        "interrupted": 5
+      },
+      "stopReasons": {
+        "stalled-no-new-replies": 5,
+        "server-restart": 5
+      },
+      "attemptsWithReportedMetrics": 10,
+      "attemptsWithKnownExpectedReplies": 0,
+      "attemptsWithNewReplies": 4,
+      "newRepliesPerAttempt": 0.9,
+      "scrollStepsPerAttempt": 0,
+      "attemptsWithNewRepliesFraction": 0.4
+    }
+  },
+  "interpretation": "The mark is a point-in-time snapshot. Later attempts may still be partial or interrupted. Metrics count reported checkpoints; missing work is unknown.",
+  "libraryNow": {
+    "xStubs": 1214,
+    "queue": [
+      {
+        "status": "queued",
+        "count": 155
+      },
+      {
+        "status": "ready",
+        "count": 15
+      },
+      {
+        "status": "retry",
+        "count": 520
+      }
+    ],
+    "feeds": [
+      {
+        "status": "partial",
+        "count": 498
+      },
+      {
+        "status": "ready",
+        "count": 14
+      }
+    ]
+  }
+}

@@ -4,6 +4,24 @@
 
 This guide covers installation, configuration, integrations, storage and operating details. For a tour of the app, start with the overview.
 
+## Panopticon
+
+The Shorts and playlist backgrounds use Panopticon to display publication dates, discovery sources, platform names and available engagement counts. The server stores compact metadata fields in `video_wallpaper_metadata`, maintained by SQLite triggers when video metadata changes. A worker fills historical entries in batches without blocking HTTP requests. Missing source values remain absent.
+
+The player reuses up to 256 rendered Shorts layouts during a session. Playlist headers reuse their layout until their source words change. Shorts storage availability is resolved in batches across mounted directories.
+
+## Experimental topic graph API
+
+The local API can group source records around a seed video. It currently supports YouTube, X and Yahoo Finance links. It does not launch agents or provide a visual graph or MCP server yet.
+
+- `POST /api/topic-graphs` with `{"seedVideoId":"…"}` creates or retrieves the seed graph.
+- `POST /api/topic-graphs/{id}/expand` searches titles in the local library and adds up to ten candidates per other source. The title index is built on first use and updated as video titles change.
+- `GET /api/topic-graphs/{id}` returns nodes, edges, evidence, search plans and recorded searches. `GET /api/topic-graphs?seedVideoId=…` lists matching graphs.
+- `POST /api/topic-graphs/{id}/observations` accepts `url`, `title`, optional `publishedAt`, `fromNode`, `query`, `note`, `agent` and `relation`. Relations are `candidate`, `same_topic`, `related`, `disagrees`, `updates` or `unrelated`.
+- `POST /api/topic-graphs/{id}/searches` records `source`, `query`, `status` and an optional `note`. Sources are `youtube`, `x` and `yahoo`, and statuses are `completed`, `no-results` or `failed`.
+
+Title overlap produces candidate edges only. An agent can record its own assessment and source evidence separately. External search plans are links for the agent to follow; the server does not fetch those pages. Publication dates are retained when available, and missing dates remain unknown.
+
 ## Start YourTube
 
 Requirements: Node.js 22.5 or newer, npm, `yt-dlp`, and `ffmpeg` for merging separate audio and video streams. YourTube prefers WebM; for videos with a known finite length, it can fall back to a compatible MP4. Vue is bundled in `public/vendor`; the server uses the locked WebTorrent package for its optional torrent-acquisition worker.
@@ -359,3 +377,15 @@ See [Architecture](ARCHITECTURE.md) for the data flow and tables, [Features](FEA
 ## Current boundaries
 
 YouTube's rendered DOM changes over time, so card, duration, ad, and section detection may need updates. Channel and playlist imports are based on content YouTube renders. Captures remain subject to YouTube availability and access restrictions. Torrent acquisition is experimental, supports BitTorrent v1, and depends on the configured client being accepted by the tracker; qBittorrent must be installed and its local Web API configured for allowlisted trackers. YourTube has local playback history and metadata search; transcript indexing and the proposed AI-generated multi-video chapter overviews are not implemented yet.
+
+## X reply capture baseline
+
+The December 23, 2026 baseline is in `docs/baselines/x-capture-2026-12-23.json`. It records the latest ten attempts and the library and queue counts at the time of review. The review also passed 82 of 82 automated tests. The baseline includes in-progress attempts, so their final outcomes were unknown when it was marked.
+
+Run `node scripts/x-capture-baseline.js --compare docs/baselines/x-capture-2026-12-23.json` to see attempts started after the mark and current queue and feed counts. Compare rates per attempt as the two windows can differ in size. Check completed outcomes and newly saved replies alongside retries and interruptions. Missing checkpoints leave work unmeasured.
+
+The [December 23 comparison](baselines/x-capture-comparison-2026-12-23.json) records the first follow-up. At 20:14 Berlin time, 981 later attempts reported 1,344 newly saved replies. Of these attempts, 973 were partial or retry and 8 were interrupted. No attempt reported an expected reply count. The mark contained only ten attempts, five of which were still running, so it cannot establish a reliable improvement rate. The comparison includes a matching ten-attempt window, stop reasons and measurement coverage. The mark does not identify which implementation version ran each attempt.
+
+Zero reported discards does not establish that all replies were captured. Repeated submissions can occur across checkpoints. Check `expected-replies-missing`, `stalled-no-new-replies` and `root-not-rendered` before drawing conclusions about completeness.
+
+Use `node scripts/x-capture-baseline.js --mark <new-file.json>` to record another baseline. Existing files are never overwritten.

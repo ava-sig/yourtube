@@ -37,3 +37,33 @@ test('X fills topic gaps with video search and persists progress for retries', a
   assert.equal(cycle.topicProgress.key.added, 4);
   assert.deepEqual(cycle.retryTopicKeys, ['key']);
 });
+
+test('X yields after six attempts and records failed topics for fair rotation', async () => {
+  const topics = Array.from({ length: 9 }, (_, i) => ({
+    topicKey: `key${i}`, label: `Topic ${i}`, query: `Topic ${i}`, path: [`Topic ${i}`],
+    searchUrl: `https://x.com/search?q=Topic${i}&src=trend_click&vertical=trends`
+  }));
+  let cycle = { nextIndex: 0, topicProgress: {} };
+  let url = '';
+  const context = {
+    URL, Date, Set, console: { info() {}, warn() {} }, setTimeout: fn => fn(),
+    AUTO_ACQUISITION_X_TREND_CYCLE_KEY: 'cycle', AUTO_ACQUISITION_ACTIVE_TAB_KEY: 'tab',
+    autoAcquisitionCancelRequested: false, extensionMode: 'online',
+    chrome: { storage: { local: { get: async () => ({ cycle }), set: async value => { cycle = structuredClone(value.cycle); } } },
+      tabs: { get: async () => ({ url }) } },
+    autoAcquisitionTabStorage: { set: async () => {} }, newAcquisitionUuid: () => 'id',
+    automaticXTopicSearchUrl: topic => topic.searchUrl,
+    saveAutomaticAcquisitionState: async () => {}, recordAutomaticAcquisitionLedgerEntry: async () => {},
+    navigateAutomaticAcquisitionTab: async (_provider, _tab, target) => { url = target; },
+    sendAcquisitionCommand: async () => { throw new Error('page timed out'); }
+  };
+  runInNewContext(batchSource + '\nthis.batch = runAutomaticXTrendingBatch;', context);
+  const result = await context.batch(1, topics, { limit: 5 }, { runId: 'run', acquisitionId: 'job' }, { results: [] });
+  assert.equal(result.ok, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.topicResults.length, 6);
+  assert.equal(cycle.nextIndex, 6);
+  assert.ok(cycle.topicProgress.key0.lastAttemptAt);
+  assert.equal(cycle.topicProgress.key6, undefined);
+  assert.equal(cycle.retryTopicKeys.length, 9);
+});

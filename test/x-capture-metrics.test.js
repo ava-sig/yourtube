@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureCoreDatabaseSchema } from '../lib/database/schema.js';
-import { isCaptureUuid, summarizeCaptureMetrics, xCaptureMetrics } from '../lib/x-capture-metrics.js';
+import { isCaptureUuid, summarizeCaptureMetrics, summarizeCaptureWindow, xCaptureMetrics } from '../lib/x-capture-metrics.js';
 
 test('checkpoint metrics remain monotonic and distinguish unknown counts from zero', () => {
   const first = xCaptureMetrics({}, { observedReplies: 12, elapsedMs: 10000, scrollSteps: 3 },
@@ -46,4 +46,19 @@ test('capture audit schema can be initialized repeatedly', () => {
     db.prepare('INSERT INTO browser_capture_origins VALUES (?, ?, ?)').run('capture', 'origin-run', 'origin-job');
     assert.equal(db.prepare('SELECT outcome FROM browser_capture_audit WHERE capture_id = ?').get('capture').outcome, 'running');
   } finally { db.close(); }
+});
+
+test('comparison windows expose stop reasons, coverage and empty denominators', () => {
+  const window = summarizeCaptureWindow([
+    { outcome: 'running', metrics: {} },
+    { outcome: 'partial-or-retry', metrics: { newRepliesSaved: 3, scrollSteps: 2, stopReason: 'expected-replies-missing' } },
+    { outcome: 'interrupted', metrics: { expectedReplies: 0, stopReason: 'server-restart' } }
+  ]);
+  assert.equal(window.attempts, 3);
+  assert.equal(window.newRepliesPerAttempt, 1);
+  assert.equal(window.scrollStepsPerAttempt, 0.667);
+  assert.equal(window.attemptsWithKnownExpectedReplies, 1);
+  assert.equal(window.attemptsWithNewReplies, 1);
+  assert.equal(window.stopReasons['server-restart'], 1);
+  assert.equal(summarizeCaptureWindow([]).newRepliesPerAttempt, null);
 });

@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import { constants as fsConstants, closeSync, createReadStream, createWriteStream, existsSync, fstatSync, openSync, readFileSync, statSync, unlinkSync, watch as watchFileSystem } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { spawn, spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { access, copyFile, link, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as zlibConstants, createGzip } from 'node:zlib';
@@ -13,7 +14,8 @@ import { readActivityBubbles } from './lib/activity-bubbles.js';
 import { createStorageCapacityMonitor, isStorageFullError, isWithinStorageRoot,
   storageFreeBytes, writeStorageAsset } from './lib/storage-capacity.js';
 import { isDeferredXShort } from './lib/shorts-deferred.js';
-import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill, savedXReplyIds, xCaptureRetryDelay } from './lib/x-reply-backfill.js';
+import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill, seedXStubReplyBackfill, savedXReplyIds, xCaptureRetryDelay } from './lib/x-reply-backfill.js';
+import { selectDueBrowserMetadataJobs } from './lib/browser-metadata-queue.js';
 import { isCaptureUuid, summarizeCaptureMetrics, xCaptureMetrics } from './lib/x-capture-metrics.js';
 import {
   classifyYouTubeInfoFailure,
@@ -33,13 +35,14 @@ import { listHomeFeedVideosWithAvailability } from './lib/database/repositories/
 import { listDownloadLibraryRows, listAvailableRecentAcquisitions } from './lib/database/repositories/download-library.js';
 import { releaseStoragePausedDownload } from './lib/download-space-recovery.js';
 import { createDownloadStartControl } from './lib/download-start-control.js';
-import { listShorts } from './lib/database/repositories/shorts.js';
+import { listShorts, shortsWallpaperColumns, applyShortsWallpaperMetadata } from './lib/database/repositories/shorts.js';
 import { listHistory } from './lib/database/repositories/history.js';
 import { listLikedVideos, listKeptVideos } from './lib/database/repositories/preferences.js';
 import { channelAvatarSelect } from './lib/database/repositories/channel-selects.js';
 import { searchLibrary } from './lib/database/repositories/search.js';
 import { serveFrontendAsset, versionFrontendDocument } from './lib/http/frontend-assets.js';
 import { handleSearchRoute } from './lib/http/routes/search.js';
+import { handleTopicGraphRoute } from './lib/http/routes/topic-graphs.js';
 import { handleSavedLibraryRoute } from './lib/http/routes/saved-library.js';
 import { handleHomeFeedRoute } from './lib/http/routes/home-feed.js';
 import { handleFilelistTorrentRoute } from './lib/http/routes/filelist-torrents.js';
@@ -3826,6 +3829,13 @@ async function queueYahooMediaCapture(body, { metadataOnly = false } = {}) {
   const suppliedTitle = cleanText(body.title).slice(0, 500);
   const authorName = cleanText(body.authorName).slice(0, 200);
   const publishedAge = cleanText(body.publishedAge).slice(0, 100);
+  const collectionKey = String(body.sourceCollectionKey || '').toLowerCase();
+  const collectionContext = /^(?:catalogue|[a-z0-9-]{1,80}|series\/[a-z0-9-]{1,100})$/.test(collectionKey)
+    ? {
+      sourceType: 'external', sourceKey: `yahoo-collection:${collectionKey}`,
+      sourceLabel: cleanText(body.sourceCollectionLabel).slice(0, 160) || `Yahoo Finance · ${collectionKey}`,
+      sourceUrl: `https://finance.yahoo.com/videos${collectionKey === 'catalogue' ? '' : '/' + collectionKey}/`
+    } : null;
   const validYahooImage = value => {
     const source = safeImage(value);
     return source && isAllowedYahooImageSource(source) ? source : '';
@@ -3853,6 +3863,7 @@ async function queueYahooMediaCapture(body, { metadataOnly = false } = {}) {
     || validYahooImage(body.thumbnail) && !String(existingVideo?.thumbnail || '').trim()
     || durationSeconds > 0 && !String(existingVideo?.duration || '').trim();
   if (metadataOnly && priorSource?.id && !metadataAddsInformation) {
+    if (collectionContext) recordVideoProvenance(priorSource.id, collectionContext, new Date().toISOString());
     return { id: priorSource.id, provider: 'yahoo', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
       duplicate: true, metadataOnly: true, message: 'This Yahoo video was already captured; no duplicate update was needed.' };
   }
@@ -3873,6 +3884,7 @@ async function queueYahooMediaCapture(body, { metadataOnly = false } = {}) {
       ON CONFLICT(video_id, category) DO UPDATE SET last_seen = excluded.last_seen`).run(id, now, now);
     recordVideoProvenance(id, { sourceType: 'external', sourceKey: `yahoo:${parsed.sourceId}`, sourceLabel: 'Yahoo Finance', sourceUrl: parsed.sourceUrl }, now,
       { sourceType: 'external', sourceKey: `yahoo:${parsed.sourceId}`, sourceLabel: 'Yahoo Finance', sourceUrl: parsed.sourceUrl });
+    if (collectionContext) recordVideoProvenance(id, collectionContext, now);
     database.prepare(`INSERT INTO external_media_sources (video_id, provider, source_id, source_url, extractor_id, issues_json, created_at, updated_at)
       VALUES (?, 'yahoo', ?, ?, '', ?, ?, ?)
       ON CONFLICT(video_id) DO UPDATE SET source_url = excluded.source_url, issues_json = excluded.issues_json, updated_at = excluded.updated_at`)
@@ -4196,6 +4208,10 @@ function recordVideoProvenance(videoId, rawContext, seenAt, fallback = {}) {
       && ['x.com', 'www.x.com'].includes(url.hostname.toLowerCase()) && url.pathname === '/search'
       && url.searchParams.get('src') === 'trend_click' && url.searchParams.get('vertical') === 'trends') {
       sourceUrl = `https://x.com/search${url.search.slice(0, 900)}`;
+    } else if (sourceType === 'external' && sourceKey.startsWith('yahoo-collection:') && url.protocol === 'https:'
+      && url.hostname.toLowerCase() === 'finance.yahoo.com'
+      && /^\/videos(?:\/(?:[a-z0-9-]+|series\/[a-z0-9-]+))?\/?$/i.test(url.pathname)) {
+      sourceUrl = `https://finance.yahoo.com${url.pathname.slice(0, 300)}`;
     }
   } catch {}
   const labels = {
@@ -7001,6 +7017,31 @@ function queueBrowserMetadataCapture(videoId, provider, objective, { force = fal
   return { queued: true, status: 'queued' };
 }
 
+function queueNewXStubReplies(videoId) {
+  try {
+    const existing = database.prepare(`SELECT 1 FROM browser_metadata_capture_queue
+      WHERE video_id = ? AND provider = 'x' AND objective = 'replies'`).get(videoId);
+    if (existing) return;
+    return queueBrowserMetadataCapture(videoId, 'x', 'replies', {
+      reason: 'Capturing replies for a discovered X stub.'
+    });
+  } catch (error) {
+    // The stub is already saved. The periodic backfill can recover this job.
+    console.warn(`[comments] Could not queue X stub ${videoId}: ${error.message || error}`);
+  }
+}
+
+function backfillXStubReplies() {
+  if (serverShuttingDown || networkMode !== 'online' || connectivityStatus.available !== true) return;
+  const pending = database.prepare(`SELECT count(*) AS count FROM browser_metadata_capture_queue
+    WHERE provider = 'x' AND objective = 'replies' AND status IN ('queued', 'capturing')`).get().count;
+  if (pending >= 10) return;
+  const count = seedXStubReplyBackfill(database, id => queueBrowserMetadataCapture(id, 'x', 'replies', {
+    reason: 'Backfilling replies for an existing X stub.'
+  }), { limit: Math.min(5, 10 - pending) });
+  if (count) console.info(`[comments] Queued ${count} X stubs for reply capture.`);
+}
+
 function finishBrowserMetadataCapture(captureId, { message = '', failed = false, reasonCode = '' } = {}) {
   const job = database.prepare(`SELECT video_id AS videoId, provider, objective, attempts
     FROM browser_metadata_capture_queue WHERE capture_id = ? AND status = 'capturing'`).get(captureId);
@@ -7730,7 +7771,8 @@ function saveVideoMetadataFromInfo(id, info) {
     commentsReturnedByExtractor: Array.isArray(info.comments) ? info.comments.length : null,
     extractorFields: stableExtractorMetadata(info)
   };
-  for (const key of numbers) metadata[key] = Number.isFinite(Number(info[key])) ? Number(info[key]) : null;
+  for (const key of numbers) metadata[key] = info[key] !== null && info[key] !== undefined && info[key] !== ''
+    && Number.isFinite(Number(info[key])) ? Number(info[key]) : null;
   const prior = database.prepare('SELECT metadata_json AS value FROM video_metadata WHERE video_id = ?').get(id)?.value;
   let previous = {};
   try { previous = JSON.parse(prior || '{}'); } catch {}
@@ -10430,6 +10472,7 @@ const server = createServer(async (request, response) => {
 
   if (request.method === 'GET' && await serveFrontendAsset(response, url.pathname, path.join(root, 'public'), url.searchParams)) return;
 
+  if (await handleTopicGraphRoute({ request, response, url, database, readBody, sendJson })) return;
   if (await handleSearchRoute({ request, response, url, database, readBody,
     searchLibrary: options => searchLibrary(database, options), mediaDiscoveryPaused, localizeCachedImages, sendJson })) return;
   if (handleSavedLibraryRoute({ request, response, url,
@@ -10964,6 +11007,9 @@ const server = createServer(async (request, response) => {
       return;
     }
     const rows = listShorts(database);
+    // One directory listing per storage root replaces thousands of synchronous
+    // filesystem probes when the Shorts feed is refreshed.
+    const storedPaths = await getStoredMediaPathsForRows(rows.filter(video => video.downloadStatus === 'ready'));
     shortsApiCache = rows.map(video => {
       video.deferredFromShorts = isDeferredXShort(video.sourceProvider, video.downloadStatus, video.retryReason);
       delete video.retryReason;
@@ -10983,7 +11029,7 @@ const server = createServer(async (request, response) => {
       delete video.keptLocalCompletedAt;
       video.downloaded = 0;
       if (video.downloadStatus === 'ready') {
-        const mediaPath = getStoredMediaPath(video.id, 'short');
+        const mediaPath = storedPaths.get(video.id);
         if (mediaPath) {
           video.downloaded = 1;
           video.mediaExtension = path.extname(mediaPath).slice(1).toLowerCase();
@@ -12794,17 +12840,7 @@ const server = createServer(async (request, response) => {
           (a.status = 'removed' OR a.status IN ('private', 'unavailable') AND
             (a.browser_status = 'blocked' OR a.browser_attempts >= 1 AND a.browser_status <> 'accessible')))
       ORDER BY CASE l.status WHEN 'extension' THEN 0 ELSE 1 END, l.updated_at ASC LIMIT 1`).get(retryBefore);
-    const adapterCondition = browserMetadataAdapterPairs.map(() => '(q.provider = ? AND q.objective = ?)').join(' OR ');
-    const adapterParams = browserMetadataAdapterPairs.flatMap(({ provider, objective }) => [provider, objective]);
-    const externalJobs = adapterCondition ? database.prepare(`SELECT q.video_id AS videoId, q.provider, q.objective,
-        q.source_url AS sourceUrl, q.created_at AS queuedAt, q.updated_at AS requestedAt, v.title, x.source_id AS sourceId
-      FROM browser_metadata_capture_queue q
-      JOIN videos v ON v.video_id = q.video_id
-      JOIN external_media_sources x ON x.video_id = q.video_id AND x.provider = q.provider
-      WHERE (${adapterCondition})
-        AND (q.status = 'queued' OR (q.status = 'retry' AND (q.next_attempt_at = '' OR q.next_attempt_at <= ?)))
-      ORDER BY CASE q.status WHEN 'queued' THEN 0 ELSE 1 END, q.created_at ASC LIMIT 100`)
-      .all(...adapterParams, now) : [];
+    const externalJobs = selectDueBrowserMetadataJobs(database, browserMetadataAdapterPairs, now);
     let externalJob = null;
     for (const candidate of externalJobs) {
       const adapter = browserMetadataAdapters[candidate.provider]?.[candidate.objective];
@@ -14007,7 +14043,7 @@ const server = createServer(async (request, response) => {
           NULLIF(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.extractor.live_status'), ''),
           ''
         ) AS liveStatus,
-        vm.metadata_json AS metadataJson,
+      vm.metadata_json AS metadataJson, ${shortsWallpaperColumns},
         COALESCE(NULLIF(v.published_at, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') AS publishedAt,
         COALESCE(NULLIF(v.published_at_precision, ''), CASE WHEN COALESCE(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), '') <> '' THEN CASE WHEN instr(json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAt'), 'T') > 0 THEN 'exact' ELSE 'date' END ELSE '' END, '') AS publishedAtPrecision,
         COALESCE(NULLIF(v.published_age, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourcePublishedAge'), '') AS publishedAge,
@@ -14024,6 +14060,7 @@ const server = createServer(async (request, response) => {
       LEFT JOIN video_preferences pref ON pref.video_id = v.video_id WHERE v.video_id = ?
     `).get(videoMatch[1]);
     if (video) {
+      applyShortsWallpaperMetadata(video, video.metadataJson);
       // The Watch view uses this to choose an existing local copy before it
       // considers a current Live stream. A ready database record by itself is
       // not enough when a file was moved or removed outside the app.
@@ -16052,6 +16089,7 @@ const server = createServer(async (request, response) => {
         || durationSeconds > 0 && !String(existingVideo?.duration || '').trim();
       if (body.metadataOnly === true && alreadyHasCapture && !metadataAddsInformation) {
         rememberXAcquisition(priorSource.id, body, new Date().toISOString());
+        queueNewXStubReplies(priorSource.id);
         sendJson(response, 200, { ok: true, id: priorSource.id, duplicate: true, metadataOnly: true, message: 'This X post was already captured; no duplicate update was needed.' });
         return;
       }
@@ -16124,6 +16162,7 @@ const server = createServer(async (request, response) => {
         throw error;
       }
       externalMediaPublicById.set(id, { provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, extractorId: '', issues });
+      queueNewXStubReplies(id);
 
       if (body.metadataOnly === true) {
         sendJson(response, 200, { id, provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl, issues, metadataOnly: true, updated: alreadyHasCapture, topicAdded: Boolean(topicRecord && !hasTopicMembership) });
@@ -16448,6 +16487,22 @@ const commentBackfillTimer = setInterval(() => {
   catch (error) { console.error('Historical comment expansion:', error); }
 }, 15_000);
 commentBackfillTimer.unref();
+const panopticonBackfill = new Worker(new URL('./lib/panopticon-backfill-worker.js', import.meta.url), {
+  workerData: { databasePath }
+});
+panopticonBackfill.on('message', message => {
+  if (message.type === 'complete' && message.total) {
+    shortsApiCache = null;
+    shortsApiCacheExpiresAt = 0;
+  }
+});
+panopticonBackfill.on('error', error => console.error('[panopticon] Metadata backfill:', error));
+panopticonBackfill.unref();
+const xStubReplyBackfillTimer = setInterval(() => {
+  try { backfillXStubReplies(); }
+  catch (error) { console.error('X stub reply backfill:', error); }
+}, 60_000);
+xStubReplyBackfillTimer.unref();
 
 let shutdownPromise = null;
 let forceShutdownRequested = false;
@@ -16480,10 +16535,11 @@ function stopBackgroundWork() {
     saveOfflinePreparationCheckpoint(offlinePreparation);
   }
   for (const timer of [downloadRetryTimer, finishRecoveryTimer, mediaCleanupTimer, mediaFolderPeriodicScanTimer,
-    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer, keptLocalMediaTimer,
+    connectivityMonitorTimer, backgroundDurationLookupTimer, staleCaptureTimer, downloadedMetadataTimer, youtubeSourceRecheckTimer, commentBackfillTimer, xStubReplyBackfillTimer, keptLocalMediaTimer,
     mediaStorageMonitor]) {
     clearInterval(timer);
   }
+  void panopticonBackfill.terminate();
   for (const controller of keptLocalMediaAbortControllers.values()) {
     controller.abort(Object.assign(new Error('Server shutdown paused the local media copy.'), { code: 'KEEP_COPY_PAUSED' }));
   }

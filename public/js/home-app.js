@@ -12,6 +12,7 @@ function normalizeChannelDisplay(value) {
       const { createApp } = Vue;
       const cardTemplate = document.querySelector('#video-card-template').innerHTML;
       let shortsFeedOpenRequest = 0;
+      let panopticonPlaylistCache = null;
       const HomeLoadTrigger = {
         props: { loading: Boolean, error: String, progress: [Number, String] },
         emits: ['load'],
@@ -273,6 +274,36 @@ function normalizeChannelDisplay(value) {
           searchVisibleCount() { return this.searchVisibleRows * this.homepageRowSize('video'); },
           visibleSearchVideos() { return this.searchVideos.slice(0, this.searchVisibleCount); },
           selectedPlaylistItems() { const items = this.selectedPlaylist?.items || []; return this.selectedPlaylist?.kind === 'daily-mix' && this.networkMode !== 'online' ? items.filter(video => Number(video.downloaded) === 1 || this.downloadedVideos.some(localVideo => localVideo.id === video.id)) : items; },
+          playlistWallpaperWords() {
+            const playlist = this.selectedPlaylist;
+            if (!playlist) return [];
+            const items = this.selectedPlaylistItems;
+            const words = [playlist.title, playlist.channel, playlist.source === 'youtube' ? 'YouTube' : '',
+              `${items.length} videos`, ...items.slice(0, 6).flatMap(item =>
+                [item.sourceDiscoveryLabel || item.channel, item.title])].map(value => String(value || '').trim()).filter(Boolean);
+            if (!words.length) return [];
+            const cacheKey = JSON.stringify([playlist.id || playlist.title, words]);
+            if (panopticonPlaylistCache?.key === cacheKey) return panopticonPlaylistCache.words;
+            let seed = 2166136261;
+            for (const char of String(playlist.id || playlist.title || '')) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619) >>> 0;
+            const random = () => {
+              seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+              return seed / 4294967296;
+            };
+            const inks = ['#292b2e', '#34363a', '#414349', '#303236'];
+            const layout = Array.from({ length: 6 }, (_, index) => ({
+              key: index,
+              text: words[index % words.length],
+              style: {
+                left: `${34 + (index % 3) * 21 + random() * 3}%`,
+                top: `${13 + Math.floor(index / 3) * 52 + random() * 5}%`,
+                fontSize: `${14 + random() * 15}px`,
+                color: inks[Math.floor(random() * inks.length)]
+              }
+            }));
+            panopticonPlaylistCache = { key: cacheKey, words: layout };
+            return layout;
+          },
           selectedPlaylistSummary() {
             const playlist = this.selectedPlaylist;
             if (!playlist) return '';

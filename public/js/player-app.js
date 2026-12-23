@@ -2747,6 +2747,7 @@ const initialPlayerRouteUrl = (() => {
               id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '',
               thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration),
               sourceAvailability: info.sourceAvailability || null, liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, keptLocal: info.keptLocal || null, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '',
+              sourceDiscoveryLabel: info.sourceDiscoveryLabel || '', sourceViewCount: info.sourceViewCount ?? null, sourceLikeCount: info.sourceLikeCount ?? null,
               publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '',
               viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null,
               subtitles: Array.isArray(info.subtitles) ? info.subtitles : []
@@ -5744,7 +5745,76 @@ const initialPlayerRouteUrl = (() => {
         sourceAvailabilityInfo.hidden = !publicStatus && !browserStatus && !recheckStatus;
       }
 
+      // Panopticon layouts are reused when a Short is revisited or hydrated.
+      const panopticonLayouts = new Map();
+      let renderedPanopticonKey = '';
+      function renderShortsWallpaper(info) {
+        const wallpaper = watchApp.querySelector('#shorts-wallpaper');
+        if (!wallpaper || !shortsMode) return;
+        const key = JSON.stringify([info?.id || '', info?.publishedAt || '',
+          info?.sourceDiscoveryLabel || '', info?.sourceViewCount ?? null,
+          info?.sourceLikeCount ?? null, info?.sourceProvider || '']);
+        if (key === renderedPanopticonKey) return;
+        renderedPanopticonKey = key;
+        const cached = panopticonLayouts.get(key);
+        if (cached) {
+          wallpaper.replaceChildren(cached.cloneNode(true));
+          return;
+        }
+        const labels = [];
+        const date = String(info?.publishedAt || '').trim();
+        if (date && /^\d{4}-\d{2}-\d{2}/.test(date)) {
+          const parsed = new Date(date);
+          if (Number.isFinite(parsed.getTime())) {
+            labels.push('Published ' + new Intl.DateTimeFormat(undefined, {
+              day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC'
+            }).format(parsed));
+          }
+        }
+        const discovery = String(info?.sourceDiscoveryLabel || '').trim();
+        if (discovery) labels.push(discovery.slice(0, 100));
+        const formatCount = value => {
+          if (value === null || value === undefined || value === '') return null;
+          const number = Number(value);
+          return Number.isFinite(number) && number >= 0
+            ? new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(number) : null;
+        };
+        const views = formatCount(info?.sourceViewCount);
+        const likes = formatCount(info?.sourceLikeCount);
+        if (views !== null) labels.push(views + ' views');
+        if (likes !== null) labels.push(likes + ' likes');
+        const provider = String(info?.sourceProvider || '').toLowerCase();
+        const platforms = { youtube: 'YouTube', x: 'X', yahoo: 'Yahoo Finance', torrent: 'BitTorrent' };
+        if (provider) labels.push(platforms[provider] || provider);
+        wallpaper.replaceChildren();
+        if (!labels.length) return;
+        // Stable per-video variation avoids the background jumping on refresh.
+        let seed = 2166136261;
+        for (const char of String(info?.id || '')) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619) >>> 0;
+        const random = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
+        const inks = ['#292b2e', '#34363a', '#414349', '#303236'];
+        const fragment = document.createDocumentFragment();
+        for (let row = 0; row < 7; row++) {
+          for (let side = 0; side < 2; side++) {
+            const span = document.createElement('span');
+            span.textContent = labels[(row * 2 + side) % labels.length];
+            span.style.top = `${8 + row * 14 + random() * 3}%`;
+            span.style[side ? 'right' : 'left'] = `${2 + random() * 7}%`;
+            span.style.setProperty('--wallpaper-size', `clamp(14px, ${1.15 + random() * 1.65}vw, 44px)`);
+            span.style.setProperty('--wallpaper-ink', inks[Math.floor(random() * inks.length)]);
+            fragment.append(span);
+          }
+        }
+        panopticonLayouts.set(key, fragment.cloneNode(true));
+        if (panopticonLayouts.size > 256) panopticonLayouts.delete(panopticonLayouts.keys().next().value);
+        wallpaper.append(fragment);
+      }
+
       function renderVideoDetails(info, resetDisclosure = true) {
+        renderShortsWallpaper(info);
         if (!videoDetails || !info) { if (videoDetails) videoDetails.hidden = true; return; }
         const descriptionWasOpen = videoDescriptionDetails.open;
         const metadataWasOpen = videoExtraDetails.open;

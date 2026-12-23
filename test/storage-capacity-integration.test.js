@@ -63,6 +63,7 @@ test('full external storage routes new downloads locally and pauses existing dri
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, YT_DLP_PATH: downloader,
       YOURTUBE_DATA_DIR: data, YOURTUBE_MEDIA_DIR: external, YOURTUBE_MEDIA_FALLBACK_DIRS: '',
+      YOURTUBE_TORRENT_STAGING_DIR: '', YOURTUBE_QUARANTINE_DIR: '', YOURTUBE_TRANSCRIPTION_AUDIO_DIR: '',
       YOURTUBE_IMAGE_CACHE_DIR: path.join(root, 'external', 'images'), YOURTUBE_SHUTDOWN_TIMEOUT_MS: '1000' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -137,7 +138,9 @@ test('a requested move waits for external space before switching the active libr
   const child = spawn(process.execPath, ['server.js'], {
     cwd: new URL('..', import.meta.url),
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
-      YOURTUBE_DATA_DIR: data, YOURTUBE_MEDIA_DIR: external, YOURTUBE_MEDIA_FALLBACK_DIRS: '', YOURTUBE_SHUTDOWN_TIMEOUT_MS: '1000' },
+      YOURTUBE_DATA_DIR: data, YOURTUBE_MEDIA_DIR: external, YOURTUBE_MEDIA_FALLBACK_DIRS: '',
+      YOURTUBE_TORRENT_STAGING_DIR: '', YOURTUBE_QUARANTINE_DIR: '', YOURTUBE_TRANSCRIPTION_AUDIO_DIR: '',
+      YOURTUBE_IMAGE_CACHE_DIR: '', YOURTUBE_SHUTDOWN_TIMEOUT_MS: '1000' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let output = '';

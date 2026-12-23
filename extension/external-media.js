@@ -1280,7 +1280,10 @@
     let previousPostCount = 0;
     let stableRounds = 0;
     let latestPostCount = 0;
-    for (let round = 0; round < 30; round += 1) {
+    const topicScan = Boolean(acquisition.topicKey);
+    const maxRounds = topicScan ? 14 : 30;
+    const scanDelay = topicScan ? 650 : 1100;
+    for (let round = 0; round < maxRounds; round += 1) {
       const posts = postContainers();
       latestPostCount = posts.length;
       for (let postIndex = 0; postIndex < posts.length; postIndex += 1) {
@@ -1317,17 +1320,17 @@
       // timeline moving long enough for its first result batches to hydrate.
       // Count newly observed posts too, so text-only results above a video do
       // not make the scan look falsely idle.
-      if (stableRounds >= 5 && round >= 12) break;
+      if (stableRounds >= (topicScan ? 4 : 5) && round >= (topicScan ? 6 : 12)) break;
       const root = xFeedScrollTarget();
       const isDocumentScroller = root === document.scrollingElement || root === document.documentElement || root === document.body;
       const currentY = isDocumentScroller ? Math.max(window.scrollY || 0, root.scrollTop || 0) : root.scrollTop;
       const viewportHeight = isDocumentScroller ? window.innerHeight : root.clientHeight;
       const maximumY = Math.max(0, root.scrollHeight - viewportHeight);
       const nextY = Math.min(maximumY, currentY + Math.max(600, Math.floor(viewportHeight * 0.82)));
-      if (nextY <= currentY) { await wait(1100); continue; }
+      if (nextY <= currentY) { await wait(scanDelay); continue; }
       if (isDocumentScroller) window.scrollTo({ top: nextY, behavior: 'instant' });
       else root.scrollTo({ top: nextY, behavior: 'instant' });
-      await wait(1100);
+      await wait(scanDelay);
     }
 
     const candidates = [...capturesById.values()].slice(0, scanTarget);
