@@ -11,7 +11,7 @@ test('partial X runs retry with bounded backoff and success restores hourly cade
   const scheduler = context.YourTubeAcquisitionScheduler;
   const now = Date.parse('2026-12-21T17:00:00Z');
   let schedule = scheduler.normalize(null, now);
-  for (const [index, minutes] of [15, 30, 60, 60].entries()) {
+  for (const [index, minutes] of [2, 4, 8, 8].entries()) {
     const time = now + index * 1000;
     schedule = scheduler.markStarted(schedule, 'x-trends', { now: time });
     schedule = scheduler.markFinished(schedule, 'x-trends', { success: true, partial: true, now: time });
@@ -33,5 +33,21 @@ test('partial retry delay starts at completion of a long acquisition', () => {
   const now = Date.parse('2026-12-21T17:00:00Z');
   const started = scheduler.markStarted(scheduler.normalize(null, now), 'x-trends', { now });
   const finished = scheduler.markFinished(started, 'x-trends', { success: true, partial: true, now: now + 600_000 });
-  assert.equal(Date.parse(scheduler.normalize(finished, now + 600_000).jobs['x-trends'].nextRunAt), now + 1_500_000);
+  assert.equal(Date.parse(scheduler.normalize(finished, now + 600_000).jobs['x-trends'].nextRunAt), now + 720_000);
+});
+
+test('unvisited X topics continue at the alarm floor without increasing retry backoff', () => {
+  const context = {};
+  runInNewContext(schedulerSource, context);
+  const scheduler = context.YourTubeAcquisitionScheduler;
+  const now = Date.parse('2026-12-21T17:00:00Z');
+  let schedule = scheduler.normalize(null, now);
+  for (let i = 0; i < 4; i++) {
+    schedule = scheduler.markFinished(schedule, 'x-trends', { success: true, partial: true, continuation: true, now });
+    const job = scheduler.normalize(schedule, now).jobs['x-trends'];
+    assert.equal(Date.parse(job.nextRunAt) - now, scheduler.minAlarmDelayMs);
+    assert.equal(job.partialStreak, 0);
+  }
+  schedule = scheduler.markFinished(schedule, 'x-trends', { success: true, partial: true, now });
+  assert.equal(Date.parse(scheduler.normalize(schedule, now).jobs['x-trends'].nextRunAt) - now, 120_000);
 });

@@ -1,0 +1,264 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-23T14:03:32.690Z",
+  "scope": "X reply capture attempts",
+  "library": {
+    "xStubs": 1001,
+    "queue": [
+      {
+        "status": "capturing",
+        "count": 5
+      },
+      {
+        "status": "queued",
+        "count": 24
+      },
+      {
+        "status": "ready",
+        "count": 15
+      },
+      {
+        "status": "retry",
+        "count": 232
+      }
+    ],
+    "feeds": [
+      {
+        "status": "partial",
+        "count": 216
+      },
+      {
+        "status": "ready",
+        "count": 14
+      }
+    ]
+  },
+  "recentTotals": {
+    "attempts": 10,
+    "running": 5,
+    "interrupted": 4,
+    "observedReplies": 39,
+    "knownRepliesObserved": 6,
+    "newRepliesSaved": 33,
+    "repeatedRepliesSubmitted": 6,
+    "discardedReplies": 0,
+    "checkpoints": 10,
+    "elapsedMs": 24597,
+    "scrollSteps": 1,
+    "idleRounds": 20,
+    "outcomes": {
+      "running": 5,
+      "interrupted": 4,
+      "partial-or-retry": 1
+    },
+    "attemptsWithReportedMetrics": 9
+  },
+  "recentAttempts": [
+    {
+      "captureId": "35197039-3a3d-405f-9133-165c21fa030e",
+      "runId": "21e8d735-e659-457f-b08c-bbf3c31c9764",
+      "startedAt": "2026-12-23T14:03:19.319Z",
+      "finishedAt": "",
+      "outcome": "running",
+      "metrics": {
+        "observedReplies": 7,
+        "knownRepliesObserved": 6,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 1,
+        "repeatedRepliesSubmitted": 1,
+        "discardedReplies": 0,
+        "checkpoints": 2,
+        "elapsedMs": 22,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "",
+        "lastCheckpointAt": "2026-12-23T14:03:29.506Z"
+      }
+    },
+    {
+      "captureId": "b3bf9a6c-8970-4ca6-b074-976b0c16cf14",
+      "runId": "21e8d735-e659-457f-b08c-bbf3c31c9764",
+      "startedAt": "2026-12-23T14:03:19.254Z",
+      "finishedAt": "",
+      "outcome": "running",
+      "metrics": {
+        "observedReplies": 0,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 0,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 8,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "",
+        "lastCheckpointAt": "2026-12-23T14:03:21.448Z"
+      }
+    },
+    {
+      "captureId": "b9cef33a-af50-49a3-8509-4775f9b01815",
+      "runId": "21e8d735-e659-457f-b08c-bbf3c31c9764",
+      "startedAt": "2026-12-23T14:03:19.219Z",
+      "finishedAt": "",
+      "outcome": "running",
+      "metrics": {
+        "observedReplies": 1,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 1,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 6,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "",
+        "lastCheckpointAt": "2026-12-23T14:03:22.183Z"
+      }
+    },
+    {
+      "captureId": "4db2c6c3-adaf-4990-8c04-dd1448ac14da",
+      "runId": "21e8d735-e659-457f-b08c-bbf3c31c9764",
+      "startedAt": "2026-12-23T14:03:19.066Z",
+      "finishedAt": "",
+      "outcome": "running",
+      "metrics": {}
+    },
+    {
+      "captureId": "f245c4cd-af73-4790-ac54-52feaf07e9d6",
+      "runId": "21e8d735-e659-457f-b08c-bbf3c31c9764",
+      "startedAt": "2026-12-23T14:03:18.761Z",
+      "finishedAt": "",
+      "outcome": "running",
+      "metrics": {
+        "observedReplies": 0,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 0,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 10,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "",
+        "lastCheckpointAt": "2026-12-23T14:03:21.368Z"
+      }
+    },
+    {
+      "captureId": "f1d5e045-37b2-45f3-8ec5-8da19a8579f1",
+      "runId": "f6743bff-237c-4fb8-9b2f-9e2fda93a85d",
+      "startedAt": "2026-12-23T14:01:36.546Z",
+      "finishedAt": "2026-12-23T14:02:56.904Z",
+      "outcome": "interrupted",
+      "metrics": {
+        "observedReplies": 7,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 7,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 32,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "server-restart",
+        "lastCheckpointAt": "2026-12-23T14:01:40.229Z"
+      }
+    },
+    {
+      "captureId": "e5e46cdb-f48c-40db-9406-b1b2adaaa82f",
+      "runId": "69e536ba-9203-4a0a-b817-4b02fd2e4168",
+      "startedAt": "2026-12-23T14:01:27.733Z",
+      "finishedAt": "2026-12-23T14:02:56.903Z",
+      "outcome": "interrupted",
+      "metrics": {
+        "observedReplies": 14,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 14,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 27,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "server-restart",
+        "lastCheckpointAt": "2026-12-23T14:01:31.295Z"
+      }
+    },
+    {
+      "captureId": "84f64ed9-4b7f-4ce3-ba31-4a6f27adc6ce",
+      "runId": "37e526fa-f926-4690-bda6-f35f7429e783",
+      "startedAt": "2026-12-23T14:01:20.802Z",
+      "finishedAt": "2026-12-23T14:02:56.901Z",
+      "outcome": "interrupted",
+      "metrics": {
+        "observedReplies": 4,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 4,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 20,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "server-restart",
+        "lastCheckpointAt": "2026-12-23T14:01:23.641Z"
+      }
+    },
+    {
+      "captureId": "fdf848ad-5132-4482-956a-8093e67e0639",
+      "runId": "3dbe2e7f-37e9-4780-ae1a-7a5d35a4d232",
+      "startedAt": "2026-12-23T14:01:16.814Z",
+      "finishedAt": "2026-12-23T14:02:56.897Z",
+      "outcome": "interrupted",
+      "metrics": {
+        "observedReplies": 1,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 1,
+        "repeatedRepliesSubmitted": 0,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 14,
+        "scrollSteps": 0,
+        "idleRounds": 0,
+        "stopReason": "server-restart",
+        "lastCheckpointAt": "2026-12-23T14:01:19.407Z"
+      }
+    },
+    {
+      "captureId": "8e8a71ac-5e5b-4404-b93e-5799f4ddb9d0",
+      "runId": "01972b7c-3534-43f7-9a46-575707f71b0d",
+      "startedAt": "2026-12-23T14:01:09.140Z",
+      "finishedAt": "2026-12-23T14:01:40.134Z",
+      "outcome": "partial-or-retry",
+      "metrics": {
+        "observedReplies": 5,
+        "knownRepliesObserved": 0,
+        "lastBranchId": "",
+        "expectedReplies": null,
+        "newRepliesSaved": 5,
+        "repeatedRepliesSubmitted": 5,
+        "discardedReplies": 0,
+        "checkpoints": 1,
+        "elapsedMs": 24458,
+        "scrollSteps": 1,
+        "idleRounds": 20,
+        "stopReason": "expected-replies-missing",
+        "lastCheckpointAt": "2026-12-23T14:01:13.478Z"
+      }
+    }
+  ]
+}

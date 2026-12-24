@@ -93,8 +93,8 @@ test('local FCAC requests run through the server and preserve a full comment sna
     const { id: xId } = await imported.json();
     db.prepare("UPDATE videos SET title=?, channel='' WHERE video_id=?").run(xId, xId);
     db.prepare(`INSERT INTO media_comment_feeds (video_id,provider,provider_item_id,status,source_url,parser_version,comments_json,updated_at)
-      VALUES (?, 'x', ?, 'ready', ?, 'x-dom-replies-v5', ?, ?)`)
-      .run(xId, sourceId, sourceUrl, JSON.stringify([{ id: sourceId, text: 'Original' }, { id: '2', text: 'Reply' }]), now);
+      VALUES (?, 'x', ?, 'ready', ?, 'x-dom-replies-v6', ?, ?)`)
+      .run(xId, sourceId, sourceUrl, JSON.stringify([{ id: sourceId, text: 'Original', replyCount: 1 }, { id: '2', text: 'Reply' }]), now);
     const xRequest = await fetch(`${base}/api/fcac/requests`, { method: 'POST',
       headers: { origin: base, 'content-type': 'application/json' },
       body: JSON.stringify({ mode: 'active', owner: '12345678-1234-4234-8234-123456789abc',

@@ -4,7 +4,7 @@
     Object.freeze({ id: 'youtube-home', provider: 'youtube', label: 'YouTube homepage', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
     Object.freeze({ id: 'yahoo-videos', provider: 'yahoo', label: 'Yahoo Finance Videos', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
     Object.freeze({ id: 'yahoo-latest', provider: 'yahoo', label: 'Yahoo Finance Latest', intervalMs: 5 * 60_000, retryMs: 5 * 60_000, leaseMs: 4 * 60_000 }),
-    Object.freeze({ id: 'x-trends', provider: 'x', label: 'X trending topics', intervalMs: 60 * 60_000, retryMs: 15 * 60_000, leaseMs: 90 * 60_000 })
+    Object.freeze({ id: 'x-trends', provider: 'x', label: 'X trending topics', intervalMs: 60 * 60_000, retryMs: 2 * 60_000, partialMaxMs: 8 * 60_000, leaseMs: 20 * 60_000 })
   ]);
 
   const isoAt = value => new Date(value).toISOString();
@@ -61,7 +61,8 @@
         const previousBase = successful ? job.lastSuccessAt : job.lastFinishedAt || job.lastAttemptAt || job.lastSuccessAt;
         const previousTime = timeMs(previousBase);
         const delay = job.lastOutcome === 'partial'
-          ? Math.min(definition.intervalMs, Math.max(definition.retryMs, Number(job.partialRetryMs) || definition.retryMs))
+          ? job.partialContinuation && definition.id === 'x-trends' ? MIN_ALARM_DELAY_MS
+            : Math.min(definition.partialMaxMs || definition.intervalMs, Math.max(definition.retryMs, Number(job.partialRetryMs) || definition.retryMs))
           : successful || job.status !== 'retry' ? definition.intervalMs : definition.retryMs;
         const expectedRunAt = Number.isFinite(previousTime) ? previousTime + delay : now + delay;
         const currentRunAt = timeMs(job.nextRunAt);
@@ -122,14 +123,16 @@
     return schedule;
   }
 
-  function markFinished(raw, jobId, { success = false, partial = false, message = '', now = Date.now() } = {}) {
+  function markFinished(raw, jobId, { success = false, partial = false, continuation = false, message = '', now = Date.now() } = {}) {
     const schedule = normalize(raw, now);
     const definition = JOBS.find(job => job.id === jobId);
     if (!definition) return schedule;
     const job = schedule.jobs[jobId];
-    const partialStreak = partial ? Math.min(3, (Number(job.partialStreak) || 0) + 1) : 0;
-    const interval = partial ? Math.min(definition.intervalMs, definition.retryMs * 2 ** (partialStreak - 1))
+    const partialContinuation = partial && continuation && jobId === 'x-trends';
+    const partialStreak = partialContinuation ? 0 : partial ? Math.min(3, (Number(job.partialStreak) || 0) + 1) : 0;
+    const interval = partialContinuation ? MIN_ALARM_DELAY_MS : partial ? Math.min(definition.partialMaxMs || definition.intervalMs, definition.retryMs * 2 ** (partialStreak - 1))
       : success ? definition.intervalMs : definition.retryMs;
+    job.partialContinuation = partialContinuation;
     job.partialStreak = partialStreak;
     job.partialRetryMs = partial ? interval : 0;
     job.status = success && !partial ? 'scheduled' : 'retry';
