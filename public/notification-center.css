@@ -31,9 +31,22 @@
 /* Live status cards retain their original presentation inside the inbox. */
 .notification-panel { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .notification-panel-head { flex: 0 0 auto; }
-.notification-live-status { display: grid; gap: 8px; }
+.notification-live-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; flex: 0 0 auto; }
 .notification-live-status:not(:empty) { padding: 12px; }
-.notification-live-status .media-storage-notice { width: auto; min-width: 0; max-height: none; }
+.notification-live-status .media-storage-notice {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: none;
+  justify-self: stretch;
+}
+.notification-live-status .media-storage-notice-heading { min-width: 0; }
+.notification-live-status .media-storage-notice.is-compact .media-storage-notice-heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .notification-live-status .connection-notice {
   position: relative; inset: auto; z-index: auto; box-sizing: border-box;
   width: 100%; padding: 15px 16px 17px; display: grid;
@@ -46,7 +59,7 @@
   animation: notice-arrive 240ms cubic-bezier(.2,.8,.2,1) both;
 }
 .notification-live-status .connection-notice[data-state='restored'] { --notice-accent: #80d5a0; }
-.notification-list { overflow: visible; }
+.notification-list { overflow: visible; flex: 0 0 auto; min-width: 0; }
 @media (prefers-reduced-motion: reduce) { .notification-live-status .connection-notice { animation: none; } }
 .notification-count.is-live-only { min-width: 9px; width: 9px; height: 9px; padding: 0; background: #e8b76e; }
 .topbar:has(.notification-bell[aria-expanded="true"]),
