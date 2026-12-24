@@ -18,6 +18,7 @@
   let metadataCaptureId = /^[a-f0-9-]{36}$/i.test(new URLSearchParams(location.search).get('yourtube_metadata_capture') || '')
     ? new URLSearchParams(location.search).get('yourtube_metadata_capture') : '';
   let metadataCaptureJobArmed = false;
+  const fcacPreview = new URLSearchParams(location.search).get('yourtube_fcac_preview') === '1';
 
   const postContainers = () => {
     const tweets = [...document.querySelectorAll('[data-testid="tweet"]')];
@@ -411,7 +412,9 @@
         sourceUrl: snapshot.sourceUrl,
         comments: snapshot.comments,
         readerVersion: 'x-dom-replies-v5',
+        completedBranches: suppliedSnapshot?.completedBranches || [],
         complete: complete || snapshot.comments[0]?.replyCountKnownZero === true,
+        preview: Boolean(assignedCaptureId && fcacPreview),
         ...(assignedCaptureId ? { captureId: assignedCaptureId } : {})
       });
       if (result?.ok) {
@@ -505,8 +508,11 @@
     return { ok: posts.has(sourceId), complete: stable >= 5, comments: [...posts.values()], branches: [...branches.values()] };
   }
 
-  async function runQueuedXReplyCapture(captureId, sourceId) {
+  async function runQueuedXReplyCapture(captureId, sourceId, progress = {}) {
     const startedAt = Date.now();
+    const validIds = values => (Array.isArray(values) ? values : []).map(String).filter(id => /^\d{1,40}$/.test(id)).slice(0, 1000);
+    const priorIds = new Set(fcacPreview ? [] : validIds(progress.priorCommentIds));
+    const completedBranches = new Set(fcacPreview ? [] : validIds(progress.completedBranches));
     let snapshot = null;
     const commentsById = new Map();
     const absorbSnapshot = value => {
@@ -542,18 +548,20 @@
     const collectedSnapshot = () => {
       if (!snapshot || !commentsById.has(sourceId)) return null;
       const root = commentsById.get(sourceId);
-      const comments = [root, ...[...commentsById.entries()]
+      const allComments = [root, ...[...commentsById.entries()]
         .filter(([id]) => id !== sourceId)
         .map(([, comment]) => comment)];
+      const comments = fcacPreview ? allComments.slice(0, 30) : allComments;
       const signature = JSON.stringify(comments.map(comment => [comment.id, comment.parent, comment.text, comment.likes, comment.replyCount, comment.authorThumbnail]));
-      return { ...snapshot, comments, signature };
+      return { ...snapshot, comments, signature, completedBranches: [...completedBranches] };
     };
+    const totalPosts = () => new Set([...priorIds, ...commentsById.keys()]).size;
     let previousSignature = '';
     let stableAtBottom = 0;
     let previousReplyCount = 0;
     const branches = new Map();
     let mainComplete = false;
-    for (let round = 0; round < 260 && Date.now() - startedAt < 180_000; round += 1) {
+    for (let round = 0; round < 260 && Date.now() - startedAt < (fcacPreview ? 60_000 : 180_000); round += 1) {
       const identity = currentStatusIdentity();
       if (!identity || identity.sourceId !== sourceId || metadataCaptureId !== captureId) return;
       for (const branch of visibleXReplyBranches()) if (branch.id !== sourceId) branches.set(branch.id, branch);
@@ -564,7 +572,7 @@
         absorbSnapshot(currentSnapshot);
       }
       const root = commentsById.get(sourceId);
-      if (root?.replyCountKnownZero === true || commentsById.size >= 1000) {
+      if (root?.replyCountKnownZero === true || totalPosts() >= (fcacPreview ? 30 : 1000)) {
         mainComplete = true;
         break;
       }
@@ -594,22 +602,29 @@
       await wait(700);
     }
     if (!mainComplete && commentsById.has(sourceId) && commentsById.size > 1) mainComplete = true;
-    const visited = new Set([sourceId]);
+    if (fcacPreview) {
+      if (commentsById.has(sourceId)) await captureXThreadReplies(true, captureId, collectedSnapshot(), false);
+      else await sendRuntimeMessage({ type: 'yourtube:metadata-capture-failed', provider: 'x', videoId: '', captureId,
+        message: 'X did not render the original post during the preview capture. YourTube will retry.' });
+      return;
+    }
+    const visited = new Set([sourceId, ...completedBranches]);
     let branchIncomplete = false;
-    while (mainComplete && branches.size && commentsById.size < 1000 && Date.now() - startedAt < 420_000) {
+    while (mainComplete && branches.size && totalPosts() < 1000 && Date.now() - startedAt < 420_000) {
       const branch = [...branches.values()].find(item => !visited.has(item.id));
       if (!branch) break;
       visited.add(branch.id);
       const result = await sendRuntimeMessage({ type: 'yourtube:read-x-reply-branch', captureId, sourceUrl: branch.url }).catch(() => null);
       if (!result?.ok) { branchIncomplete = true; continue; }
       if (!result.complete) branchIncomplete = true;
+      else if ((result.branches || []).every(child => completedBranches.has(child.id))) completedBranches.add(branch.id);
       absorbSnapshot({ comments: result.comments });
       for (const child of result.branches || []) if (!visited.has(child.id)) branches.set(child.id, child);
     }
-    if (branchIncomplete || (commentsById.size < 1000 && [...branches.keys()].some(id => !visited.has(id)))) mainComplete = false;
+    if (branchIncomplete || (totalPosts() < 1000 && [...branches.keys()].some(id => !visited.has(id)))) mainComplete = false;
     const root = commentsById.get(sourceId);
     const expected = Number(root?.replyCount) || 0;
-    if (!root?.replyCountKnownZero && (!expected || commentsById.size - 1 < Math.min(999, expected))) mainComplete = false;
+    if (!root?.replyCountKnownZero && (!expected || totalPosts() - 1 < Math.min(999, expected))) mainComplete = false;
     if (mainComplete) {
       await captureXThreadReplies(true, captureId, collectedSnapshot(), true);
       return;
@@ -1352,7 +1367,7 @@
         metadataCaptureJobArmed = true;
         clearTimeout(replyCaptureTimer);
         console.info('[YourTube acquisition][X replies] Assigned metadata job started.', { sourceId, captureId });
-        void runQueuedXReplyCapture(captureId, sourceId);
+        void runQueuedXReplyCapture(captureId, sourceId, message);
         sendResponse({ ok: true });
         return;
       }

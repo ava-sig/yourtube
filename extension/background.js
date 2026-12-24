@@ -73,6 +73,7 @@ let prioritizingChannelBatch = false;
 let metadataCaptureStarting = false;
 let homepageCategoryCaptureStarting = false;
 let metadataCaptureStartedAt = 0;
+let metadataCaptureMutation = Promise.resolve();
 let metadataQueueState = { status: 'idle', message: 'Waiting for the next queue check.', checkedAt: '' };
 let localAvailabilityCache = { ids: [], expiresAt: 0 };
 let autoAcquisitionRunning = false;
@@ -567,7 +568,8 @@ async function captureXReplies(message, sender) {
       throw new Error('This X reply capture is not assigned to the current tab.');
     }
   }
-  const request = { path: '/api/external-media/replies', body: { sourceUrl, comments, complete: message?.complete === true,
+  const request = { path: '/api/external-media/replies', body: { sourceUrl, comments, complete: message?.complete === true, preview: message?.preview === true,
+    completedBranches: Array.isArray(message?.completedBranches) ? message.completedBranches.slice(0, 1000) : [],
     readerVersion: String(message?.readerVersion || ''), ...(captureId ? { captureId } : {}) } };
   let result;
   try { result = await postSync(request); }
@@ -599,12 +601,16 @@ async function readXReplyBranch(message, sender) {
   const branchUrl = parseExternalStatusUrl(message.sourceUrl);
   const branchId = branchUrl?.match(/\/status\/(\d+)/)?.[1];
   if (!active || !branchId || branchId === active.sourceId) throw new Error('Invalid X reply branch.');
+  const deadline = Date.now() + 60_000;
   const tab = await createYourTubeTab({ url: branchUrl, active: false });
   try {
     await waitForTabComplete(tab.id, 30_000);
-    for (let attempt = 0; attempt < 8; attempt += 1) {
+    for (let attempt = 0; attempt < 8 && Date.now() < deadline; attempt += 1) {
+      if (await isBrowserCaptureActive(active.captureId) === false) throw new Error('The parent capture lease expired.');
       try {
-        const result = await chrome.tabs.sendMessage(tab.id, { type: 'yourtube:read-x-reply-branch', sourceId: branchId });
+        const result = await metadataMessageWithTimeout(
+          chrome.tabs.sendMessage(tab.id, { type: 'yourtube:read-x-reply-branch', sourceId: branchId }),
+          Math.max(1, Math.min(25_000, deadline - Date.now())));
         if (result?.ok) return result;
       } catch {}
       await new Promise(resolve => setTimeout(resolve, 750));
@@ -723,6 +729,7 @@ const browserMetadataCaptureAdapters = {
         throw new Error('The X metadata job did not include a valid status URL.');
       }
       url.searchParams.set('yourtube_metadata_capture', job.captureId);
+      if (job.fcacScope === 'preview') url.searchParams.set('yourtube_fcac_preview', '1');
       return url.href;
     },
     matchesUrl(value, capture) {
@@ -735,7 +742,8 @@ const browserMetadataCaptureAdapters = {
     },
     startMessage(capture) {
       return { type: 'yourtube:start-metadata-capture', provider: 'x', videoId: capture.videoId,
-        sourceId: capture.sourceId, captureId: capture.captureId };
+        sourceId: capture.sourceId, captureId: capture.captureId,
+        completedBranches: capture.completedBranches, priorCommentIds: capture.priorCommentIds };
     }
   }
 };
@@ -768,9 +776,18 @@ function isMetadataVerificationUrl(value) {
 
 async function startMetadataCaptureInTab(tabId, capture) {
   try {
-    const result = await chrome.tabs.sendMessage(tabId, metadataCaptureAdapter(capture)?.startMessage(capture));
+    const result = await metadataMessageWithTimeout(
+      chrome.tabs.sendMessage(tabId, metadataCaptureAdapter(capture)?.startMessage(capture)), 5_000);
     return result?.ok === true;
   } catch { return false; }
+}
+
+function metadataMessageWithTimeout(promise, timeoutMs) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The metadata tab did not respond in time.')), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 function recordExtensionEvent(kind, message, videoId = '', acquisition = {}) {
@@ -788,8 +805,28 @@ function recordExtensionEvent(kind, message, videoId = '', acquisition = {}) {
   return task.catch(() => {});
 }
 
-async function saveMetadataCaptureEntries(entries) {
-  await chrome.storage.local.set({ [METADATA_CAPTURE_KEY]: entries.length ? entries : null });
+function metadataCaptureKey(capture) {
+  return capture.localCaptureKey || capture.captureId || `legacy:${capture.videoId}:${capture.startedAt}`;
+}
+function mutateMetadataCaptures(change) {
+  const task = metadataCaptureMutation.then(async () => {
+    const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
+    const updated = change(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
+    await chrome.storage.local.set({ [METADATA_CAPTURE_KEY]: updated.length ? updated : null });
+  });
+  metadataCaptureMutation = task.catch(() => {});
+  return task;
+}
+function updateMetadataCapture(capture, change) {
+  const key = metadataCaptureKey(capture);
+  return mutateMetadataCaptures(entries => entries.map(item => {
+    if (metadataCaptureKey(item) === key) change(item);
+    return item;
+  }));
+}
+function removeMetadataCaptureEntry(capture) {
+  const key = metadataCaptureKey(capture);
+  return mutateMetadataCaptures(entries => entries.filter(item => metadataCaptureKey(item) !== key));
 }
 
 async function updateMetadataQueueState(status, message) {
@@ -798,12 +835,9 @@ async function updateMetadataQueueState(status, message) {
 }
 
 async function removeMetadataCapture(videoId, tabId, captureId = '') {
-  const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
-  const entries = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY])
-    .filter(item => captureId
+  await mutateMetadataCaptures(entries => entries.filter(item => captureId
       ? item.captureId !== captureId || (tabId !== undefined && item.tabId !== tabId)
-      : item.videoId !== videoId || (tabId !== undefined && item.tabId !== tabId));
-  await saveMetadataCaptureEntries(entries);
+      : item.videoId !== videoId || (tabId !== undefined && item.tabId !== tabId)));
 }
 
 async function saveMode(mode) {
@@ -843,7 +877,7 @@ async function saveMode(mode) {
 
 async function refreshMode() {
   try {
-    const response = await fetch('http://127.0.0.1:4173/api/mode', { cache: 'no-store' });
+    const response = await fetchLocalWithTimeout('http://127.0.0.1:4173/api/mode', { cache: 'no-store' });
     if (response.ok) await saveMode((await response.json()).mode);
   } catch {}
   return extensionMode;
@@ -1306,7 +1340,9 @@ async function garbageCollectExtensionTabs() {
       await reportMetadataCaptureFailure(capture, 'The extension closed a stale browser metadata capture tab. Retry the metadata capture to continue.');
       if (result === 'closed') closed.push(`${capture.provider || 'YouTube'} metadata`);
     }
-    await saveMetadataCaptureEntries(retainedMetadata);
+    const retainedKeys = new Set(retainedMetadata.map(metadataCaptureKey));
+    const removedKeys = new Set(metadata.filter(item => !retainedKeys.has(metadataCaptureKey(item))).map(metadataCaptureKey));
+    if (removedKeys.size) await mutateMetadataCaptures(entries => entries.filter(item => !removedKeys.has(metadataCaptureKey(item))));
 
     const homepageCapture = stored[HOMEPAGE_CATEGORY_CAPTURE_KEY];
     if (homepageCapture?.captureId && now - (Number(homepageCapture.startedAt) || 0) >= HOMEPAGE_CATEGORY_TAB_MAX_AGE_MS) {
@@ -1817,6 +1853,23 @@ async function runAutomaticXTrendingBatch(tabId, topics, source, acquisitionCont
   };
 }
 
+async function isFcacActive() {
+  try {
+    const response = await fetch('http://127.0.0.1:4173/api/extension/fcac-state', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!response.ok) return null;
+    const state = await response.json();
+    return typeof state.active === 'boolean' ? state.active : null;
+  } catch { return null; }
+}
+async function isBrowserCaptureActive(captureId) {
+  try {
+    const response = await fetch(`http://127.0.0.1:4173/api/extension/fcac-state?captureId=${encodeURIComponent(captureId)}`,
+      { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+    if (!response.ok) return null;
+    const state = await response.json();
+    return typeof state.captureActive === 'boolean' ? state.captureActive : null;
+  } catch { return null; }
+}
 async function runAutomaticAcquisition(reason = 'scheduled', requestedJobIds = []) {
   if (autoAcquisitionRunning) return { ok: true, skipped: true, reason: 'already-running' };
   // Claim the worker synchronously before the first await. Several wake-up
@@ -2125,10 +2178,24 @@ async function pollMetadataCaptureQueue() {
     await updateMetadataQueueState('checking', 'Checking the local video-length queue.');
     const stored = await chrome.storage.local.get(METADATA_CAPTURE_KEY);
     active = metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]);
+    const captureValidity = new Map(await Promise.all(active.filter(capture => capture.provider === 'x' && capture.captureId)
+      .map(async capture => [capture.captureId, await isBrowserCaptureActive(capture.captureId)])));
     for (const capture of [...active]) {
+      // The server can invalidate a lease after sleep while Chrome retains
+      // the old tab. Preserve it when the server is unreachable.
+      if (capture.provider === 'x' && capture.captureId && captureValidity.get(capture.captureId) === false) {
+        if (isValidTabId(capture.tabId)) {
+          await closeExpiredOwnedTab(Number(capture.tabId), tab =>
+            isMetadataCaptureWatchUrl(tab.pendingUrl || tab.url || '', capture));
+        }
+        active = active.filter(item => item.captureId !== capture.captureId);
+        await removeMetadataCaptureEntry(capture);
+        continue;
+      }
       if (capture.tabId === undefined || capture.tabId === null) {
         if (Date.now() - (capture.startedAt || Date.now()) < 30_000) continue;
         active = active.filter(item => item.videoId !== capture.videoId);
+        await removeMetadataCaptureEntry(capture);
         await reportMetadataCaptureFailure(capture, 'Chrome did not finish opening the metadata capture tab.');
         continue;
       }
@@ -2142,12 +2209,14 @@ async function pollMetadataCaptureQueue() {
             delete capture.challengeMessage;
             delete capture.redirected;
             delete capture.redirectedUrl;
-            await saveMetadataCaptureEntries(active);
+            await updateMetadataCapture(capture, item => {
+              delete item.challenge; delete item.challengeMessage; delete item.redirected; delete item.redirectedUrl;
+            });
           }
           if (tab.status === 'complete' && !capture.contentScriptNotified) {
             if (await startMetadataCaptureInTab(capture.tabId, capture)) {
               capture.contentScriptNotified = true;
-              await saveMetadataCaptureEntries(active);
+              await updateMetadataCapture(capture, item => { item.contentScriptNotified = true; });
             }
           }
           continue;
@@ -2156,35 +2225,46 @@ async function pollMetadataCaptureQueue() {
           if (isMetadataVerificationUrl(currentUrl) && !capture.challenge) {
             capture.challenge = true;
             capture.challengeMessage = 'Waiting for YouTube verification; this tab is being left open.';
-            await saveMetadataCaptureEntries(active);
+            await updateMetadataCapture(capture, item => {
+              item.challenge = true; item.challengeMessage = capture.challengeMessage;
+            });
             await recordExtensionEvent('capture-challenge', capture.challengeMessage, capture.videoId);
           } else if (!capture.redirected && currentUrl) {
             capture.redirected = true;
             capture.redirectedUrl = currentUrl.slice(0, 300);
-            await saveMetadataCaptureEntries(active);
+            await updateMetadataCapture(capture, item => { item.redirected = true; item.redirectedUrl = capture.redirectedUrl; });
             await recordExtensionEvent('capture-redirect', 'YouTube changed the capture page URL; keeping the tab open while it settles.', capture.videoId);
           }
           continue;
         }
         try { await removeTabUnlessLocalhost(capture.tabId); } catch {}
         active = active.filter(item => item.videoId !== capture.videoId);
+        await removeMetadataCaptureEntry(capture);
         await reportMetadataCaptureFailure(capture, capture.challenge
           ? 'Provider verification was not completed within ten minutes.'
           : 'The provider capture page did not finish within ten minutes.');
       }
       catch {
         active = active.filter(item => item.videoId !== capture.videoId);
+        await removeMetadataCaptureEntry(capture);
         await reportMetadataCaptureFailure(capture, 'The extension capture tab closed before metadata arrived.');
       }
     }
-    await saveMetadataCaptureEntries(active);
-    while (active.length < metadataCaptureLimit && extensionMode === 'online' && !metadataCapturePaused) {
-      const response = await fetch('http://127.0.0.1:4173/api/extension/metadata-capture-jobs', { cache: 'no-store' });
+    const fcacActive = await isFcacActive();
+    if (fcacActive === null) {
+      await updateMetadataQueueState('error', 'The local server could not be reached to check FCAC.');
+      return;
+    }
+    while (active.length < metadataCaptureLimit + (fcacActive ? 1 : 0) && extensionMode === 'online' && (!metadataCapturePaused || fcacActive)) {
+      const reservedSlot = active.length >= metadataCaptureLimit;
+      const response = await fetchLocalWithTimeout(
+        'http://127.0.0.1:4173/api/extension/metadata-capture-jobs' + (reservedSlot || metadataCapturePaused ? '?interactiveOnly=1' : ''),
+        { cache: 'no-store' });
       if (!response.ok) {
         await updateMetadataQueueState('error', `The server returned HTTP ${response.status} for the capture queue.`);
         break;
       }
-      const result = await response.json().catch(() => ({}));
+      const result = await response.json();
       if (result.mode) await saveMode(result.mode);
       if (extensionMode !== 'online') {
         await updateMetadataQueueState('paused', `Queue polling paused because YourTube is ${extensionMode}.`);
@@ -2208,20 +2288,20 @@ async function pollMetadataCaptureQueue() {
         await updateMetadataQueueState('error', `The server offered ${videoId}, which is already active in this browser.`);
         break;
       }
-      const capture = { ...result.job, provider, videoId, tabId: null, startedAt: Date.now() };
+      const capture = { ...result.job, provider, videoId, localCaptureKey: crypto.randomUUID(), tabId: null, startedAt: Date.now() };
       active = [...active, capture];
-      await saveMetadataCaptureEntries(active);
+      await mutateMetadataCaptures(entries => [...entries, capture]);
       try {
         const captureUrl = browserMetadataCaptureAdapters[provider].buildUrl(capture);
-        const tab = await createYourTubeTab({ url: captureUrl, active: false });
-        active = active.map(item => item.captureId === capture.captureId || (!capture.captureId && item.videoId === videoId)
+        const tab = await createYourTubeTab({ url: captureUrl, active: false }, capture.fcacMode === 'active' ? 'interactive' : 'acquisition');
+        active = active.map(item => metadataCaptureKey(item) === metadataCaptureKey(capture)
           ? { ...item, tabId: tab.id, startedAt: Date.now() } : item);
-        await saveMetadataCaptureEntries(active);
+        await updateMetadataCapture(capture, item => { item.tabId = tab.id; });
         await recordExtensionEvent('capture-started', `Opened a background ${provider} tab for ${capture.objective || 'video metadata'} capture.`, videoId);
         await updateMetadataQueueState('active', `Opened a ${provider} capture tab for ${videoId}.`);
       } catch (error) {
-        active = active.filter(item => item.captureId !== capture.captureId && item.videoId !== videoId);
-        await saveMetadataCaptureEntries(active);
+        active = active.filter(item => metadataCaptureKey(item) !== metadataCaptureKey(capture));
+        await removeMetadataCaptureEntry(capture);
         await reportMetadataCaptureFailure(capture, `Chrome could not open the ${provider} metadata capture tab.`);
         console.warn('[YourTube] Browser metadata capture could not start:', error?.message || error);
       }
@@ -2344,13 +2424,17 @@ async function enqueueFailedSync(request, failureReason = 'The local server did 
   });
 }
 
+function fetchLocalWithTimeout(url, options = {}, timeoutMs = 30_000) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+}
+
 async function postSync(request) {
-  const response = await fetch(`http://127.0.0.1:4173${request.path}`, {
+  const response = await fetchLocalWithTimeout(`http://127.0.0.1:4173${request.path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(request.body)
-  });
-  const result = await response.json().catch(() => ({}));
+  }, 60_000);
+  const result = response.ok && response.status !== 204 ? await response.json() : await response.json().catch(() => ({}));
   if (result.mode) await saveMode(result.mode);
   if (!response.ok) {
     const error = new Error(result.error || `Local server returned ${response.status}`);
@@ -2633,6 +2717,7 @@ async function launchNextChannelCapture() {
   if (openingChannelCapture || prioritizingChannelBatch || extensionMode !== 'online') return;
   openingChannelCapture = true;
   try {
+    if (await isFcacActive() !== false) return;
     for (;;) {
       const stored = await chrome.storage.local.get([CHANNEL_QUEUE_KEY, CHANNEL_ACTIVE_KEY, CHANNEL_PAUSED_KEY, METADATA_CAPTURE_KEY]);
       const captureSettings = await readMetadataCaptureSettings();
@@ -2883,14 +2968,9 @@ async function drainRetryQueue() {
             const attempt = (item.attempts || 0) + 1;
             await channelCaptureState(item.body.captureId, 'queued', 'retrying', `Retrying channel data delivery (attempt ${attempt}).`);
           }
-          try { await postSync(item); }
-          catch (error) {
-            // A server restart can retire the original capture assignment while
-            // the actual thread is still safely stored in this delivery queue.
-            if (error.status !== 409 || item.path !== '/api/external-media/replies' || !item.body?.captureId) throw error;
-            const { captureId, ...body } = item.body;
-            await postSync({ ...item, body });
-          }
+          // Keep the assignment on retries. An expired capture must not be
+          // replayed as an unassigned snapshot over a newer conversation.
+          await postSync(item);
         } catch (error) {
           if ([400, 404, 409, 413].includes(error.status) &&
               (['/api/external-media/replies', '/api/extension/metadata-capture-result'].includes(item.path)
@@ -2986,7 +3066,12 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.create(MODE_ALARM, { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === MODE_ALARM) refreshMode(); });
 chrome.alarms.create(METADATA_CAPTURE_ALARM, { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === METADATA_CAPTURE_ALARM) pollMetadataCaptureQueue(); });
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === METADATA_CAPTURE_ALARM) {
+    void pollMetadataCaptureQueue();
+    void launchNextChannelCapture();
+  }
+});
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === AUTO_ACQUISITION_ALARM) void runAutomaticAcquisition('scheduler-timer'); });
 chrome.storage.local.get(AUTO_ACQUISITION_ENABLED_KEY).then(async stored => {
   if (stored[AUTO_ACQUISITION_ENABLED_KEY] !== true) return;
@@ -3005,25 +3090,27 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         delete active.challengeMessage;
         delete active.redirected;
         delete active.redirectedUrl;
-        await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
+        await updateMetadataCapture(active, item => {
+          delete item.challenge; delete item.challengeMessage; delete item.redirected; delete item.redirectedUrl;
+        });
       }
       if (changeInfo.status === 'complete' && !active.contentScriptNotified && await startMetadataCaptureInTab(tabId, active)) {
         active.contentScriptNotified = true;
-        await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
+        await updateMetadataCapture(active, item => { item.contentScriptNotified = true; });
       }
       return;
     }
     if (isMetadataVerificationUrl(currentUrl) && !active.challenge) {
       active.challenge = true;
       active.challengeMessage = 'Waiting for provider verification; this tab is being left open.';
-      await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
+      await updateMetadataCapture(active, item => { item.challenge = true; item.challengeMessage = active.challengeMessage; });
       await recordExtensionEvent('capture-challenge', active.challengeMessage, active.videoId);
       return;
     }
     if (changeInfo.url && currentUrl && !active.redirected) {
       active.redirected = true;
       active.redirectedUrl = currentUrl.slice(0, 300);
-      await saveMetadataCaptureEntries(metadataCaptureEntries(stored[METADATA_CAPTURE_KEY]));
+      await updateMetadataCapture(active, item => { item.redirected = true; item.redirectedUrl = active.redirectedUrl; });
       await recordExtensionEvent('capture-redirect', `${active.provider || 'youtube'} changed the capture page URL; keeping the tab open while it settles.`, active.videoId);
     }
   });
@@ -3328,7 +3415,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!capture.challenge) {
         capture.challenge = true;
         capture.challengeMessage = String(message.message || 'YouTube needs verification before it can show video details.').slice(0, 300);
-        await chrome.storage.local.set({ [METADATA_CAPTURE_KEY]: entries });
+        await updateMetadataCapture(capture, item => {
+          item.challenge = true; item.challengeMessage = capture.challengeMessage;
+        });
         await recordExtensionEvent('capture-challenge', capture.challengeMessage, videoId);
       }
       return { ok: true };
@@ -3352,11 +3441,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       try {
-        const response = await fetch('http://127.0.0.1:4173/api/extension/video-metadata', {
+        const response = await fetchLocalWithTimeout('http://127.0.0.1:4173/api/extension/video-metadata', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ videoId, ...(message.capture || {}), failed: message.failed === true, message: message.error || '', extensionVersion: chrome.runtime.getManifest().version })
-        });
-        const result = await response.json().catch(() => ({}));
+        }, 60_000);
+        const result = await response.json();
         if (result.mode) await saveMode(result.mode);
         if (!response.ok) throw new Error(result.error || `Local server returned ${response.status}`);
         await recordExtensionEvent('capture-completed', result.duration

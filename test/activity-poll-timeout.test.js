@@ -11,7 +11,7 @@ test('activity polling aborts a stalled response body and releases its callback'
   const fetch = async (_, { signal }) => ({ ok: true, json: () => new Promise((resolve, reject) => {
     signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true });
   }) });
-  vm.runInNewContext(source, { window, document, fetch, AbortController, localStorage: { getItem: () => null },
+  vm.runInNewContext(source, { window, document, fetch, AbortController, MutationObserver: class { observe() {} }, localStorage: { getItem: () => null },
     setTimeout: callback => setTimeout(callback, 10), clearTimeout });
   await assert.rejects(poll(), /aborted/);
   assert.equal(aborted, true);

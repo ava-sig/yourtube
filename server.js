@@ -24,6 +24,8 @@ import { ensureTorrentMediaSchema } from './lib/torrent-schema.js';
 import { lookupTorrentTvmazeMetadata, scrapeTvmazeEpisodeDiscussion } from './lib/tvmaze.js';
 import { parseBencode, torrentFileList } from './lib/torrent-manifest.js';
 import { ensureCoreDatabaseSchema } from './lib/database/schema.js';
+import { createFcacQueue, FCAC_PREVIEW_LIMIT } from './lib/fcac.js';
+import { createWakeGapDetector, recoverBrowserCaptures } from './lib/wake-recovery.js';
 import { getMediaFingerprint, migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint } from './lib/media-integrity-history.js';
 import { mediaFileBytes } from './lib/media-file-size.js';
 import { openDatabase } from './lib/database/connection.js';
@@ -2696,6 +2698,32 @@ function hasFiniteVideoDuration(duration) {
 }
 
 ensureCoreDatabaseSchema(database);
+if (!database.prepare('PRAGMA table_info(browser_metadata_capture_queue)').all().some(column => column.name === 'fcac_token')) {
+  database.exec("ALTER TABLE browser_metadata_capture_queue ADD COLUMN fcac_token TEXT NOT NULL DEFAULT ''");
+}
+if (!database.prepare('PRAGMA table_info(browser_metadata_capture_queue)').all().some(column => column.name === 'completed_branches')) {
+  database.exec("ALTER TABLE browser_metadata_capture_queue ADD COLUMN completed_branches TEXT NOT NULL DEFAULT '[]'");
+}
+const fcacSlots = new Map();
+function recordFcacAction(action) {
+  try { recordSystemAction(action); }
+  catch (error) { console.warn('[fcac] Could not write the activity ledger:', error.message || error); }
+}
+const fcac = createFcacQueue(database, { onLeaseExpired: row => {
+  for (const [mode, slot] of fcacSlots) {
+    if (slot.job.running_token !== row.running_token) continue;
+    slot.controller.abort();
+    fcacSlots.delete(mode);
+  }
+  const at = new Date().toISOString();
+  database.prepare(`UPDATE browser_metadata_capture_queue SET status='retry', capture_id='', fcac_token='',
+    next_attempt_at=?, message='Interactive capture lease expired.', updated_at=?
+    WHERE fcac_token=? AND status IN ('queued','capturing')`)
+    .run(new Date(Date.now() + 5 * 60_000).toISOString(), at, row.running_token);
+  recordFcacAction({ action: 'fcac.lease_expired', entityType: 'video', entityId: row.video_id,
+    outcome: 'retry-or-failed', reasonCode: 'worker-lease-expired', sourceComponent: 'fcac',
+    details: { requestId: row.request_id, objective: row.objective, attempts: row.attempts } });
+} });
 try { database.exec("ALTER TABLE cached_images ADD COLUMN payload_checksum TEXT NOT NULL DEFAULT ''"); }
 catch (error) { if (!String(error.message).includes('duplicate column name')) throw error; }
 try {
@@ -6986,7 +7014,7 @@ const browserMetadataAdapters = {
 const browserMetadataAdapterPairs = Object.entries(browserMetadataAdapters)
   .flatMap(([provider, objectives]) => Object.keys(objectives).map(objective => ({ provider, objective })));
 
-function queueBrowserMetadataCapture(videoId, provider, objective, { force = false, reason = '' } = {}) {
+function queueBrowserMetadataCapture(videoId, provider, objective, { force = false, reason = '', fcacToken = '' } = {}) {
   const adapter = browserMetadataAdapters[provider]?.[objective];
   if (!adapter) return { queued: false, status: 'unsupported' };
   const source = adapter.source(videoId);
@@ -7002,11 +7030,13 @@ function queueBrowserMetadataCapture(videoId, provider, objective, { force = fal
   }
   const message = String(reason || `Waiting for the browser adapter to capture ${provider} ${objective}.`).replace(/\s+/g, ' ').slice(0, 400);
   database.prepare(`INSERT INTO browser_metadata_capture_queue
-    (video_id, provider, objective, capture_id, source_url, status, attempts, next_attempt_at, message, created_at, updated_at)
-    VALUES (?, ?, ?, '', ?, 'queued', 0, '', ?, ?, ?)
+    (video_id, provider, objective, capture_id, source_url, status, attempts, next_attempt_at, message, created_at, updated_at, fcac_token)
+    VALUES (?, ?, ?, '', ?, 'queued', 0, '', ?, ?, ?, ?)
     ON CONFLICT(video_id, provider, objective) DO UPDATE SET capture_id = '', source_url = excluded.source_url,
-      status = 'queued', next_attempt_at = '', message = excluded.message, updated_at = excluded.updated_at`)
-    .run(videoId, provider, objective, source.sourceUrl, message, now, now);
+      status = 'queued', next_attempt_at = '', message = excluded.message, updated_at = excluded.updated_at,
+      fcac_token = excluded.fcac_token, completed_branches = CASE
+        WHEN browser_metadata_capture_queue.status = 'ready' THEN '[]' ELSE browser_metadata_capture_queue.completed_branches END`)
+    .run(videoId, provider, objective, source.sourceUrl, message, now, now, fcacToken);
   recordSystemAction({ action: 'metadata.capture_queued', entityType: 'video', entityId: videoId,
     outcome: 'queued', reasonCode: `${provider}-${objective}`, sourceComponent: `metadata-adapter.${provider}`,
     ruleId: 'browser-metadata-queue-v1', evidence: message,
@@ -7014,7 +7044,7 @@ function queueBrowserMetadataCapture(videoId, provider, objective, { force = fal
   return { queued: true, status: 'queued' };
 }
 
-function finishBrowserMetadataCapture(captureId, { message = '', failed = false, reasonCode = '' } = {}) {
+function finishBrowserMetadataCapture(captureId, { message = '', failed = false, reasonCode = '', preview = false } = {}) {
   const job = database.prepare(`SELECT video_id AS videoId, provider, objective, attempts
     FROM browser_metadata_capture_queue WHERE capture_id = ? AND status = 'capturing'`).get(captureId);
   if (!job) return null;
@@ -7023,7 +7053,7 @@ function finishBrowserMetadataCapture(captureId, { message = '', failed = false,
   let status = 'ready';
   let nextAttemptAt = '';
   let cleanMessage = String(message || '').replace(/\s+/g, ' ').slice(0, 400);
-  if (!failed && !browserMetadataAdapters[job.provider]?.[job.objective]?.ready(job.videoId)) {
+  if (!failed && !preview && !browserMetadataAdapters[job.provider]?.[job.objective]?.ready(job.videoId)) {
     failed = true;
     reasonCode ||= 'adapter-result-not-persisted';
     cleanMessage ||= 'The browser adapter returned without saving a complete metadata snapshot.';
@@ -7034,7 +7064,7 @@ function finishBrowserMetadataCapture(captureId, { message = '', failed = false,
     const retryDelayMs = attempt >= 3 ? 6 * 60 * 60_000 : Math.min(60 * 60_000, 5 * 60_000 * (2 ** (attempt - 1)));
     nextAttemptAt = new Date(nowDate.getTime() + retryDelayMs).toISOString();
   }
-  database.prepare(`UPDATE browser_metadata_capture_queue SET status = ?, capture_id = '', next_attempt_at = ?,
+  database.prepare(`UPDATE browser_metadata_capture_queue SET status = ?, capture_id = '', fcac_token='', next_attempt_at = ?,
     message = ?, updated_at = ? WHERE capture_id = ? AND status = 'capturing'`)
     .run(status, nextAttemptAt, cleanMessage, now, captureId);
   recordSystemAction({ actor: 'extension', action: failed ? 'metadata.capture_retry_scheduled' : 'metadata.capture_completed',
@@ -7105,7 +7135,7 @@ function getComments(id) {
   try { comments = JSON.parse(row.commentsJson); } catch {}
   const channel = database.prepare('SELECT channel FROM videos WHERE video_id = ?').get(id)?.channel || '';
   const channelStatus = channel ? 'ready' : channelLookups.get(id)?.status || (commentJobs.has(id) ? 'loading' : 'unavailable');
-  return { status: row.status, comments, message: row.message, updatedAt: row.updatedAt, channel, channelStatus };
+  return { status: row.status, provider: 'youtube', comments, message: row.message, updatedAt: row.updatedAt, channel, channelStatus };
 }
 
 function localizeUnavailableSourceComments(id, payload) {
@@ -7136,7 +7166,8 @@ function saveComments(id, status, comments = [], message = '') {
       message = excluded.message, updated_at = excluded.updated_at
   `).run(id, status, JSON.stringify(comments), message, new Date().toISOString());
   invalidateHistoryPageCache();
-  if (status === 'ready' && comments.length > 0 && !String(message).includes(commentSnapshotVersion)) {
+  if (status === 'ready' && comments.length > 0 && !String(message).includes(commentSnapshotVersion)
+    && !String(message).startsWith('FCAC preview')) {
     const now = new Date().toISOString();
     database.prepare(`INSERT OR IGNORE INTO comment_backfill_queue
       (video_id, status, attempts, next_attempt_at, message, created_at, updated_at)
@@ -8144,7 +8175,8 @@ for (const lookup of database.prepare("SELECT video_id AS id, message, updated_a
   }
 }
 
-function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
+function lookupVideoDuration(id, url, { manualSourceRecheck = false, signal } = {}) {
+  if (signal?.aborted) return Promise.resolve({ duration: '', interrupted: true });
   if (isYouTubeSourceUnavailable(id) && !manualSourceRecheck) {
     const state = youtubeSourceAvailability(id);
     return Promise.resolve({ duration: '', blocked: false, terminal: true, sourceUnavailable: true, message: state?.reason || 'YouTube reports this video as unavailable.' });
@@ -8163,7 +8195,12 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
+      signal?.removeEventListener('abort', abort);
       resolve(result);
+    };
+    const abort = () => {
+      complete({ duration: '', interrupted: true });
+      child.kill('SIGKILL');
     };
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
@@ -8177,6 +8214,7 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false } = {}) {
       }
     }, 30_000);
     timeout.unref();
+    signal?.addEventListener('abort', abort, { once: true });
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', chunk => {
@@ -8294,6 +8332,8 @@ function scheduleBackgroundDurationLookup(currentVideoId = '') {
       LEFT JOIN video_progress p ON p.video_id = v.video_id
       LEFT JOIN downloads d ON d.video_id = v.video_id
       WHERE (trim(v.duration) = '' OR l.status = 'upcoming') AND v.video_id <> ?
+        AND NOT EXISTS (SELECT 1 FROM fcac_requests f WHERE f.video_id=v.video_id
+          AND f.objective='metadata' AND f.status IN ('queued','running') AND f.expires_at > unixepoch('now') * 1000)
         AND (a.status IS NULL OR (a.status NOT IN ('private', 'removed')
           AND (a.status <> 'unavailable' OR a.next_check_at = '' OR a.next_check_at <= ?)))
         AND (l.video_id IS NULL OR l.status = 'ready'
@@ -8394,8 +8434,8 @@ function beginChannelLookup(id) {
   });
 }
 
-function beginComments(id, { preserveExisting = false, refreshThreadStructure = false, backfill = false } = {}) {
-  if (serverShuttingDown || commentJobs.has(id)) return;
+function beginComments(id, { preserveExisting = false, refreshThreadStructure = false, backfill = false, snapshotLimit = commentSnapshotLimit, signal } = {}) {
+  if (serverShuttingDown || signal?.aborted || commentJobs.has(id)) return;
   if (!isYouTubeMediaSource(id)) {
     if (backfill) updateCommentBackfill(id, 'skipped', 'Comment retrieval only applies to YouTube videos.');
     return;
@@ -8432,9 +8472,10 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   const args = [
     '--ignore-config', '--no-cookies', '--no-color', '--no-warnings', '--no-progress',
     '--skip-download', '--write-comments', '--dump-single-json',
-    '--extractor-args', `youtube:comment_sort=top;max_comments=${commentSnapshotLimit},${commentSnapshotLimit},${commentSnapshotLimit},${commentSnapshotLimit},all`, video.url
+    '--extractor-args', `youtube:comment_sort=top;max_comments=${snapshotLimit},${snapshotLimit},${snapshotLimit},${snapshotLimit},all`, video.url
   ];
   const child = spawnTracked(process.env.YT_DLP_PATH || 'yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  child.yourtubeSnapshotLimit = snapshotLimit;
   commentJobs.set(id, child);
   recordSystemAction({ action: 'activity.comments_started', entityType: 'video', entityId: id,
     sourceComponent: 'comment-worker', details: { provider: 'youtube' } });
@@ -8448,7 +8489,7 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   });
   child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-3000); });
   const timeout = setTimeout(() => {
-    if (!commentJobs.has(id)) return;
+    if (commentJobs.get(id) !== child) return;
     if (isYouTubeSourceUnavailable(id)) {
       finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
       commentJobs.delete(id);
@@ -8463,8 +8504,18 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
     child.kill();
   }, 5 * 60_000);
   timeout.unref();
+  const abort = () => {
+    if (commentJobs.get(id) !== child) return;
+    commentJobs.delete(id);
+    clearTimeout(timeout);
+    preserveOnError('Interactive comment capture was interrupted.');
+    child.kill('SIGKILL');
+  };
+  signal?.addEventListener('abort', abort, { once: true });
   child.on('error', error => {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+    if (commentJobs.get(id) !== child) return;
     if (isYouTubeSourceUnavailable(id)) {
       finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
       commentJobs.delete(id);
@@ -8478,7 +8529,8 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   });
   child.on('close', code => {
     clearTimeout(timeout);
-    if (!commentJobs.has(id)) return;
+    signal?.removeEventListener('abort', abort);
+    if (commentJobs.get(id) !== child) return;
     if (isYouTubeSourceUnavailable(id)) {
       finishBackfill('skipped', youtubeSourceAvailability(id)?.reason || 'YouTube reports this video as unavailable.');
       commentJobs.delete(id);
@@ -8500,7 +8552,7 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
       const comments = cleanComments([...fetchedComments, ...latestComments, ...previousComments]);
       saveVideoChannel(id, info);
       if (fetchedComments.length || (!previousComments.length && !latestComments.length)) {
-        const message = `${commentSnapshotVersion}; ${fetchedComments.length} fetched, ${comments.length} saved.`;
+        const message = `${snapshotLimit < commentSnapshotLimit ? 'FCAC preview' : commentSnapshotVersion}; ${fetchedComments.length} fetched, ${comments.length} saved.`;
         saveComments(id, 'ready', comments, message);
         finishBackfill('complete', message);
       } else {
@@ -8549,6 +8601,131 @@ function beginComments(id, { preserveExisting = false, refreshThreadStructure = 
   });
 }
 
+// FCAC has one interactive slot and one speculative slot. Existing provider
+// work is allowed to finish; the slots never cancel a user's download.
+function fcacMetadataMissing(video, id, provider) {
+  if (!video) return true;
+  return !video.title || video.title === id || (provider === 'x' && /^X video(?:\s*·|$)/i.test(video.title.trim()))
+    || !video.channel || /^(?:channel unavailable|x user|x creator unavailable)$/i.test(video.channel.trim())
+    || (provider === 'youtube' && (!video.duration || !video.publishedAt));
+}
+async function runFcacJob(job, signal) {
+  if (signal.aborted) return { retry: true, message: 'Capture interrupted.' };
+  const id = job.video_id;
+  const video = database.prepare('SELECT url, title, channel, duration, published_at AS publishedAt FROM videos WHERE video_id=?').get(id);
+  if (!video) return { ok: false, message: 'Video was removed.' };
+  const provider = videoSourceProvider(id);
+  if (job.objective === 'metadata' && !fcacMetadataMissing(video, id, provider)) {
+    return { ok: true, message: 'Video metadata is already available.' };
+  }
+  if (job.objective === 'comments' && job.scope === 'preview') {
+    const cached = getComments(id);
+    if (cached?.comments?.length > (provider === 'x' ? 1 : 0)) return { ok: true, message: 'A saved preview is already available.' };
+  }
+  if (provider === 'x') {
+    let capture = database.prepare("SELECT status, next_attempt_at AS nextAttemptAt FROM browser_metadata_capture_queue WHERE video_id=? AND provider='x' AND objective='replies'").get(id);
+    // Let an existing capture finish before requesting a fresh one.
+    const deadline = job.lease_until;
+    while (capture?.status === 'capturing' && !serverShuttingDown && !signal.aborted && Date.now() < deadline) {
+      await waitForBackground(1000);
+      capture = database.prepare("SELECT status, next_attempt_at AS nextAttemptAt FROM browser_metadata_capture_queue WHERE video_id=? AND provider='x' AND objective='replies'").get(id);
+    }
+    if (serverShuttingDown || signal.aborted || Date.now() >= deadline) return { retry: true, message: 'Browser capture is still busy.' };
+    const retryAt = Date.parse(capture?.nextAttemptAt || '');
+    if (capture?.status === 'retry' && retryAt > Date.now()) {
+      return { retry: true, retryAt, message: 'X capture is waiting for its provider retry window.' };
+    }
+    const queued = queueBrowserMetadataCapture(id, 'x', 'replies', {
+      force: !capture || capture.status === 'ready', fcacToken: job.running_token, reason: 'FCAC requested an X conversation snapshot.'
+    });
+    if (!queued.queued) return { ok: false, message: 'X source is unavailable.' };
+    while (!serverShuttingDown && !signal.aborted && Date.now() < deadline) {
+      await waitForBackground(1000);
+      if (signal.aborted) break;
+      capture = database.prepare("SELECT status, message, next_attempt_at AS nextAttemptAt FROM browser_metadata_capture_queue WHERE video_id=? AND provider='x' AND objective='replies'").get(id);
+      if (capture?.status === 'ready') return { ok: true, message: 'X snapshot saved.' };
+      if (!capture || capture.status === 'retry') return { retry: true, retryAt: Date.parse(capture?.nextAttemptAt || '') || 0,
+        message: capture?.message || 'X capture interrupted.' };
+    }
+    return { retry: true, message: 'X capture timed out.' };
+  }
+  if (provider !== 'youtube') return { ok: false, message: 'This source has no FCAC adapter.' };
+  if (job.objective === 'metadata') {
+    const result = await lookupVideoDuration(id, video.url, { signal });
+    if (signal.aborted) return { retry: true, message: 'Capture interrupted.' };
+    const readMetadata = () => database.prepare('SELECT title, channel, duration, published_at AS publishedAt FROM videos WHERE video_id=?').get(id);
+    if (!fcacMetadataMissing(readMetadata(), id, provider)) return { ok: true, message: 'Video metadata saved.' };
+    if (!result.terminal && !serverShuttingDown) {
+      const state = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id=?').get(id)?.status;
+      if (!['extension', 'extension-retry', 'capturing'].includes(state)) {
+        queueExtensionMetadataCapture(id, 'FCAC requested missing video metadata.', { force: true });
+      }
+      const deadline = Date.now() + 8 * 60_000;
+      while (!serverShuttingDown && !signal.aborted && Date.now() < deadline) {
+        await waitForBackground(1000);
+        if (signal.aborted) break;
+        const current = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id=?').get(id)?.status;
+        if (current === 'ready') return { ok: !fcacMetadataMissing(readMetadata(), id, provider),
+          message: 'Browser metadata checked; some fields may remain unavailable.' };
+        if (!['extension', 'extension-retry', 'capturing'].includes(current)) break;
+      }
+    }
+    return { ok: false, retry: !result.terminal && !result.sourceAvailable,
+      message: result.message || 'Some video metadata remains unavailable.' };
+  }
+  const deadline = Date.now() + 6 * 60_000;
+  const existingLimit = commentJobs.get(id)?.yourtubeSnapshotLimit;
+  while (commentJobs.has(id) && !serverShuttingDown && !signal.aborted && Date.now() < deadline) await waitForBackground(1000);
+  if (serverShuttingDown || signal.aborted || Date.now() >= deadline) return { retry: true, message: 'Comment worker is busy.' };
+  if (existingLimit >= commentSnapshotLimit && getComments(id)?.message?.startsWith(commentSnapshotVersion)) {
+    return { ok: true, message: 'The existing full comment capture completed.' };
+  }
+  beginComments(id, { preserveExisting: true, refreshThreadStructure: true,
+    snapshotLimit: job.scope === 'preview' ? FCAC_PREVIEW_LIMIT : commentSnapshotLimit, signal });
+  while (commentJobs.has(id) && !serverShuttingDown && !signal.aborted && Date.now() < deadline) await waitForBackground(1000);
+  if (signal.aborted) return { retry: true, message: 'Capture interrupted.' };
+  const saved = getComments(id);
+  const ok = saved?.status === 'ready' && (String(saved.message).startsWith(commentSnapshotVersion)
+    || job.scope === 'preview' && String(saved.message).startsWith('FCAC preview'));
+  if (ok && job.scope === 'full') {
+    database.prepare(`UPDATE comment_backfill_queue SET status='complete', next_attempt_at='',
+      message='Full capture completed through FCAC.', updated_at=? WHERE video_id=? AND status IN ('queued','retry')`)
+      .run(new Date().toISOString(), id);
+  }
+  return { ok, retry: !ok && !isYouTubeSourceUnavailable(id), message: saved?.message || 'Comment capture did not finish.' };
+}
+function pumpFcac() {
+  ensureWakeRecovery();
+  fcac.expire();
+  if (serverShuttingDown || reportedNetworkMode() !== 'online' || connectivityStatus.available === false) return;
+  const youtubePaused = youtubeRateLimitIsActive();
+  for (const mode of ['active', 'passive']) {
+    if (fcacSlots.has(mode)) continue;
+    const job = fcac.claim(mode, { isAllowed: row => !youtubePaused || videoSourceProvider(row.video_id) !== 'youtube' });
+    if (!job) continue;
+    const slot = { controller: new AbortController(), job };
+    fcacSlots.set(mode, slot);
+    recordFcacAction({ action: 'fcac.worker_started', entityType: 'video', entityId: job.video_id,
+      outcome: 'running', sourceComponent: 'fcac',
+      details: { requestId: job.request_id, objective: job.objective, scope: job.scope, leaseUntil: job.lease_until } });
+    const finish = result => {
+      ensureWakeRecovery();
+      const current = database.prepare("SELECT running_token FROM fcac_requests WHERE request_id=? AND status='running'").get(job.request_id);
+      if (current?.running_token !== job.running_token) return;
+      fcac.finish(job, result);
+      const state = fcac.result(job.video_id, job.objective);
+      recordFcacAction({ action: 'fcac.worker_finished', entityType: 'video', entityId: job.video_id,
+        outcome: state?.status || 'unknown', reasonCode: result.retry ? 'retry-requested' : result.ok ? 'completed' : 'failed',
+        sourceComponent: 'fcac', evidence: result.message || '',
+        details: { requestId: job.request_id, objective: job.objective, retryAt: result.retryAt || 0 } });
+    };
+    void runFcacJob(job, slot.controller.signal).then(finish, error =>
+      finish({ retry: true, message: error.message }))
+      .catch(error => console.error('[fcac]', error))
+      .finally(() => { if (fcacSlots.get(mode) === slot) fcacSlots.delete(mode); });
+  }
+}
+
 function seedCommentBackfillQueue() {
   const restartRetryAt = new Date(Date.now() + commentBackfillPaceMs).toISOString();
   database.prepare(`UPDATE comment_backfill_queue SET status = 'retry', next_attempt_at = ?,
@@ -8564,7 +8741,7 @@ function seedCommentBackfillQueue() {
     VALUES (?, 'queued', 0, '', ?, ?, ?)`);
   const now = new Date().toISOString();
   const rows = database.prepare(`SELECT video_id AS id, comments_json AS commentsJson, message
-    FROM video_comments c WHERE status = 'ready' AND instr(message, ?) = 0
+    FROM video_comments c WHERE status = 'ready' AND instr(message, ?) = 0 AND message NOT LIKE 'FCAC preview%'
       AND NOT EXISTS (SELECT 1 FROM torrent_media_sources t WHERE t.video_id = c.video_id)
       AND NOT EXISTS (SELECT 1 FROM external_media_sources x WHERE x.video_id = c.video_id)`).all(commentSnapshotVersion);
   let added = 0;
@@ -8626,6 +8803,7 @@ function processCommentBackfillQueue() {
       if (serverShuttingDown) break;
       if (started >= availableSlots) break;
       if (commentJobs.has(item.id)) continue;
+      if (fcac.pending(item.id, 'comments')) continue;
       if (isYouTubeSourceUnavailable(item.id)) {
         updateCommentBackfill(item.id, 'skipped', youtubeSourceAvailability(item.id)?.reason || 'YouTube reports this video as unavailable.');
         continue;
@@ -10294,6 +10472,15 @@ async function getHistoryOverview() {
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+  try { ensureWakeRecovery(); }
+  catch (error) {
+    console.error('[wake] Recovery will retry:', error);
+    if (url.pathname.startsWith('/api/extension/') || url.pathname.startsWith('/api/fcac/')
+      || url.pathname === '/api/external-media/replies') {
+      sendJson(response, 503, { error: 'Capture recovery is in progress.' });
+      return;
+    }
+  }
   response.setHeader('X-Content-Type-Options', 'nosniff');
   response.__acceptsGzip = requestAcceptsGzip(request.headers['accept-encoding']);
 
@@ -10366,7 +10553,7 @@ const server = createServer(async (request, response) => {
         && parsedOrigin.host === url.host;
     } catch {}
   }
-  const extensionOnlyRoute = ['/api/extension/metadata-capture-jobs', '/api/extension/video-metadata', '/api/extension/metadata-capture-result', '/api/extension/diagnostics', '/api/extension/acquisition-event'].includes(url.pathname);
+  const extensionOnlyRoute = ['/api/extension/metadata-capture-jobs', '/api/extension/fcac-state', '/api/extension/video-metadata', '/api/extension/metadata-capture-result', '/api/extension/diagnostics', '/api/extension/acquisition-event'].includes(url.pathname);
   if (extensionOrigin && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/external-media/replies' || url.pathname === '/api/x-trending-topics/sync' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || url.pathname === '/api/torrents/filelist/session' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname))) {
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
@@ -10376,6 +10563,72 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === 'OPTIONS' && (extensionOnlyRoute || url.pathname === '/api/sync' || url.pathname === '/api/search-sync' || url.pathname === '/api/channel-sync' || url.pathname === '/api/external-media' || url.pathname === '/api/external-media/replies' || url.pathname === '/api/x-trending-topics/sync' || url.pathname === '/api/mode' || url.pathname === '/api/auto-delete' || url.pathname === '/api/torrents/filelist/session' || /^\/api\/(?:search-sessions\/[a-f0-9-]{36}|channel-captures\/(?:[a-f0-9-]{36}(?:\/status)?|batch))$/i.test(url.pathname)) && extensionOrigin) {
     response.writeHead(204).end();
+    return;
+  }
+
+  if (request.method === 'GET' && url.pathname === '/api/extension/fcac-state' && localExtensionRequest) {
+    const captureId = url.searchParams.get('captureId');
+    const captureActive = captureId ? Boolean(database.prepare(`SELECT 1 FROM browser_metadata_capture_queue
+      WHERE capture_id=? AND status='capturing'`).get(captureId)) : undefined;
+    sendJson(response, 200, { active: fcac.active() && reportedNetworkMode() === 'online' && connectivityStatus.available !== false, captureActive });
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/api/fcac/requests' && localAppOriginRequest) {
+    try {
+      ensureWakeRecovery();
+      const body = await readBody(request, 8_000);
+      const mode = body.mode;
+      const owner = String(body.owner || '');
+      const ids = [...new Set(Array.isArray(body.ids) ? body.ids.map(String) : [])];
+      const objectives = [...new Set(Array.isArray(body.objectives) ? body.objectives : [])];
+      if (!['active', 'passive'].includes(mode) || !/^[a-f0-9-]{36}$/i.test(owner)
+        || ids.length > (mode === 'active' ? 1 : 3) || ids.some(id => !/^[A-Za-z0-9_-]{11}$/.test(id))
+        || !objectives.length || objectives.some(item => !['metadata', 'comments'].includes(item))) {
+        sendJson(response, 400, { error: 'Invalid FCAC request.' }); return;
+      }
+      if (mode === 'passive') {
+        if (!Number.isSafeInteger(body.revision) || body.revision < 1) {
+          sendJson(response, 400, { error: 'Invalid FCAC window revision.' }); return;
+        }
+        if (!fcac.replacePassiveWindow(owner, ids, body.revision)) {
+          sendJson(response, 200, { requests: [], stale: true }); return;
+        }
+      }
+      if (reportedNetworkMode() !== 'online' || connectivityStatus.available === false) {
+        sendJson(response, 409, { error: 'Switch YourTube Online to acquire metadata.' }); return;
+      }
+      const requests = [];
+      for (const id of ids) {
+        const video = database.prepare('SELECT title, channel, duration, published_at AS publishedAt FROM videos WHERE video_id=?').get(id);
+        if (!video) continue;
+        const provider = videoSourceProvider(id);
+        if (!['youtube', 'x'].includes(provider)) continue;
+        const cached = getComments(id);
+        const hasComments = Array.isArray(cached?.comments) && cached.comments.length > (provider === 'x' ? 1 : 0);
+        const missingMetadata = fcacMetadataMissing(video, id, provider);
+        let xCommentCaptureScheduled = false;
+        const orderedObjectives = provider === 'x' && objectives.includes('comments')
+          ? ['comments', ...objectives.filter(item => item !== 'comments')] : objectives;
+        for (const objective of orderedObjectives) {
+          if (objective === 'metadata' && !missingMetadata) continue;
+          if (objective === 'comments' && mode === 'passive' && (hasComments || cached?.message?.includes('comments are disabled'))) continue;
+          if (objective === 'comments' && mode === 'active' && (provider === 'x'
+            ? hasCompleteXReplySnapshot(id) : cached?.status === 'ready' && String(cached.message).startsWith(commentSnapshotVersion))) continue;
+          // One X page supplies both its post metadata and its replies.
+          if (provider === 'x' && objective === 'metadata' && xCommentCaptureScheduled) continue;
+          const result = fcac.enqueue(id, objective, mode, { owner,
+            scope: objective === 'metadata' || mode === 'passive' ? 'preview' : 'full' });
+          if (provider === 'x' && objective === 'comments' && ['queued', 'running'].includes(result.status)) {
+            xCommentCaptureScheduled = true;
+          }
+          requests.push({ videoId: id, objective, ...result });
+        }
+      }
+      sendJson(response, 202, { requests });
+      pumpFcac();
+    } catch (error) {
+      sendJson(response, 400, { error: error.message || 'FCAC request could not be queued.' });
+    }
     return;
   }
 
@@ -12737,13 +12990,25 @@ const server = createServer(async (request, response) => {
       });
     }
     const retryBefore = new Date(Date.now() - 5 * 60_000).toISOString();
-    const job = database.prepare(`SELECT v.video_id AS videoId, v.url, v.title, v.duration, l.updated_at AS queuedAt
+    // The extension's reserved slot may only claim interactive work. Ordinary
+    // slots continue serving the normal queue while FCAC is active.
+    const interactiveCapturePending = url.searchParams.get('interactiveOnly') === '1';
+    const priorityTime = Date.now();
+    const interactiveCandidate = videoColumn => interactiveCapturePending ? `AND EXISTS (
+      SELECT 1 FROM fcac_requests r WHERE r.video_id=${videoColumn} AND r.status='running'
+      AND (r.mode='active' OR EXISTS (SELECT 1 FROM fcac_requests a WHERE a.video_id=r.video_id
+        AND a.mode='active' AND a.status='queued' AND a.due_at<=${priorityTime} AND a.expires_at>${priorityTime})))` : '';
+    const youtubeJobs = database.prepare(`SELECT v.video_id AS videoId, v.url, v.title, v.duration, l.updated_at AS queuedAt
       FROM video_duration_lookups l JOIN videos v ON v.video_id = l.video_id
       WHERE l.extension_attempts < 3 AND (l.status = 'extension' OR (l.status = 'extension-retry' AND l.updated_at <= ?))
+        ${interactiveCandidate('v.video_id')}
         AND NOT EXISTS (SELECT 1 FROM video_source_availability a WHERE a.video_id = l.video_id AND
           (a.status = 'removed' OR a.status IN ('private', 'unavailable') AND
             (a.browser_status = 'blocked' OR a.browser_attempts >= 1 AND a.browser_status <> 'accessible')))
-      ORDER BY CASE l.status WHEN 'extension' THEN 0 ELSE 1 END, l.updated_at ASC LIMIT 1`).get(retryBefore);
+      ORDER BY CASE WHEN EXISTS (SELECT 1 FROM fcac_requests f WHERE f.video_id=v.video_id AND f.status='running' AND f.mode='active') THEN 0
+        WHEN EXISTS (SELECT 1 FROM fcac_requests f WHERE f.video_id=v.video_id AND f.status='running') THEN 1 ELSE 2 END,
+        CASE l.status WHEN 'extension' THEN 0 ELSE 1 END, l.updated_at ASC LIMIT 100`).all(retryBefore);
+    const job = youtubeJobs[0] || null;
     const adapterCondition = browserMetadataAdapterPairs.map(() => '(q.provider = ? AND q.objective = ?)').join(' OR ');
     const adapterParams = browserMetadataAdapterPairs.flatMap(({ provider, objective }) => [provider, objective]);
     const externalJobs = adapterCondition ? database.prepare(`SELECT q.video_id AS videoId, q.provider, q.objective,
@@ -12753,10 +13018,15 @@ const server = createServer(async (request, response) => {
       JOIN external_media_sources x ON x.video_id = q.video_id AND x.provider = q.provider
       WHERE (${adapterCondition})
         AND (q.status = 'queued' OR (q.status = 'retry' AND (q.next_attempt_at = '' OR q.next_attempt_at <= ?)))
-      ORDER BY CASE q.status WHEN 'queued' THEN 0 ELSE 1 END, q.created_at ASC LIMIT 100`)
+        ${interactiveCandidate('q.video_id')}
+      ORDER BY CASE WHEN EXISTS (SELECT 1 FROM fcac_requests f WHERE f.video_id=q.video_id AND f.status='running' AND f.mode='active') THEN 0
+        WHEN EXISTS (SELECT 1 FROM fcac_requests f WHERE f.video_id=q.video_id AND f.status='running') THEN 1 ELSE 2 END,
+        CASE q.status WHEN 'queued' THEN 0 ELSE 1 END, q.created_at ASC LIMIT 100`)
       .all(...adapterParams, now) : [];
     let externalJob = null;
     for (const candidate of externalJobs) {
+      const priority = fcac.browserPriority(candidate.videoId);
+      if (interactiveCapturePending && priority?.mode !== 'active') continue;
       const adapter = browserMetadataAdapters[candidate.provider]?.[candidate.objective];
       const lastXSnapshot = candidate.provider === 'x' && candidate.objective === 'replies'
         ? database.prepare(`SELECT last_scraped_at AS scrapedAt FROM media_comment_feeds
@@ -12779,7 +13049,10 @@ const server = createServer(async (request, response) => {
       externalJob = candidate;
       break;
     }
-    if (externalJob && (!job || externalJob.queuedAt <= job.queuedAt)) {
+    const externalPriority = externalJob && fcac.browserPriority(externalJob.videoId);
+    const youtubePriority = job && fcac.browserPriority(job.videoId);
+    if (externalJob && youtubePriority?.mode !== 'active'
+      && (externalPriority?.mode === 'active' || !youtubePriority && (externalPriority || !job || externalJob.queuedAt <= job.queuedAt))) {
       const captureId = randomUUID();
       const claimedAt = new Date().toISOString();
       const claimed = database.prepare(`UPDATE browser_metadata_capture_queue SET capture_id = ?, status = 'capturing',
@@ -12792,11 +13065,19 @@ const server = createServer(async (request, response) => {
           outcome: 'capturing', reasonCode: `${externalJob.provider}-${externalJob.objective}`,
           sourceComponent: `metadata-adapter.${externalJob.provider}`,
           ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId } });
-        sendJson(response, 200, { job: { ...externalJob, captureId }, mode: reportedNetworkMode() });
+        const progress = database.prepare("SELECT completed_branches AS branches FROM browser_metadata_capture_queue WHERE capture_id=?").get(captureId);
+        const prior = database.prepare("SELECT comments_json AS comments FROM media_comment_feeds WHERE video_id=? AND provider='x' AND status='partial'")
+          .get(externalJob.videoId);
+        const parseList = value => { try { const list = JSON.parse(value || '[]'); return Array.isArray(list) ? list : []; } catch { return []; } };
+        sendJson(response, 200, { job: { ...externalJob, captureId,
+          completedBranches: parseList(progress?.branches).filter(id => /^\d{1,40}$/.test(String(id))).slice(0, 1000),
+          priorCommentIds: parseList(prior?.comments).map(comment => String(comment?.id || '')).filter(Boolean).slice(0, 1000),
+          fcacMode: externalPriority?.mode,
+          fcacScope: externalPriority?.scope }, mode: reportedNetworkMode() });
         return;
       }
     }
-    if (!job) {
+    if (!job || (interactiveCapturePending && youtubePriority?.mode !== 'active')) {
       sendJson(response, 200, { job: null, mode: reportedNetworkMode() });
       return;
     }
@@ -12804,12 +13085,13 @@ const server = createServer(async (request, response) => {
     const missing = isDownloaded ? downloadedMetadataGaps(job.videoId) : [];
     const fields = [];
     if (!String(job.duration || '').trim() || /^(LIVE|UPCOMING)$/i.test(String(job.duration || '').trim())) fields.push('duration');
-    if (missing.includes('channel name')) fields.push('channel');
+    const channel = database.prepare('SELECT channel FROM videos WHERE video_id=?').get(job.videoId)?.channel;
+    if (missing.includes('channel name') || !channel) fields.push('channel');
     if (!fields.length) fields.push('duration');
     database.prepare("UPDATE video_duration_lookups SET status = 'capturing', extension_attempts = extension_attempts + 1, message = 'The extension is opening this video in the signed-in YouTube browser to read its rendered metadata.', updated_at = ? WHERE video_id = ? AND status IN ('extension', 'extension-retry')")
       .run(now, job.videoId);
     if (['private', 'unavailable'].includes(youtubeSourceAvailability(job.videoId)?.status)) reserveYouTubeBrowserProbe(job.videoId);
-    sendJson(response, 200, { job: { ...job, fields }, mode: reportedNetworkMode() });
+    sendJson(response, 200, { job: { ...job, fields, fcacMode: youtubePriority?.mode }, mode: reportedNetworkMode() });
     return;
   }
 
@@ -13588,18 +13870,15 @@ const server = createServer(async (request, response) => {
     if (!database.prepare('SELECT video_id FROM videos WHERE video_id = ?').get(id)) {
       sendJson(response, 404, { error: 'Video is not in the local feed.' }); return;
     }
-    if (videoSourceProvider(id) !== 'x') {
-      sendJson(response, 400, { error: 'Manual comment capture is available for X posts.' }); return;
+    if (!['x', 'youtube'].includes(videoSourceProvider(id))) {
+      sendJson(response, 400, { error: 'This source does not support comment capture.' }); return;
     }
     if (reportedNetworkMode() !== 'online' || connectivityStatus.available === false) {
-      sendJson(response, 409, { error: 'Switch YourTube Online to fetch X comments.' }); return;
+      sendJson(response, 409, { error: 'Switch YourTube Online to fetch comments.' }); return;
     }
-    const existing = database.prepare(`SELECT status FROM browser_metadata_capture_queue
-      WHERE video_id = ? AND provider = 'x' AND objective = 'replies'`).get(id);
-    const result = existing && ['queued', 'capturing'].includes(existing.status)
-      ? { queued: true, status: existing.status }
-      : queueBrowserMetadataCapture(id, 'x', 'replies', { force: true, reason: 'User requested a fresh X comments snapshot.' });
-    sendJson(response, result.queued ? 202 : 409, result.queued ? result : { ...result, error: 'The X source is unavailable.' });
+    const result = fcac.enqueue(id, 'comments', 'active');
+    sendJson(response, 202, { queued: true, ...result });
+    pumpFcac();
     return;
   }
   const commentsMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})\/comments$/.exec(url.pathname);
@@ -13607,6 +13886,11 @@ const server = createServer(async (request, response) => {
     const id = commentsMatch[1];
     const video = database.prepare('SELECT video_id FROM videos WHERE video_id = ?').get(id);
     if (!video) { sendJson(response, 404, { error: 'Video is not in the local feed.' }); return; }
+    if (fcac.pending(id, 'comments') && reportedNetworkMode() === 'online' && connectivityStatus.available !== false) {
+      sendJson(response, 200, { ...(getComments(id) || { comments: [] }), status: 'loading',
+        provider: videoSourceProvider(id), captureStatus: 'queued', message: 'Comments are queued through FCAC.' });
+      return;
+    }
     if (videoSourceProvider(id) === 'torrent') {
       const current = getComments(id);
       const tvmaze = getTorrentTvmazeMetadata(id);
@@ -13622,10 +13906,13 @@ const server = createServer(async (request, response) => {
         const refresh = oldPartial && oldPartial.parserVersion !== xReplyReaderVersion
           && !['queued', 'capturing'].includes(oldPartial.queueStatus) && !xReplyReaderRefreshRequested.has(id);
         if (refresh) xReplyReaderRefreshRequested.add(id);
-        queueBrowserMetadataCapture(id, 'x', 'replies', { force: Boolean(refresh),
+        if (!oldPartial || refresh) queueBrowserMetadataCapture(id, 'x', 'replies', { force: Boolean(refresh),
           reason: refresh ? 'Refreshing the thread with the updated X reader.' : '' });
       }
-      sendJson(response, 200, getComments(id));
+      const current = getComments(id);
+      const result = fcac.result(id, 'comments');
+      sendJson(response, 200, result?.mode === 'active' && result.status === 'failed'
+        ? { ...current, status: 'unavailable', captureStatus: 'failed', message: result.message } : current);
       return;
     }
     if (!isYouTubeMediaSource(id)) { sendJson(response, 200, unavailableCommentsForSource(id)); return; }
@@ -13645,7 +13932,10 @@ const server = createServer(async (request, response) => {
         beginComments(id, { preserveExisting: true, refreshThreadStructure: true });
       }
       if (!sourceUnavailable && !cached.channel && networkMode !== 'offline') beginChannelLookup(id);
-      sendJson(response, 200, localizeUnavailableSourceComments(id, getComments(id) || cached));
+      const result = fcac.result(id, 'comments');
+      const current = localizeUnavailableSourceComments(id, getComments(id) || cached);
+      sendJson(response, 200, result?.mode === 'active' && result.status === 'failed'
+        ? { ...current, captureStatus: 'failed', message: result.message } : current);
       return;
     }
     beginComments(id);
@@ -15821,8 +16111,24 @@ const server = createServer(async (request, response) => {
       }
       const rootReplyCount = Number(safeComments.find(comment => comment.id === parsed.sourceId)?.replyCount) || 0;
       const rootHasKnownNoReplies = body.comments?.find?.(comment => String(comment?.id || '') === parsed.sourceId)?.replyCountKnownZero === true;
+      if (body.preview === true && assignedJob && fcac.browserPriority(source.id) && (safeComments.length > 1 || rootHasKnownNoReplies)) {
+        const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments.slice(0, FCAC_PREVIEW_LIMIT), {
+          complete: false, message: 'A preview of the X conversation was saved.'
+        });
+        const queue = finishBrowserMetadataCapture(captureId, { preview: true,
+          message: 'FCAC preview saved.', reasonCode: 'x-replies-preview' });
+        sendJson(response, 200, { ok: true, captured: true, preview: true, ...saved, queue });
+        return;
+      }
+      let priorIds = [];
+      if (assignedJob) {
+        const prior = database.prepare("SELECT comments_json AS comments FROM media_comment_feeds WHERE video_id=? AND provider='x' AND status='partial'")
+          .get(source.id);
+        try { priorIds = JSON.parse(prior?.comments || '[]').map(comment => String(comment?.id || '')).filter(Boolean); } catch {}
+      }
+      const observedCount = new Set([...priorIds, ...safeComments.map(comment => comment.id)]).size;
       const complete = body.readerVersion === xReplyReaderVersion && (rootHasKnownNoReplies
-        || (body.complete === true && (!rootReplyCount || safeComments.length - 1 >= Math.min(commentSnapshotLimit - 1, rootReplyCount))));
+        || (body.complete === true && (!rootReplyCount || observedCount - 1 >= Math.min(commentSnapshotLimit - 1, rootReplyCount))));
       const partialOnlyRoot = safeComments.length === 1 && !rootHasKnownNoReplies;
       if (!complete || partialOnlyRoot) {
         const message = partialOnlyRoot
@@ -15832,6 +16138,11 @@ const server = createServer(async (request, response) => {
           : `X replies are still loading. YourTube saved ${safeComments.length - 1} replies so far and will retry for the rest.`;
         const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: false, message });
         if (assignedJob) {
+          const known = new Set([...priorIds, ...safeComments.map(comment => comment.id)]);
+          const branches = [...new Set((Array.isArray(body.completedBranches) ? body.completedBranches : [])
+            .map(String).filter(id => /^\d{1,40}$/.test(id) && known.has(id)))].slice(0, 1000);
+          database.prepare("UPDATE browser_metadata_capture_queue SET completed_branches=? WHERE capture_id=? AND status='capturing'")
+            .run(JSON.stringify(branches), captureId);
           const retry = finishBrowserMetadataCapture(captureId, {
             failed: true, message, reasonCode: 'x-replies-partial-snapshot'
           });
@@ -15846,6 +16157,7 @@ const server = createServer(async (request, response) => {
         return;
       }
       const saved = saveXReplySnapshot(source.id, parsed.sourceId, parsed.sourceUrl, safeComments, { complete: true });
+      if (assignedJob) database.prepare("UPDATE browser_metadata_capture_queue SET completed_branches='[]' WHERE capture_id=?").run(captureId);
       const queue = assignedJob ? finishBrowserMetadataCapture(captureId, {
         failed: false, message: `Captured ${saved.count} X posts in the thread.`, reasonCode: 'x-replies-captured'
       }) : null;
@@ -16330,6 +16642,33 @@ const connectivityMonitorTimer = setInterval(() => { monitorInternetConnectivity
 connectivityMonitorTimer.unref();
 const backgroundDurationLookupTimer = setInterval(() => scheduleBackgroundDurationLookup(), 30_000);
 backgroundDurationLookupTimer.unref();
+const detectWakeGap = createWakeGapDetector();
+let pendingWakeRecovery = null;
+function recoverAfterWake(gap) {
+  // Recovery runs before new claims, including requests arriving immediately
+  // after wake. A claim or promotion can occur between the last tick and sleep.
+  const recovered = fcac.recoverInterrupted(gap.before, { observedAt: gap.now, allRunning: true });
+  const captures = recoverBrowserCaptures(database, { before: gap.now, now: Date.now() });
+  for (const [mode, slot] of fcacSlots) {
+    slot.controller.abort();
+    fcacSlots.delete(mode);
+  }
+  console.info(`[wake] Reconciled ${recovered} FCAC requests and ${captures} browser captures after a ${Math.round(gap.gapMs / 1000)}s timer gap.`);
+}
+function ensureWakeRecovery() {
+  const gap = detectWakeGap();
+  if (gap) pendingWakeRecovery = pendingWakeRecovery
+    ? { before: Math.min(pendingWakeRecovery.before, gap.before), now: gap.now,
+      gapMs: gap.now - Math.min(pendingWakeRecovery.before, gap.before) } : gap;
+  if (pendingWakeRecovery) {
+    recoverAfterWake(pendingWakeRecovery);
+    pendingWakeRecovery = null;
+  }
+}
+const fcacTimer = setInterval(() => {
+  try { pumpFcac(); } catch (error) { console.error('[fcac]', error); }
+}, 1000);
+fcacTimer.unref();
 const staleCaptureTimer = setInterval(() => {
   try { finalizeStalledCaptures(); }
   catch (error) { console.error('Stale capture finalization:', error); }

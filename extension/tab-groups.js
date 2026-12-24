@@ -2,6 +2,7 @@
 const YOURTUBE_TAB_GROUPS_KEY = 'yourtubeOwnedTabGroups';
 const YOURTUBE_TAB_GROUP_STYLES = {
   acquisition: { title: 'YourTube · Acquisition', color: 'blue', collapsed: true },
+  interactive: { title: 'YourTube · FCAC', color: 'purple', collapsed: false },
   connection: { title: 'YourTube · Connections', color: 'yellow', collapsed: false },
   viewing: { title: 'YourTube · Viewing', color: 'green', collapsed: false }
 };

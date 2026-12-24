@@ -52,3 +52,12 @@ test('recreates a closed group and tolerates grouping failures', async () => {
   const tab = await browser.create({});
   assert.equal(tab.id, 3);
 });
+
+test('interactive captures have their own visible group', async () => {
+  const browser = makeBrowser();
+  await Promise.all([browser.create({}, 'interactive'), browser.create({}, 'interactive'), browser.create({})]);
+  assert.equal(browser.groups.size, 2);
+  assert.equal(browser.groups.get(10).title, 'YourTube · FCAC');
+  assert.equal(browser.groups.get(10).color, 'purple');
+  assert.equal(browser.groups.get(10).collapsed, false);
+});
