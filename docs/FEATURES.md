@@ -16,6 +16,7 @@ This inventory reflects the source currently in this project. Feature proposals 
 - Mix cards retain the playable seed video as a normal video card, while the associated YouTube Mix playlist ID is stored separately. A Mix badge uses that captured identity; playlist handling does not depend on guessing from a `Mix -` title prefix.
 - Shorts retain a `short` content kind, appear in the exact homepage shelf where YouTube placed them, and have a working Shorts navigation view. They use the same local video card actions and playback route as other videos. The player keeps a rolling 10-slot vertical window around the active Short and preloads nearby local files so adjacent navigation can reuse already-created media elements.
 - Live Shorts form an ordered playlist for the current browser-tab session. It starts from the currently eligible, unplayed Live stubs; viewing a Short does not remove it, so Up/Down can revisit it. Newly captured eligible Shorts join the end of the active list, and refreshing the page restores its IDs and order. Switching to Local clears the Live list; switching back to Live creates a fresh list. Local Shorts remain downloaded-only, and the Unseen action continues to skip viewed items.
+- The YouTube and X buttons below Shorts independently include or exclude those platforms from both Local and Live playlists. The selection is saved in the browser and shared across tabs. Other providers remain included.
 - **For you** excludes downloaded files. Its Most recent/Older chips use the two-day boundary; with no chip selected, the current default ordering is retained. Each card can show its exact source and a rounded “pulled … ago” time.
 - The sidebar includes subscriptions (the first seven, then Show more), local navigation, and library statistics including local file count, media bytes, tracked view starts, extension stubs, the extension duration-capture baseline, and estimated ad breaks avoided.
 - Refreshing the YourTube homepage does not replace accumulated stubs with only the latest extension batch. Downloaded media remains in its own section and is excluded from homepage recommendation shelves.
@@ -33,6 +34,17 @@ Feed-section identification depends on YouTube's rendered markup. Topic assignme
 - YouTube and Yahoo discovery capture rendered homepage/catalog stubs on their configured intervals. X discovery refreshes the rendered trend list hourly, follows each native trend-search route, and attempts to capture up to five video posts per topic. Current topics appear as homepage chips and historical topic provenance remains on saved stubs. Discovery saves stubs and provenance without automatically downloading media.
 - A scheduler run gets a UUID, and each individual source capture gets a separate acquisition UUID. The IDs appear in extension diagnostics and are written to the append-only `system_action_ledger`; `/api/system-ledger?entityId=<uuid>` retrieves a run or acquisition history. Client event UUID receipts make queued ledger delivery safe to retry when the local server is temporarily unreachable.
 - On worker/browser restart, the reconciler identifies expired running leases, records the interrupted acquisition, and schedules recovery. Acquisition pauses while YourTube is offline. Temporary source tabs are closed after each capture.
+- After a long system sleep or event-loop pause, interrupted browser captures and FCAC leases are reconciled. Local extension requests have bounded timeouts so a disconnected server cannot hold the sync worker indefinitely.
+
+## First-Class Acquisition Channel
+
+- FCAC gives explicit requests such as **Fetch now** a dedicated interactive slot. Opening a video also requests missing metadata through this slot.
+- Shorts maintain a small speculative window covering the current item and the next two items in the actual playlist. FCAC checks saved metadata and comments first, then requests missing metadata or a preview of up to 30 comments. Opening a conversation promotes missing or partial comments toward the full 1,000-comment target. FCAC previews do not independently trigger full background expansion.
+- Explicit requests promote queued previews to full captures. Requests and retries are stored in SQLite and recover after a restart. Changing the playlist window cancels queued speculative work outside that window.
+- Interactive captures use a reserved browser slot and the **YourTube · FCAC** tab group. Normal acquisition continues while interactive work runs.
+- Each FCAC worker has a bounded lease. Expired work releases its slot, and late results cannot complete the expired request. X retries respect the provider’s retry window and reuse saved replies and completed branches.
+- Worker starts, finishes and expired leases are recorded in the system action ledger for inspection. Completed X branches are forwarded with reply snapshots, including when delivery is queued for retry.
+- FCAC requires Online mode for new requests. Provider limitations can still prevent capture, and retries are bounded.
 
 ## External X acquisition
 
