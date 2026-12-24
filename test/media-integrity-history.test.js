@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { ensureCoreDatabaseSchema } from '../lib/database/schema.js';
 import { listRecentAcquisitions, listAvailableRecentAcquisitions } from '../lib/database/repositories/download-library.js';
 import { ensureMediaIntegrityHistorySchema, getMediaFingerprint, rememberMediaFingerprint,
-  assertMediaFingerprint, migrateMediaIntegrityHistory, torrentFileFingerprint } from '../lib/media-integrity-history.js';
+  assertMediaFingerprint, migrateMediaIntegrityHistory, torrentFileFingerprint, isVerifiedMediaRepresentation,
+  rememberVerifiedRepresentation } from '../lib/media-integrity-history.js';
 
 const first = '2026-01-02T03:04:05.000Z';
 const later = '2026-12-02T03:04:05.000Z';
@@ -26,6 +27,35 @@ test('moves and redownloads retain the first check and reject different bytes', 
     assert.equal(rememberMediaFingerprint(db, 'video', { checkedAt: later, sha256: hash }), first);
     assert.throws(() => rememberMediaFingerprint(db, 'video', { checkedAt: later, sha256: other }), /fingerprint/);
     assert.equal(getMediaFingerprint(db, 'video').sha256, hash);
+  } finally { db.close(); }
+});
+
+test('a remux can match verified streams without replacing the first file checksum', () => {
+  const db = fixture();
+  try {
+    rememberVerifiedRepresentation(db, 'video', { checkedAt: first, sha256: hash, streamFingerprint: 'streams-1' });
+    assert.equal(rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: other, streamFingerprint: 'streams-1' }), 'stream-match');
+    assert.equal(getMediaFingerprint(db, 'video').sha256, hash);
+    assert.equal(getMediaFingerprint(db, 'video').firstCheckedAt, first);
+    assert.equal(isVerifiedMediaRepresentation(db, 'video', other), true);
+    assert.throws(() => rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: 'c'.repeat(64),
+      streamFingerprint: 'different', freshSource: true }), /paused for review/);
+  } finally { db.close(); }
+});
+
+test('legacy source redownload is recorded separately and cannot bless arbitrary local changes', () => {
+  const db = fixture();
+  try {
+    rememberMediaFingerprint(db, 'video', { checkedAt: first, sha256: hash });
+    assert.throws(() => rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: other, streamFingerprint: 'streams-2' }), /fingerprint|representation/);
+    assert.equal(rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: other,
+      streamFingerprint: 'streams-2', freshSource: true }), 'source-redownload-unmatched');
+    assert.equal(getMediaFingerprint(db, 'video').sha256, hash);
+    assert.equal(getMediaFingerprint(db, 'video').firstCheckedAt, first);
+    assert.equal(rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: 'c'.repeat(64),
+      streamFingerprint: 'streams-2' }), 'source-redownload-stream-match');
+    assert.throws(() => rememberVerifiedRepresentation(db, 'video', { checkedAt: later, sha256: 'd'.repeat(64),
+      streamFingerprint: 'different', freshSource: true }), /paused for review/);
   } finally { db.close(); }
 });
 

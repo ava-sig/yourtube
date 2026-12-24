@@ -153,4 +153,6 @@ This inventory describes the current source tree. Consult Git history for the se
 
 The first successful integrity check establishes the time added. Storage moves and later downloads retain that time, while separate acquisition events record subsequent downloads. Previously verified fingerprints are used to check replacement copies.
 
+WebM checks also record a packet fingerprint when FFmpeg is available. Remuxed copies with matching streams can be recorded as separate file representations while retaining the original SHA-256. For legacy entries without a stream fingerprint, a successfully completed and fully checked source redownload can establish a separate representation with unconfirmed equivalence to the original. Unexpected local changes remain subject to verification, and conflicting representations pause automatic retries for review. New downloads become playable after their integrity check completes.
+
 Background activity notices link to relevant media and report acquisition work. Connection notices pair offline and restored states. Unavailable Shorts can be deferred from the current session and remain eligible for a later session.

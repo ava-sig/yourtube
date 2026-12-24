@@ -26,7 +26,9 @@ import { parseBencode, torrentFileList } from './lib/torrent-manifest.js';
 import { ensureCoreDatabaseSchema } from './lib/database/schema.js';
 import { createFcacQueue, FCAC_PREVIEW_LIMIT } from './lib/fcac.js';
 import { createWakeGapDetector, recoverBrowserCaptures } from './lib/wake-recovery.js';
-import { getMediaFingerprint, migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint } from './lib/media-integrity-history.js';
+import { ensureMediaIntegrityHistorySchema, getMediaFingerprint, isVerifiedMediaRepresentation, rememberVerifiedRepresentation,
+  migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint } from './lib/media-integrity-history.js';
+import { fingerprintMediaStreams } from './lib/media-stream-fingerprint.js';
 import { mediaFileBytes } from './lib/media-file-size.js';
 import { openDatabase } from './lib/database/connection.js';
 import { listHomeFeedVideosWithAvailability } from './lib/database/repositories/home-feed.js';
@@ -224,6 +226,7 @@ const favicon = await readFile(path.join(root, 'public', 'favicon.ico'));
 const vueRuntime = await readFile(path.join(root, 'public', 'vendor', 'vue.global.prod.js'));
 const imagePlaceholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
 const database = openDatabase(databasePath);
+ensureMediaIntegrityHistorySchema(database);
 const historyPageCache = createHistoryPageCache(database);
 const port = Number(process.env.PORT || 4173);
 const hostArgument = process.argv.slice(2).find(argument => argument.startsWith('--host='))?.slice('--host='.length);
@@ -460,6 +463,8 @@ function storageFileIdentity(category, filePath) {
 
 function trustedStorageChecksum(category, filePath, identity) {
   if (category === 'media' && identity.videoId) {
+    const active = database.prepare('SELECT integrity_checksum AS checksum FROM downloads WHERE video_id = ?').get(identity.videoId)?.checksum;
+    if (isVerifiedMediaRepresentation(database, identity.videoId, active)) return active;
     const original = getMediaFingerprint(database, identity.videoId)?.sha256;
     if (original) return original;
     const row = database.prepare(`SELECT integrity_checksum AS checksum, integrity_status AS status
@@ -476,7 +481,7 @@ function trustedStorageChecksum(category, filePath, identity) {
 }
 
 async function updateMovedMediaIdentity(id, destinationPath, checksum) {
-  if (!id || !checksum || getMediaFingerprint(database, id)?.sha256 !== checksum) return;
+  if (!id || !isVerifiedMediaRepresentation(database, id, checksum)) return;
   const file = await stat(destinationPath);
   database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?,
     integrity_file_mtime_ms = ?, integrity_file_identity = ? WHERE video_id = ?
@@ -1975,12 +1980,11 @@ function getStoredMediaExtension(id) {
   return storedPath ? path.extname(storedPath).slice(1).toLowerCase() : '';
 }
 
-async function markCompletedDownloadPlayableDuringIntegrity(id, downloadJob) {
+async function markDownloadAwaitingIntegrity(id, downloadJob) {
   const filePath = getStoredMediaPath(id);
   if (!filePath) throw new Error('No complete local media file was created.');
   const fileInfo = await stat(filePath);
   if (fileInfo.size <= 0) throw new Error('The completed local media file is empty.');
-  downloadJob.downloadCompleteForPlayback = true;
   downloadJob.stage = 'Download complete · checking integrity';
   saveDownload(id, 'downloading', '', 100, downloadJob.stage);
 }
@@ -2210,7 +2214,7 @@ function hasSavedIntegrityChecksum(id) {
     integrity_file_identity AS fileIdentity
     FROM downloads WHERE video_id = ?`).get(id);
   const originalChecksum = getMediaFingerprint(database, id)?.sha256;
-  if (originalChecksum && integrity?.checksum && originalChecksum !== integrity.checksum) return false;
+  if (originalChecksum && integrity?.checksum && !isVerifiedMediaRepresentation(database, id, integrity.checksum)) return false;
   if (['verified', 'container-checked'].includes(integrity?.status)
     && /^[a-f0-9]{64}$/i.test(String(integrity?.checksum || ''))) {
     if (!integrity.fileIdentity) return true;
@@ -2244,6 +2248,17 @@ function mediaIntegrityFileIdentity(file) {
     Number(file?.mtimeMs || 0).toFixed(3),
     Number(file?.ctimeMs || 0).toFixed(3)
   ]);
+}
+
+function fingerprintLocalMediaStreams(filePath, timeoutMs, downloadJob = null) {
+  if (!ffmpegAvailable) return Promise.resolve('');
+  throwIfIntegrityPaused(downloadJob);
+  return fingerprintMediaStreams(filePath, {
+    command: process.env.FFMPEG_PATH || 'ffmpeg', timeoutMs, spawnProcess: spawnTracked,
+    onStart: child => trackIntegrityProcess(child, downloadJob),
+    onEnd: child => untrackIntegrityProcess(child, downloadJob),
+    isPaused: () => Boolean(downloadJob?.pauseRequested || serverShuttingDown), pauseError: integrityPauseError
+  });
 }
 
 function runFfmpegIntegrityDecode(filePath, timeoutMs, { durationSeconds = 0, onProgress = null, audioOutputPath = '', downloadJob = null } = {}) {
@@ -2494,7 +2509,13 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
       ? previous.checksum === checksum
       : false;
     if (sameSavedContent) {
-      rememberMediaFingerprint(database, id, { checkedAt: previous.checkedAt || new Date().toISOString(), sha256: checksum });
+      const savedStream = database.prepare('SELECT stream_fingerprint FROM media_verified_representations WHERE video_id = ? AND sha256 = ?').get(id, checksum)?.stream_fingerprint;
+      const streamFingerprint = !savedStream && path.extname(filePath).toLowerCase() === '.webm'
+        ? await fingerprintLocalMediaStreams(filePath, 600_000, downloadJob) : '';
+      if (!sameMediaFileVersion(before, await stat(filePath).catch(() => null))) {
+        throw Object.assign(new Error('The local media file changed while its streams were fingerprinted.'), { code: 'MEDIA_CHANGED' });
+      }
+      rememberVerifiedRepresentation(database, id, { checkedAt: previous.checkedAt || new Date().toISOString(), sha256: checksum, streamFingerprint });
       database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?
         WHERE video_id = ?`).run(checksum, afterChecksum.size, afterChecksum.mtimeMs, mediaIntegrityFileIdentity(afterChecksum), id);
       await ensureTranscriptionAudio(id, filePath, checksum,
@@ -2578,7 +2599,16 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
   }
   const checkedAt = new Date().toISOString();
   try {
-    rememberMediaFingerprint(database, id, { checkedAt, sha256: checksum, torrentFingerprint });
+    const streamFingerprint = path.extname(filePath).toLowerCase() === '.webm'
+      ? await fingerprintLocalMediaStreams(filePath, timeoutMs, downloadJob) : '';
+    if (!sameMediaFileVersion(before, await stat(filePath).catch(() => null))) {
+      throw Object.assign(new Error('The local media file changed while its streams were fingerprinted.'), { code: 'MEDIA_CHANGED' });
+    }
+    const relation = rememberVerifiedRepresentation(database, id, { checkedAt, sha256: checksum, torrentFingerprint,
+      streamFingerprint, freshSource: downloadJob?.completedSourceDownload === true });
+    if (relation === 'source-redownload-unmatched') {
+      console.warn(`[integrity] ${id} · saved a fully decoded source redownload as a separate representation; original stream equivalence is unconfirmed.`);
+    }
     database.prepare(`UPDATE downloads SET integrity_status = ?, integrity_checked_at = ?,
       integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?, integrity_checksum = ? WHERE video_id = ?`)
       .run(result.status, checkedAt, after.size, after.mtimeMs, mediaIntegrityFileIdentity(after), checksum, id);
@@ -6580,9 +6610,7 @@ function getDownload(id) {
     externalSource: externalMediaSource(id),
     youtubeCooldownUntil: getEnforcedYoutubeDownloadCooldownUntil(),
     mediaExtension: getStoredMediaExtension(id),
-    playableDuringIntegrity: result.status === 'downloading'
-      && job?.downloadCompleteForPlayback === true
-      && Boolean(getStoredMediaPath(id)),
+    playableDuringIntegrity: false,
     integrityQueued: Boolean(job?.integrityQueued),
     integrityChecking: Boolean(job?.integrityChecking),
     integrityProgress: Number.isFinite(job?.integrityProgress) ? job.integrityProgress : null,
@@ -6761,6 +6789,7 @@ function recordDownloadFailure(id, message) {
 }
 
 async function recordMediaIntegrityFailureOnce(id, error, { paused = false, progress = 0 } = {}) {
+  const pauseForReview = paused || error.representationMismatch === true;
   let quarantined = false;
   const shouldQuarantine = ['MEDIA_INTEGRITY', 'INTEGRITY_TIMEOUT'].includes(error.code);
   if (shouldQuarantine) {
@@ -6776,9 +6805,9 @@ async function recordMediaIntegrityFailureOnce(id, error, { paused = false, prog
     }
   }
   const message = shouldQuarantine
-    ? `The local copy ${error.code === 'INTEGRITY_TIMEOUT' ? 'could not finish its integrity check' : 'failed its integrity check'}${quarantined ? ' and was moved to the YourTube quarantine folder' : ''}. ${error.message} ${paused ? 'It is paused; choose Retry when ready.' : 'YourTube will download a fresh copy.'}`
+    ? `The local copy ${error.code === 'INTEGRITY_TIMEOUT' ? 'could not finish its integrity check' : 'failed its integrity check'}${quarantined ? ' and was moved to the YourTube quarantine folder' : ''}. ${error.message} ${pauseForReview ? 'It is paused; choose Retry when ready.' : 'YourTube will download a fresh copy.'}`
     : error.message || 'The local media could not be checked.';
-  if (paused || error.code === 'INTEGRITY_TOOL_MISSING') {
+  if (pauseForReview || error.code === 'INTEGRITY_TOOL_MISSING') {
     markDownloadPausedByUser(id, progress, message);
   } else {
     saveDownload(id, 'error', message, progress, 'Integrity check failed');
@@ -9694,7 +9723,7 @@ async function beginDownloadAttempt(id, token) {
       database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
       if (getStoredMediaPath(id)) {
         try {
-          await markCompletedDownloadPlayableDuringIntegrity(id, job);
+          await markDownloadAwaitingIntegrity(id, job);
           await verifyLocalMediaIntegrity(id, { downloadJob: job });
           saveDownload(id, 'ready', '', 100, 'Ready to play');
           await markFreshMediaAcquisition(id);
@@ -9723,7 +9752,7 @@ async function beginDownloadAttempt(id, token) {
           const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(id);
           await finishPartialDownload(id, video?.url || '', job);
         }
-        await markCompletedDownloadPlayableDuringIntegrity(id, job);
+        await markDownloadAwaitingIntegrity(id, job);
         await verifyLocalMediaIntegrity(id, { downloadJob: job });
         saveDownload(id, 'ready', '', 100, 'Ready to play');
         await markFreshMediaAcquisition(id);
@@ -9744,7 +9773,7 @@ async function beginDownloadAttempt(id, token) {
     if (job.endRequested) {
       try {
         await finalizePartialWebm(id, { allowLongerAudio: true });
-        await markCompletedDownloadPlayableDuringIntegrity(id, job);
+        await markDownloadAwaitingIntegrity(id, job);
         await verifyLocalMediaIntegrity(id, { downloadJob: job });
         saveDownload(id, 'ready', '', 100, 'Ready to play');
         await markFreshMediaAcquisition(id);
@@ -9808,7 +9837,10 @@ async function beginDownloadAttempt(id, token) {
     }
     try {
       if (!getStoredMediaPath(id)) throw new Error('No complete local media file was created.');
-      await markCompletedDownloadPlayableDuringIntegrity(id, job);
+      // Only a normally completed source download may establish a separate
+      // legacy representation. Imports and partial/live captures cannot.
+      job.completedSourceDownload = code === 0 && !job.isLive;
+      await markDownloadAwaitingIntegrity(id, job);
       await verifyLocalMediaIntegrity(id, { downloadJob: job });
       saveDownload(id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(id);
@@ -9858,9 +9890,7 @@ async function beginDownloadAttempt(id, token) {
 async function serveMedia(request, response, id) {
   if (request.method === 'GET') trackMediaPlaybackRequest(response);
   const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
-  const activeJob = jobs.get(id);
-  const provisionalPlayback = download?.status === 'downloading' && activeJob?.downloadCompleteForPlayback === true;
-  if (download?.status !== 'ready' && !provisionalPlayback) {
+  if (download?.status !== 'ready') {
     response.writeHead(404).end('Media is not ready for playback');
     return;
   }
@@ -10283,7 +10313,7 @@ function resumePendingLiveFinishRecoveries() {
   saveDownload(item.id, 'downloading', '', job.progress, job.stage);
   void finalizePartialWebm(item.id, { allowLongerAudio: true })
     .then(async () => {
-      await markCompletedDownloadPlayableDuringIntegrity(item.id, job);
+      await markDownloadAwaitingIntegrity(item.id, job);
       await verifyLocalMediaIntegrity(item.id, { downloadJob: job });
       saveDownload(item.id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(item.id);
@@ -10349,7 +10379,7 @@ function resumePendingFinishRecoveries() {
   saveDownload(item.id, 'downloading', '', job.progress, job.stage);
   void finishPartialDownload(item.id, item.url, job)
     .then(async () => {
-      await markCompletedDownloadPlayableDuringIntegrity(item.id, job);
+      await markDownloadAwaitingIntegrity(item.id, job);
       await verifyLocalMediaIntegrity(item.id, { downloadJob: job });
       saveDownload(item.id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(item.id);
