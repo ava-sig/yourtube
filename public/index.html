@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/styles/reconcile.css" />
     <link rel="stylesheet" href="/design-system.css" />
     <script src="/sidebar-compact.js"></script>
+    <script src="/shorts-source-filters.js"></script>
     <link rel="stylesheet" href="/sidebar-compact.css" />
     <link rel="stylesheet" href="/styles/mini-player.css" />
     <link rel="stylesheet" href="/notification-center.css" />
@@ -149,10 +150,16 @@
           <button class="sidebar-collapse-toggle" type="button" data-sidebar-toggle aria-label="Collapse sidebar" aria-expanded="true" title="Collapse sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16m7-12-3 4 3 4"/></svg><span>Collapse sidebar</span></button>
           <button class="nav-link" :class="{ selected: currentView === 'home' }" @click="goHome"><span class="nav-icon"><svg class="ui-icon"><use href="#yt-icon-home"></use></svg></span>Home</button>
           <div class="shorts-nav-row" :class="{ selected: currentView === 'shorts' }">
+            <div class="shorts-nav-main">
             <button class="nav-link" :class="{ selected: currentView === 'shorts' }" @click="setCurrentView('shorts')"><span class="nav-icon"><svg class="ui-icon"><use href="#yt-icon-shorts"></use></svg></span>Shorts</button>
             <button class="shorts-source-toggle" type="button" role="switch" :aria-checked="String(networkMode === 'online' && shortsSource === 'live')" :disabled="networkMode !== 'online'" :aria-label="networkMode === 'online' ? `Browse ${shortsSource === 'live' ? 'Live' : 'local'} Shorts. Switch source` : 'Shorts source is local while Offline'" @click.stop="toggleShortsSource">
               <span class="shorts-source-label" :class="{ 'is-active': networkMode !== 'online' || shortsSource === 'local' }">Local</span><span class="shorts-source-switch" aria-hidden="true"></span><span class="shorts-source-label" :class="{ 'is-active': networkMode === 'online' && shortsSource === 'live' }">Live</span>
             </button>
+            </div>
+            <div class="shorts-platform-filters" role="group" aria-label="Shorts platforms">
+              <button type="button" data-shorts-platform="youtube" aria-label="Include YouTube Shorts" aria-pressed="true" title="Include or exclude YouTube Shorts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 8c-.2-1.6-.9-2.7-2.5-3C17.8 4.5 14.5 4.5 12 4.5s-5.8 0-7.5.5C2.9 5.3 2.2 6.4 2 8a31 31 0 0 0 0 8c.2 1.6.9 2.7 2.5 3 1.7.5 5 .5 7.5.5s5.8 0 7.5-.5c1.6-.3 2.3-1.4 2.5-3a31 31 0 0 0 0-8Zm-12 8V8l7 4-7 4Z"/></svg></button>
+              <button type="button" data-shorts-platform="x" aria-label="Include X Shorts" aria-pressed="true" title="Include or exclude X Shorts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.9 2H22l-6.8 7.8L23.2 22h-6.3l-5-7.6L5.3 22H2.1l8.1-9.3L.8 2h6.5l4.6 6.9L18.9 2Zm-1.1 18h1.7L6.3 3.9H4.4L17.8 20Z"/></svg></button>
+            </div>
           </div>
           <button class="nav-link" :class="{ selected: currentView === 'downloaded' }" @click="setCurrentView('downloaded')"><span class="nav-icon"><svg class="ui-icon"><use href="#yt-icon-download"></use></svg></span>Downloaded</button>
           <button class="nav-link" :class="{ selected: currentView === 'home-cinema' }" @click="navigateHomeCinema"><span class="nav-icon"><svg class="ui-icon"><use href="#yt-icon-film"></use></svg></span>Home Cinema</button>

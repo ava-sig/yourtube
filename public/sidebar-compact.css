@@ -76,3 +76,57 @@ html.sidebar-compact :is(.shorts-source-toggle, .watch-shorts-source-toggle) .sh
   html:not(.sidebar-compact) body .watch-app:not(.expanded) [hidden] { display: none; }
   html:not(.sidebar-compact) .watch-shorts-source-toggle .shorts-source-label { display: inline; }
 }
+
+/* The platform controls share the Shorts card in both navigation layouts. */
+div.shorts-nav-row, div.watch-shorts-nav-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 3px;
+}
+.shorts-nav-main { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.shorts-nav-row > .shorts-nav-main > .nav-link,
+.watch-shorts-nav-row > .shorts-nav-main > .watch-nav-link { width: auto; flex: 1 1 auto; min-width: 0; }
+.shorts-platform-filters {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px 5px;
+  border-top: 1px solid #ffffff0d;
+}
+.shorts-platform-filters button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 28px;
+  padding: 5px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #78818b;
+  cursor: pointer;
+  transition: color .16s ease, background .16s ease, border-color .16s ease;
+}
+.shorts-platform-filters button svg { width: 18px; height: 18px; fill: currentColor; }
+.shorts-platform-filters button[aria-pressed="true"] { color: #f0f1f3; background: #ffffff10; border-color: #ffffff16; }
+.shorts-platform-filters button[data-shorts-platform="youtube"][aria-pressed="true"] { color: #ff6268; }
+.shorts-platform-filters button[aria-pressed="false"] { color: #737b85; background: #0e1013; border-color: #ffffff10; }
+.shorts-platform-filters button[aria-pressed="false"]::after {
+  position: absolute;
+  width: 21px;
+  height: 2px;
+  border-radius: 2px;
+  background: #a0a7af;
+  transform: rotate(-42deg);
+  box-shadow: 0 0 0 1px #0e1013;
+  content: '';
+  pointer-events: none;
+}
+.shorts-platform-filters button:hover { background: #ffffff1a; }
+.shorts-platform-filters button:focus-visible { outline: 2px solid #78baff; outline-offset: 2px; }
+html.sidebar-compact .shorts-nav-main { flex-direction: column; }
+html.sidebar-compact .shorts-nav-main > :is(.nav-link, .watch-nav-link) { width: 100%; flex: 0 0 auto; }
+html.sidebar-compact .shorts-platform-filters { flex-direction: column; padding: 3px 0; gap: 2px; }

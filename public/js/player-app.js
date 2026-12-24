@@ -140,6 +140,62 @@ const initialPlayerRouteUrl = (() => {
       const shortsTerminalIds = new Set();
       const shortsDeferredIds = new Set();
       let shortsFeedItems = [];
+      const fcacOwner = globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, character => {
+        const value = Math.floor(Math.random() * 16);
+        return (character === 'x' ? value : (value & 3) | 8).toString(16);
+      });
+      let fcacWindowTimer = 0;
+      let fcacWindowSignature = '';
+      let fcacWindowSentAt = 0;
+      let fcacWindowUsed = false;
+      let fcacWindowRevision = 0;
+      async function requestFcac(mode, ids, objectives, keepalive = false) {
+        try {
+          const response = await fetch('/api/fcac/requests', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, keepalive, signal: AbortSignal.timeout(4000),
+            body: JSON.stringify({ mode, ids, objectives, owner: fcacOwner,
+              ...(mode === 'passive' ? { revision: ++fcacWindowRevision } : {}) })
+          });
+          if (response.ok) {
+            const result = await response.json();
+            if (result.requests?.some(item => ['queued', 'running'].includes(item.status))) {
+              window.postMessage({ type: 'yourtube:poll-metadata-capture' }, location.origin);
+            }
+          }
+          return response.ok;
+        } catch { return false; }
+      }
+      function scheduleFcacWindow() {
+        clearTimeout(fcacWindowTimer);
+        fcacWindowTimer = setTimeout(() => {
+          if (!shortsMode || networkMode !== 'online' || backgroundTrafficPaused() || document.hidden) return;
+          const index = shortsFeedItems.findIndex(item => item.id === videoId);
+          const ids = [...new Set([videoId, ...(index >= 0 ? shortsFeedItems.slice(index + 1, index + 3).map(item => item.id) : [])])]
+            .filter(id => /^[A-Za-z0-9_-]{11}$/.test(id));
+          const signature = ids.join(',');
+          if (signature === fcacWindowSignature && Date.now() - fcacWindowSentAt < 25_000) return;
+          fcacWindowUsed = true;
+          const sending = requestFcac('passive', ids, ['metadata', 'comments']);
+          const revision = fcacWindowRevision;
+          void sending.then(ok => {
+            if (ok && revision === fcacWindowRevision) { fcacWindowSignature = signature; fcacWindowSentAt = Date.now(); }
+          });
+        }, 200);
+      }
+      function releaseFcacWindow() {
+        clearTimeout(fcacWindowTimer);
+        if (!fcacWindowUsed) return;
+        fcacWindowUsed = false;
+        fcacWindowSignature = '';
+        void requestFcac('passive', [], ['metadata', 'comments'], true);
+      }
+      setInterval(scheduleFcacWindow, 30_000);
+      window.addEventListener('pagehide', releaseFcacWindow);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) releaseFcacWindow();
+        else scheduleFcacWindow();
+      });
+      window.addEventListener('pageshow', event => { if (event.persisted) scheduleFcacWindow(); });
       let shortsAllItems = [];
       let shortsFeedHasLoaded = false;
       let shortsFeedLoadFailed = false;
@@ -691,7 +747,8 @@ const initialPlayerRouteUrl = (() => {
           shortsUnseenButton.disabled = true;
           return;
         }
-        const eligibleShorts = shortsAllItems.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id));
+        const eligibleShorts = shortsAllItems.filter(item => window.yourtubeShortsSources?.allows(item) !== false
+          && !item.deferredFromShorts && !shortsDeferredIds.has(item.id));
         const totalShorts = eligibleShorts.length;
         const unplayedShorts = eligibleShorts.filter(isShortUnplayed).length;
         shortsPosition.textContent = `${unplayedShorts.toLocaleString()} / ${totalShorts.toLocaleString()}`;
@@ -1105,6 +1162,61 @@ const initialPlayerRouteUrl = (() => {
         if (track) ensureShortsMediaBufferHost().replaceChildren(track);
         else ensureShortsMediaBufferHost().append(video);
       }
+      function applyShortsPlatformFilter() {
+        const allShorts = shortsAllItems;
+        const selectedShorts = allShorts.filter(item => window.yourtubeShortsSources?.allows(item) !== false);
+        for (const item of allShorts) {
+          if (Number(item.downloaded) === 1) shortsDeferredIds.delete(item.id);
+          else if (item.deferredFromShorts) shortsDeferredIds.add(item.id);
+        }
+        if (networkMode === 'online' && shortsSource === 'live') {
+          void window.yourtubeRetryDeferredShorts?.(selectedShorts);
+          const currentSessionIds = new Set();
+          for (const item of allShorts) {
+            if (!isShortUnplayed(item)) continue;
+            const acquiredAt = Date.parse(item.lastAcquiredAt || item.acquiredAt || '');
+            const downloadedThisSession = Number(item.downloaded) === 1 && Number.isFinite(acquiredAt) && acquiredAt >= shortsLiveSessionStartedAt;
+            if (downloadedThisSession) currentSessionIds.add(item.id);
+          }
+          const sessionIdsChanged = currentSessionIds.size !== shortsLiveSessionIds.size || [...currentSessionIds].some(id => !shortsLiveSessionIds.has(id));
+          shortsLiveSessionIds.clear();
+          currentSessionIds.forEach(id => shortsLiveSessionIds.add(id));
+          window.__yourtubeLiveShortsSessionIds = [...shortsLiveSessionIds];
+          if (sessionIdsChanged) {
+            try { sessionStorage.setItem('yourtube-live-shorts-ids', JSON.stringify([...shortsLiveSessionIds])); } catch {}
+            window.dispatchEvent(new CustomEvent('yourtube-shorts-live-session-update', { detail: { ids: [...shortsLiveSessionIds] } }));
+          }
+          const candidates = allShorts.filter(isLiveShortPlaylistCandidate).sort((a, b) => {
+            const seenAt = item => Date.parse(Number(item.downloaded) === 1 ? item.lastAcquiredAt || item.acquiredAt || '' : item.seenAt || item.sourceSeenAt || '') || 0;
+            return seenAt(b) - seenAt(a) || String(a.id).localeCompare(String(b.id));
+          });
+          const previousPlaylist = shortsLivePlaylistIds.join(',');
+          const wasInitialized = shortsLivePlaylistInitialized;
+          const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)).map(item => [item.id, item]));
+          if (!shortsLivePlaylistInitialized) {
+            shortsLivePlaylistIds = candidates.map(item => item.id);
+            shortsLivePlaylistInitialized = true;
+          } else {
+            shortsLivePlaylistIds = shortsLivePlaylistIds.filter(id => availableById.has(id));
+            const knownIds = new Set(shortsLivePlaylistIds);
+            for (const item of candidates) {
+              if (!knownIds.has(item.id)) {
+                shortsLivePlaylistIds.push(item.id);
+                knownIds.add(item.id);
+              }
+            }
+          }
+          if (!wasInitialized || previousPlaylist !== shortsLivePlaylistIds.join(',')) persistLiveShortsPlaylist();
+          shortsFeedItems = shortsLivePlaylistIds.map(id => availableById.get(id))
+            .filter(item => item && window.yourtubeShortsSources?.allows(item) !== false);
+          reconcileShortsBatchGroups();
+        } else {
+          shortsFeedItems = selectedShorts.filter(item => isShortFeedEligible(item) && Number(item.downloaded) === 1).sort((a, b) => {
+            const acquiredAt = item => Date.parse(item.acquiredAt || item.seenAt || '') || 0;
+            return acquiredAt(b) - acquiredAt(a) || String(a.id).localeCompare(String(b.id));
+          });
+        }
+      }
       function loadShortsFeed({ coordinate = true, force = false, background = false, coordinated = false } = {}) {
         if (background && !coordinated && window.yourtubeBackgroundTraffic?.run) {
           return window.yourtubeBackgroundTraffic.run('shorts-feed', () =>
@@ -1128,61 +1240,11 @@ const initialPlayerRouteUrl = (() => {
             const items = await response.json();
             if (!response.ok) throw new Error('Shorts stubs could not be loaded.');
             if (request !== shortsFeedRequest) return;
-            const allShorts = Array.isArray(items) ? items.filter(item => item?.id) : [];
-            for (const item of allShorts) {
-              if (Number(item.downloaded) === 1) shortsDeferredIds.delete(item.id);
-              else if (item.deferredFromShorts) shortsDeferredIds.add(item.id);
-            }
-            shortsAllItems = allShorts;
+            shortsAllItems = Array.isArray(items) ? items.filter(item => item?.id) : [];
             shortsFeedHasLoaded = true;
             shortsFeedLoadFailed = false;
             shortsFeedLoadedAt = Date.now();
-            if (networkMode === 'online' && shortsSource === 'live') {
-              void window.yourtubeRetryDeferredShorts?.(allShorts);
-              const currentSessionIds = new Set();
-              for (const item of allShorts) {
-                if (!isShortUnplayed(item)) continue;
-                const acquiredAt = Date.parse(item.lastAcquiredAt || item.acquiredAt || '');
-                const downloadedThisSession = Number(item.downloaded) === 1 && Number.isFinite(acquiredAt) && acquiredAt >= shortsLiveSessionStartedAt;
-                if (downloadedThisSession) currentSessionIds.add(item.id);
-              }
-              const sessionIdsChanged = currentSessionIds.size !== shortsLiveSessionIds.size || [...currentSessionIds].some(id => !shortsLiveSessionIds.has(id));
-              shortsLiveSessionIds.clear();
-              currentSessionIds.forEach(id => shortsLiveSessionIds.add(id));
-              window.__yourtubeLiveShortsSessionIds = [...shortsLiveSessionIds];
-              if (sessionIdsChanged) {
-                try { sessionStorage.setItem('yourtube-live-shorts-ids', JSON.stringify([...shortsLiveSessionIds])); } catch {}
-                window.dispatchEvent(new CustomEvent('yourtube-shorts-live-session-update', { detail: { ids: [...shortsLiveSessionIds] } }));
-              }
-              const candidates = allShorts.filter(isLiveShortPlaylistCandidate).sort((a, b) => {
-                const seenAt = item => Date.parse(Number(item.downloaded) === 1 ? item.lastAcquiredAt || item.acquiredAt || '' : item.seenAt || item.sourceSeenAt || '') || 0;
-                return seenAt(b) - seenAt(a) || String(a.id).localeCompare(String(b.id));
-              });
-              const previousPlaylist = shortsLivePlaylistIds.join(',');
-              const wasInitialized = shortsLivePlaylistInitialized;
-              const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)).map(item => [item.id, item]));
-              if (!shortsLivePlaylistInitialized) {
-                shortsLivePlaylistIds = candidates.map(item => item.id);
-                shortsLivePlaylistInitialized = true;
-              } else {
-                shortsLivePlaylistIds = shortsLivePlaylistIds.filter(id => availableById.has(id));
-                const knownIds = new Set(shortsLivePlaylistIds);
-                for (const item of candidates) {
-                  if (!knownIds.has(item.id)) {
-                    shortsLivePlaylistIds.push(item.id);
-                    knownIds.add(item.id);
-                  }
-                }
-              }
-              if (!wasInitialized || previousPlaylist !== shortsLivePlaylistIds.join(',')) persistLiveShortsPlaylist();
-              shortsFeedItems = shortsLivePlaylistIds.map(id => availableById.get(id)).filter(Boolean);
-              reconcileShortsBatchGroups();
-            } else {
-              shortsFeedItems = allShorts.filter(item => isShortFeedEligible(item) && Number(item.downloaded) === 1).sort((a, b) => {
-                const acquiredAt = item => Date.parse(item.acquiredAt || item.seenAt || '') || 0;
-                return acquiredAt(b) - acquiredAt(a) || String(a.id).localeCompare(String(b.id));
-              });
-            }
+            applyShortsPlatformFilter();
           } catch {
             if (request === shortsFeedRequest) {
               if (!shortsFeedHasLoaded) {
@@ -1195,6 +1257,7 @@ const initialPlayerRouteUrl = (() => {
           } finally {
             shortsFeedLoadInFlight = false;
             if (request === shortsFeedRequest) {
+              scheduleFcacWindow();
               updateShortsControls();
               // A feed response may arrive while a Short is playing. Do not
               // rebuild the masked video canvas underneath it; the next
@@ -1269,6 +1332,13 @@ const initialPlayerRouteUrl = (() => {
       window.addEventListener('yourtube-shorts-source-change', event => {
         const source = event.detail?.source;
         if (source === 'local' || source === 'live' || source === 'youtube') setShortsSource(source, { persist: false, dispatch: false });
+      });
+      window.addEventListener('yourtube-shorts-platforms-change', () => {
+        if (!shortsMode || !shortsFeedHasLoaded || shortsFeedLoadFailed) return;
+        applyShortsPlatformFilter();
+        scheduleFcacWindow();
+        updateShortsControls();
+        if (shortsFeedHasLoaded) void coordinateShortsBatches();
       });
       window.addEventListener('storage', event => {
         if (event.key === 'yourtube-shorts-source') setShortsSource(event.newValue === 'local' ? 'local' : 'live', { persist: false, dispatch: false });
@@ -2754,6 +2824,11 @@ const initialPlayerRouteUrl = (() => {
         videoPreferenceRequestToken++;
         videoPreferenceSaving = false;
         const activeVideoId = videoId;
+        if (!shortsMode) releaseFcacWindow();
+        scheduleFcacWindow();
+        if (networkMode === 'online' && (!shortsMode || shortsDirectSelection)) {
+          void requestFcac('active', [activeVideoId], ['metadata']);
+        }
         const activeQueueItemId = queueItemId;
         const retainedShortsPlayer = shortsMode
           ? stage.querySelector('.player-shell video[data-yourtube-media-kind="short"]')
@@ -4910,18 +4985,20 @@ const initialPlayerRouteUrl = (() => {
         const sourceLink = watchApp.querySelector('#comments-source-link');
         const fetchButton = watchApp.querySelector('#comments-fetch-now');
         const fetchStatus = watchApp.querySelector('#comments-fetch-status');
-        fetchButton.hidden = !isX;
-        fetchButton.disabled = isX && data?.status === 'loading' && data?.captureStatus !== 'retry';
+        const supportsFetch = isX || provider === 'youtube';
+        fetchButton.hidden = !supportsFetch;
+        fetchButton.disabled = supportsFetch && data?.status === 'loading' && data?.captureStatus !== 'retry';
         fetchButton.textContent = fetchButton.disabled ? 'Fetching…' : 'Fetch now';
         if (manualCommentsRefreshId && manualCommentsRefreshId !== videoId) {
           manualCommentsRefreshId = '';
           fetchStatus.textContent = '';
         }
-        if (isX && manualCommentsRefreshId === videoId && data?.status !== 'loading') {
-          fetchStatus.textContent = data?.captureStatus === 'retry' ? 'Capture incomplete. Retry scheduled.' : 'Capture finished.';
+        if (supportsFetch && manualCommentsRefreshId === videoId && data?.status !== 'loading') {
+          fetchStatus.textContent = data?.captureStatus === 'failed' ? data.message || 'Capture did not finish.'
+            : data?.captureStatus === 'retry' ? 'Capture incomplete. Retry scheduled.' : 'Capture finished.';
           manualCommentsRefreshId = '';
         }
-        if (!isX) fetchStatus.textContent = '';
+        if (!supportsFetch) fetchStatus.textContent = '';
         fetchButton.onclick = async () => {
           const requestedId = videoId;
           fetchButton.disabled = true;
@@ -4950,7 +5027,7 @@ const initialPlayerRouteUrl = (() => {
           : isX
             ? (data?.captureStatus === 'retry' ? `X reply capture will retry automatically.${Number(data?.version) > 0 ? ` Showing saved snapshot ${Number(data.version)}.` : ''}`
               : data?.status === 'loading' && Number(data?.version) > 0 ? `Fetching X replies · showing saved snapshot ${Number(data.version)}.`
-              : data?.partial ? `Partial X thread saved · snapshot ${Number(data.version) || 1}; remaining replies are queued for capture.`
+              : data?.partial ? `Partial X thread saved · snapshot ${Number(data.version) || 1}. Use Fetch now for more replies.`
               : Number(data?.version) > 0 ? `Loaded replies captured from X · saved snapshot ${Number(data.version)}.`
                 : data?.status === 'loading' ? 'X reply capture is queued through the browser metadata pipeline.'
                   : 'Replies are not saved yet. YourTube queues browser capture when this view opens while Online.')
@@ -4985,6 +5062,10 @@ const initialPlayerRouteUrl = (() => {
         state.innerHTML = '<div class="comments-loading"><span class="small-spinner" aria-hidden="true"></span><span class="comments-loading-copy"><strong>Gathering the conversation</strong><span class="comments-skeleton-line"></span><span class="comments-skeleton-line short"></span></span></div>';
         list.setAttribute('aria-busy', 'true');
         list.replaceChildren();
+        // Opening the conversation promotes missing or partial comments to
+        // interactive work. Polling below only reads the resulting snapshot.
+        if (networkMode === 'online') await requestFcac('active', [activeVideoId], ['comments']);
+        if (!isCurrent()) return;
         const paintComments = (comments, refreshing = false, provider = '', sourceUrl = '') => {
           const rootId = provider === 'x' ? String(sourceUrl).match(/\/status\/(\d+)/)?.[1] : '';
           const replyCount = comments.filter(comment => !rootId || String(comment.id) !== rootId).length;
