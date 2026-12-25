@@ -39,6 +39,7 @@ To capture videos from browser pages, open `chrome://extensions`, enable Develop
 
 - **Browser capture** adds a download control to supported YouTube, X and Yahoo Finance pages. Captured items retain their source links and available metadata.
 - **Automatic discovery** can collect new stubs from YouTube, Yahoo Finance and X Explore on a schedule. Run individual sources manually or pause discovery in the app.
+- **Media download limit** in Settings sets the maximum simultaneous downloads across sources. Choose 5, 10, 20 or 30.
 - **Downloads** shows transfers, preparation, failures and completed items. Retry, dismiss or stop an acquisition, and move on to the next item in a playlist.
 - **Home Cinema** imports torrent files and groups season packs by collection. Choose individual episodes, prioritize or exclude them, play ready episodes, and retain subtitles. With qBittorrent, original payloads can remain available for seeding.
 - **Metadata** is collected alongside the media where available, including artwork, authors and comments. TVmaze and the optional FileList integration can enrich torrent collections.
@@ -54,6 +55,12 @@ To capture videos from browser pages, open `chrome://extensions`, enable Develop
 ### Planned transcript search
 
 We’re exploring a local transcript index that could search spoken words and jump to matching moments. Reusing subtitles and transcribing missing audio are proposed steps. Library-wide transcription and semantic search are not implemented yet.
+
+### Planned discovery nodes
+
+We’re exploring a headless version of YourTube for VPS deployments. A discovery node would collect video stubs and their source details, then share them with personal YourTube libraries. It would run without a player or personal viewing history. A browser extension could still perform discovery in Chrome.
+
+Syndication would let libraries receive these discoveries. Federation between independent YourTube instances is a possible later step. Neither remote syndication nor a headless deployment role is available yet. See the [technical guide](docs/README-TECHNICAL.md#planned-headless-discovery-nodes) for the proposed design.
 
 ## Screenshots
 

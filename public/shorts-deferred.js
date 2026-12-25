@@ -7,7 +7,7 @@
   let timer;
   try {
     const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
-    if (Array.isArray(saved)) pending = saved.filter(id => /^[A-Za-z0-9_-]{11}$/.test(id));
+    if (Array.isArray(saved)) pending = [...new Set(saved.filter(id => /^[A-Za-z0-9_-]{11}$/.test(id)))].slice(0, 15);
   } catch {}
   function persist() {
     try { sessionStorage.setItem(key, JSON.stringify(pending)); } catch {}
@@ -53,7 +53,7 @@
   window.yourtubeRetryDeferredShorts = items => {
     if (window.yourtubeBackgroundTraffic?.paused || !Array.isArray(items) || !items.length) return;
     if (pending === null) {
-      pending = [...new Set(items.filter(item => item.deferredFromShorts && item.retryStatus === 'paused').map(item => item.id))];
+      pending = [...new Set(items.filter(item => item.deferredFromShorts && item.retryStatus === 'paused').map(item => item.id))].slice(0, 15);
       persist();
     }
     void drain();

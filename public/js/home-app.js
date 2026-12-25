@@ -46,37 +46,201 @@ function normalizeChannelDisplay(value) {
       };
       const HistoryCommentCarousel = {
         props: { comments: { type: Array, default: () => [] } },
-        data: () => ({ index: 0 }),
+        data: () => ({ page: 0 }),
         computed: {
-          current() { return this.comments[this.index % this.comments.length] || null; },
-          videoHref() {
-            if (!this.current?.videoId) return '';
-            const id = encodeURIComponent(this.current.videoId);
-            return this.current.kind === 'short' ? '/shorts/' + id + '?yourtubeShortsSelection=direct' : '/watch/' + id;
+          pageCount() { return Math.ceil(this.comments.length / 3); },
+          visibleComments() { return this.comments.slice(this.page * 3, this.page * 3 + 3); },
+          rangeLabel() {
+            return this.comments.length ? `${this.page * 3 + 1}–${Math.min(this.page * 3 + 3, this.comments.length)} / ${this.comments.length}` : '';
           }
         },
-        watch: { comments() { this.index = 0; } },
+        watch: { comments() { this.page = 0; } },
         methods: {
-          step(direction) { this.index = (this.index + direction + this.comments.length) % this.comments.length; }
+          step(direction) {
+            if (this.pageCount) this.page = (this.page + direction + this.pageCount) % this.pageCount;
+          },
+          videoHref(comment) {
+            if (!comment?.videoId) return '';
+            const id = encodeURIComponent(comment.videoId);
+            return comment.kind === 'short' ? '/shorts/' + id + '?yourtubeShortsSelection=direct' : '/watch/' + id;
+          }
         },
         template: `<section class="history-comment-carousel" aria-label="Library comment samples">
           <div class="history-comment-samples-head">
             <div><h4>A few voices from your library</h4><span>Saved comment snapshots</span></div>
-            <div v-if="comments.length > 1" class="history-carousel-controls">
-              <button type="button" aria-label="Previous comment" @click="step(-1)">‹</button>
-              <span>{{ index + 1 }} / {{ comments.length }}</span>
-              <button type="button" aria-label="Next comment" @click="step(1)">›</button>
+            <div v-if="pageCount > 1" class="history-carousel-controls">
+              <button type="button" aria-label="Previous comments" @click="step(-1)">‹</button>
+              <span>{{ rangeLabel }}</span>
+              <button type="button" aria-label="Next comments" @click="step(1)">›</button>
             </div>
           </div>
-          <div v-if="current" aria-live="polite">
-            <blockquote><p>“{{ current.text }}{{ current.text.length >= 170 ? '…' : '' }}”</p><cite>{{ current.author }}</cite></blockquote>
-            <a v-if="videoHref" class="history-comment-video-link" :href="videoHref">Watch video <span v-if="current.videoTitle">· {{ current.videoTitle }}</span> <span aria-hidden="true">↗</span></a>
+          <div class="history-comment-carousel-grid" aria-live="polite">
+            <template v-for="(comment, index) in visibleComments" :key="comment.videoId + ':' + page + ':' + index">
+              <a v-if="videoHref(comment)" class="history-comment-card" :href="videoHref(comment)" :title="'Open video: ' + (comment.videoTitle || comment.videoId)">
+                <blockquote><p>“{{ comment.text }}{{ comment.text.length >= 170 ? '…' : '' }}”</p><cite>{{ comment.author }}</cite></blockquote>
+                <span v-if="comment.videoTitle" class="history-comment-card-source">{{ comment.videoTitle }} ↗</span>
+              </a>
+              <blockquote v-else><p>“{{ comment.text }}”</p><cite>{{ comment.author }}</cite></blockquote>
+            </template>
+          </div>
+        </section>`
+      };
+      const HistoryInsights = {
+        props: { overview: { type: Object, required: true } },
+        data: () => ({ tab: 'watching', chart: 'playbackMs', selectedWeek: '' }),
+        computed: {
+          tabs() { return [{ key: 'watching', label: 'Watching' }, { key: 'sources', label: 'Sources' },
+            { key: 'library', label: 'Library' }, { key: 'conversations', label: 'Conversations' }]; },
+          chartOptions() { return [{ key: 'playbackMs', label: 'Playback' }, { key: 'acquisitions', label: 'Downloads' }, { key: 'stubs', label: 'Stubs' }]; },
+          insights() { return this.overview.insights; },
+          chartMax() { return Math.max(1, ...this.insights.weeks.map(week => Number(week[this.chart]) || 0)); },
+          currentWeek() { return this.insights.weeks.find(week => week.week === this.selectedWeek) || this.insights.weeks.at(-1); },
+          coveragePercent() {
+            const c = this.insights.coverage;
+            return c.viewedVideos ? Math.round(c.timedVideos * 100 / c.viewedVideos) : 0;
+          }
+        },
+        methods: {
+          count(n) { return new Intl.NumberFormat().format(Number(n) || 0); },
+          time(ms) {
+            if (Number(ms) > 0 && Number(ms) < 60000) return Math.floor(Number(ms) / 1000) + 's';
+            const minutes = Math.floor(Math.max(0, Number(ms) || 0) / 60000);
+            return minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';
+          },
+          bytes(n) {
+            const value = Math.max(0, Number(n) || 0);
+            if (!value) return '0 B';
+            const unit = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)));
+            return (value / 1024 ** unit).toFixed(unit ? 1 : 0) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
+          },
+          weekLabel(value) {
+            return new Date(value + 'T00:00:00Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+          },
+          chartValue(week) { return this.chart === 'playbackMs' ? this.time(week.playbackMs) : this.count(week[this.chart]); },
+          sourceName(key) { return ({ x: 'X', yahoo: 'Yahoo Finance', torrent: 'Torrent', 'youtube-or-local': 'YouTube / local', unknown: 'Unknown' })[key] || key; },
+          moveTab(event) {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = this.tabs.findIndex(tab => tab.key === this.tab);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? this.tabs.length - 1
+              : (index + (event.key === 'ArrowRight' ? 1 : -1) + this.tabs.length) % this.tabs.length;
+            this.tab = this.tabs[next].key;
+            this.$nextTick(() => this.$el.querySelector('[data-history-tab="' + this.tab + '"]')?.focus());
+          }
+        },
+        template: `<section class="history-insights">
+          <div class="history-insights-tabs" role="tablist" aria-label="Library insights" @keydown="moveTab">
+            <button v-for="item in tabs" :key="item.key" type="button" role="tab" :data-history-tab="item.key"
+              :id="'history-tab-' + item.key" :aria-controls="'history-panel-' + item.key" :aria-selected="tab === item.key"
+              :tabindex="tab === item.key ? 0 : -1" @click="tab = item.key">{{ item.label }}</button>
+          </div>
+          <div :id="'history-panel-' + tab" role="tabpanel" :aria-labelledby="'history-tab-' + tab" class="history-insights-panel" :key="tab">
+            <template v-if="tab === 'watching'">
+              <article class="history-detail-card history-chart-card">
+                <div class="history-chart-heading"><div><span class="history-detail-kicker">LAST 12 WEEKS · UTC</span><h4>Library activity</h4></div>
+                  <div class="history-chart-switch" aria-label="Chart metric">
+                    <button v-for="option in chartOptions" :key="option.key" type="button" :aria-pressed="chart === option.key" @click="chart = option.key">{{ option.label }}</button>
+                  </div>
+                </div>
+                <div class="history-chart-bars" aria-label="Weekly activity">
+                  <button v-for="week in insights.weeks" :key="week.week" type="button" class="history-chart-column"
+                    :class="{ 'is-selected': currentWeek.week === week.week }" :aria-pressed="currentWeek.week === week.week"
+                    :aria-label="weekLabel(week.week) + ': ' + chartValue(week)" @click="selectedWeek = week.week">
+                    <span :style="{ height: (100 * week[chart] / chartMax) + '%' }"></span>
+                  </button>
+                </div>
+                <div class="history-chart-caption"><span>Week of {{ weekLabel(currentWeek.week) }}</span><strong>{{ chartValue(currentWeek) }}</strong></div>
+              </article>
+              <div class="history-overview-grid">
+                <article class="history-detail-card"><span class="history-detail-kicker">WATCHING</span><h4>Playback patterns</h4>
+                  <div class="history-detail-pair"><span>Videos</span><strong>{{ time(overview.playback.videoMs) }}</strong></div>
+                  <div class="history-detail-pair"><span>Shorts</span><strong>{{ time(overview.playback.shortsMs) }}</strong></div>
+                  <div class="history-detail-pair"><span>Days with timed playback</span><strong>{{ count(insights.sessions.activeDays) }}</strong></div>
+                  <div class="history-detail-pair"><span>Longest recorded session</span><strong>{{ time(insights.sessions.longestMs) }}</strong></div>
+                  <small>Daily average {{ time(overview.playback.dailyAverageMs) }} since tracking began.</small>
+                </article>
+                <article class="history-detail-card"><span class="history-detail-kicker">COVERAGE</span><h4>Playback record</h4>
+                  <div class="history-detail-average"><span>Viewed videos with timing</span><strong>{{ coveragePercent }}%</strong></div>
+                  <div class="history-source-track"><span :style="{ width: coveragePercent + '%' }"></span></div>
+                  <div class="history-detail-pair"><span>Timed videos</span><strong>{{ count(insights.coverage.timedVideos) }}</strong></div>
+                  <div class="history-detail-pair"><span>Without timing</span><strong>{{ count(insights.coverage.untimedVideos) }}</strong></div>
+                  <small>Earlier views may lack duration. Missing time is excluded from playback totals.</small>
+                </article>
+              </div>
+              <article v-if="insights.channels.length" class="history-detail-card">
+                <span class="history-detail-kicker">TIME SPENT</span><h4>Most watched channels</h4>
+                <div v-for="channel in insights.channels" :key="channel.channel" class="history-detail-pair">
+                  <span>{{ channel.channel }} · {{ count(channel.videos) }} videos</span><strong>{{ time(channel.playbackMs) }}</strong>
+                </div>
+              </article>
+            </template>
+            <template v-else-if="tab === 'sources'">
+              <article class="history-detail-card"><span class="history-detail-kicker">RECORDED PLAYBACK</span><h4>Time by source</h4>
+                <div v-for="source in insights.sources" :key="source.provider" class="history-source-row">
+                  <div><span>{{ sourceName(source.provider) }}</span><strong>{{ time(source.playbackMs) }}</strong></div>
+                  <div class="history-source-track"><span :style="{ width: (100 * source.playbackMs / Math.max(1, overview.playback.videoMs + overview.playback.shortsMs)) + '%' }"></span></div>
+                  <small>{{ count(source.videos) }} videos · {{ count(source.sessions) }} sessions</small>
+                </div>
+                <p v-if="!insights.sources.length" class="history-detail-empty">No timed playback yet.</p>
+              </article>
+              <article class="history-detail-card"><span class="history-detail-kicker">AVAILABLE MEDIA</span><h4>Library source mix</h4>
+                <div v-for="source in overview.sources.mix" :key="source.provider" class="history-source-row">
+                  <div><span>{{ source.label }} · {{ count(source.count) }} items</span><strong>{{ source.percent }}%</strong></div>
+                  <div class="history-source-track"><span :style="{ width: source.percent + '%' }"></span></div>
+                </div>
+                <small>Based on currently accessible files.</small>
+              </article>
+            </template>
+            <template v-else-if="tab === 'library'">
+              <div class="history-overview-grid">
+                <article class="history-detail-card"><span class="history-detail-kicker">LIBRARY HEALTH</span><h4>Media availability</h4>
+                  <div class="history-detail-pair"><span>Saved stubs</span><strong>{{ count(insights.health.savedStubs) }}</strong></div>
+                  <div class="history-detail-pair"><span>Accessible videos</span><strong>{{ count(insights.health.available) }}</strong></div>
+                  <div class="history-detail-pair"><span>Accessible and verified</span><strong>{{ count(insights.health.verified) }}</strong></div>
+                  <div class="history-detail-pair"><span>Container checked</span><strong>{{ count(insights.health.containerChecked) }}</strong></div>
+                  <div class="history-detail-pair"><span>Ready records currently unavailable</span><strong>{{ count(insights.health.readyButUnavailable) }}</strong></div>
+                  <small>Unavailable records may be on disconnected drives.</small>
+                </article>
+                <article class="history-detail-card"><span class="history-detail-kicker">ACQUISITION</span><h4>Transfer history</h4>
+                  <div class="history-detail-pair"><span>Downloaded</span><strong>{{ bytes(overview.acquisition.totalBytes) }}</strong></div>
+                  <div class="history-detail-pair"><span>Repeat downloads</span><strong>{{ count(overview.acquisition.repeatDownloads) }}</strong></div>
+                  <div class="history-detail-pair"><span>Repeat transfer size</span><strong>{{ bytes(overview.acquisition.redownloadBytes) }}</strong></div>
+                  <small>Only recorded acquisition events are included.</small>
+                </article>
+              </div>
+              <article v-if="insights.storageLocations.length" class="history-detail-card">
+                <span class="history-detail-kicker">ACCESSIBLE STORAGE</span><h4>Where media lives</h4>
+                <div v-for="location in insights.storageLocations" :key="location.path" class="history-detail-pair">
+                  <span :title="location.path">{{ location.local ? 'This computer' : location.path }}</span>
+                  <strong>{{ count(location.count) }} · {{ bytes(location.bytes) }}</strong>
+                </div>
+                <small>Mounted locations only. Each video is counted once.</small>
+              </article>
+            </template>
+            <template v-else>
+              <article class="history-detail-card"><span class="history-detail-kicker">SAVED CONVERSATIONS</span><h4>Comments &amp; people</h4>
+                <div class="history-detail-pair"><span>Saved comments and replies</span><strong>{{ count(overview.comments.count) }}</strong></div>
+                <div class="history-detail-pair"><span>Commenter avatars saved</span><strong>{{ count(overview.comments.commenterAvatars) }}</strong></div>
+                <div v-if="overview.comments.threads !== undefined" class="history-detail-pair"><span>Saved threads</span><strong>{{ count(overview.comments.threads) }}</strong></div>
+                <div v-if="overview.comments.distinctAuthorLabels !== undefined" class="history-detail-pair"><span>Distinct author labels</span><strong>{{ count(overview.comments.distinctAuthorLabels) }}</strong></div>
+                <div v-if="overview.comments.largestThread !== undefined" class="history-detail-pair"><span>Largest saved thread</span><strong>{{ count(overview.comments.largestThread) }}</strong></div>
+                <div class="history-detail-pair"><span>Media you liked</span><strong>{{ count(overview.liked) }}</strong></div>
+                <small>{{ count(overview.comments.words) }} words · estimated at 238 words per minute. Saved snapshots may be incomplete.</small>
+              </article>
+              <article v-if="overview.comments.sources?.length" class="history-detail-card">
+                <span class="history-detail-kicker">SAVED REPLIES</span><h4>Comments by source</h4>
+                <div v-for="source in overview.comments.sources" :key="source.provider" class="history-detail-pair">
+                  <span>{{ sourceName(source.provider) }}</span><strong>{{ count(source.count) }}</strong>
+                </div>
+              </article>
+              <slot name="comments"></slot>
+            </template>
           </div>
         </section>`
       };
       createApp({
-        components: { HomeLoadTrigger, AppNotice, HistoryCommentCarousel, VideoCard: { props: { video: Object, source: String, showStubActions: { type: Boolean, default: false }, showThumbnailActions: { type: Boolean, default: false }, offlineStub: { type: Boolean, default: false }, canDelete: { type: Boolean, default: false }, showExpiry: { type: Boolean, default: false }, showFileSize: { type: Boolean, default: false }, autoDeleteEnabled: { type: Boolean, default: false }, shortsMode: { type: Boolean, default: false } }, emits: ['delete', 'postpone'], template: cardTemplate, data: () => ({ now: Date.now(), expiryTimer: null, postponing: false, menuOpen: false, avatarFailed: false }), computed: { isShort() { return this.shortsMode || this.video?.kind === 'short'; }, videoHref() { return this.isShort ? `/shorts/${encodeURIComponent(this.video.id)}?yourtubeShortsSelection=direct` : `/watch/${encodeURIComponent(this.video.id)}`; }, sourceLabel() { if (/downloaded|liked/i.test(this.source || '')) return ''; if (this.video.sourceLabel) return this.video.sourceLabel; return `From ${this.source || 'homepage'}`; }, expirySeconds() { return this.video.expiresAt ? Math.ceil((Date.parse(this.video.expiresAt) - this.now) / 1000) : 0; }, pulledAgo() { const timestamp = Date.parse(this.video.sourceSeenAt || this.video.seenAt || this.video.acquiredAt || ''); if (!Number.isFinite(timestamp)) return ''; const elapsed = Math.max(0, this.now - timestamp); if (elapsed > (23 * 60 + 59) * 60_000) return `${Math.max(1, Math.round(elapsed / 86_400_000))}D ago`; const minutes = Math.max(1, Math.floor(elapsed / 60_000)); if (minutes < 60) return `${minutes}m ago`; const hours = Math.floor(minutes / 60); const remainder = minutes % 60; return remainder ? `${hours}h${remainder}m ago` : `${hours}h ago`; }, publishedLabel() { const raw = String(this.video.publishedAt || ''); const precision = this.video.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date'); const exactTime = precision === 'exact' ? Date.parse(raw) : NaN; const platform = this.video.sourceProvider === 'yahoo' ? 'Yahoo Finance' : this.video.sourceProvider === 'x' ? 'X' : 'YouTube'; if (Number.isFinite(exactTime) && exactTime <= this.now) { const elapsed = this.now - exactTime; if (elapsed < 86_400_000) { const minutes = Math.max(1, Math.floor(elapsed / 60_000)); return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`; } return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`; } const age = this.video.publishedAge || this.video.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || ''; if (age) return `First published on ${platform} ${age}`; if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`; return ''; }, sourceUnavailableLabel() { const a = this.video.sourceAvailability || {}; const observed = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const publicLabel = a.status === 'private' ? 'Public check: private' : a.status === 'removed' ? 'YouTube reports removed' : a.status === 'unavailable' ? 'Public check: uncertain' : ''; const browserLabel = a.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : a.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : ''; if (!publicLabel && !browserLabel) return ''; const time = publicLabel && Number.isFinite(observed) ? ` · first observed ${new Date(observed).toLocaleString()}` : ''; return [publicLabel, browserLabel].filter(Boolean).join(' · ') + time; }, sourceAvailabilityTitle() { const a = this.video.sourceAvailability || {}; const lastAvailable = Date.parse(a.lastAvailableAt || ''); const firstUnavailable = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const nextCheck = Date.parse(a.nextCheckAt || ''); const browserChecked = Date.parse(a.browserCheckedAt || ''); return `Public server check · ${a.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailable) ? new Date(lastAvailable).toLocaleString() : 'not confirmed'}. First observed public restriction: ${Number.isFinite(firstUnavailable) ? new Date(firstUnavailable).toLocaleString() : 'unknown'}. ${nextCheck > Date.now() ? `Next public check: ${new Date(nextCheck).toLocaleString()}. ` : ''}${a.browserStatus ? `Signed-in browser status: ${a.browserStatus}${Number.isFinite(browserChecked) ? ` at ${new Date(browserChecked).toLocaleString()}` : ''}. ` : ''}${a.reason || a.browserReason || ''}`; } }, mounted() { if (this.showExpiry || (this.sourceLabel && (this.video.sourceSeenAt || this.video.seenAt)) || this.video.publishedAt || this.video.publishedAge) this.expiryTimer = setInterval(() => { this.now = Date.now(); }, this.showExpiry ? 1000 : 30_000); document.addEventListener('click', this.closeMenuOnOutsideClick); }, beforeUnmount() { clearInterval(this.expiryTimer); document.removeEventListener('click', this.closeMenuOnOutsideClick); }, methods: { toggleMenu() { this.menuOpen = !this.menuOpen; }, handleVideoLink(event) { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); event.stopPropagation(); if (this.offlineStub) this.$root.switchOnlineAndPlay(this.video, { shorts: this.isShort }); else this.$root.openVideoCard(this.video, event); }, closeMenuOnOutsideClick(event) { if (this.menuOpen && !this.$el.contains(event.target)) this.menuOpen = false; }, runAction(action) { this.menuOpen = false; this.$root.performVideoAction(action, this.video); }, channelHref(video) { if (!video?.channelKey) return ''; const key = String(video.channelKey); const path = key.startsWith('@') ? `@${encodeURIComponent(key.slice(1))}` : key.split('/').map(encodeURIComponent).join('/'); return `/channel/${path}/videos`; }, avatarInitials(channel) { return String(channel || '?').trim().split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '?'; }, thumbnailSrc(video) { return video.thumbnail || '/image-placeholder.svg'; }, thumbnailError(event) { const image = event.currentTarget; if (image.dataset.placeholderTried) image.remove(); else { image.dataset.placeholderTried = 'true'; image.src = '/image-placeholder.svg'; } }, viewedLabel(count) { const value = Number(count) || 0; return `Viewed ${value} ${value === 1 ? 'time' : 'times'}`; }, formatExpiry(seconds) { const value = Math.max(0, Number(seconds) || 0); const hours = Math.floor(value / 3600); const minutes = Math.floor(value % 3600 / 60); const secs = value % 60; return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`; }, postpone(video) { if (this.postponing) return; this.postponing = true; this.$emit('postpone', video); setTimeout(() => { this.postponing = false; }, 3000); } } } },
-        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewRequest: 0, historyOverviewError: '', historyOverview: null, historySummary: null, historySummaryLoading: false, historySummaryError: '', videos: [], homeInitialLoaded: false, homeVideosOffset: 0, homeVideosHasMore: false, homeVideosLoadingMore: false, homeVideosLoadError: "", homeVideosLoadToken: 0, xHomepageTopic: '', xHomepageTopicFeed: { videos: [], offset: 0, hasMore: false, loading: false, error: '', token: 0, loadedAt: '' }, externalHomeFeeds: { x: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 }, yahoo: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 } }, likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsPlatforms: window.yourtubeShortsSources?.get() || {}, shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], magicPlaylistCards: [], magicPlaylistSignature: '', magicPlaylistRefreshAttemptedAt: 0, homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], downloadedVisibleRows: 3, downloadedAutoLoadAt: 0, downloadedLoading: false, historyVideos: [], historyPage: { nextCursor: '', hasMore: false, loading: false, error: '', loadedAt: 0 }, playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, playlistCreateKind: 'manual', smartPlaylistRules: { source: 'all', phrase: '', localOnly: false, unwatchedOnly: false, likedOnly: false, sort: 'newest', limit: 50 }, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', backgroundTrafficPaused: Boolean(window.yourtubeBackgroundTraffic?.paused), serverReachable: true, serverFailureCount: 0, homeInitialLoaded: false, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, mediaStorageNoticeCompact: false, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleRows: 3, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
+        components: { HomeLoadTrigger, AppNotice, HistoryCommentCarousel, HistoryInsights, VideoCard: { props: { video: Object, source: String, showStubActions: { type: Boolean, default: false }, showThumbnailActions: { type: Boolean, default: false }, offlineStub: { type: Boolean, default: false }, canDelete: { type: Boolean, default: false }, showExpiry: { type: Boolean, default: false }, showFileSize: { type: Boolean, default: false }, autoDeleteEnabled: { type: Boolean, default: false }, shortsMode: { type: Boolean, default: false } }, emits: ['delete', 'postpone'], template: cardTemplate, data: () => ({ now: Date.now(), expiryTimer: null, postponing: false, menuOpen: false, avatarFailed: false }), computed: { isShort() { return this.shortsMode || this.video?.kind === 'short'; }, videoHref() { return this.isShort ? `/shorts/${encodeURIComponent(this.video.id)}?yourtubeShortsSelection=direct` : `/watch/${encodeURIComponent(this.video.id)}`; }, sourceLabel() { if (/downloaded|liked/i.test(this.source || '')) return ''; if (this.video.sourceLabel) return this.video.sourceLabel; return `From ${this.source || 'homepage'}`; }, expirySeconds() { return this.video.expiresAt ? Math.ceil((Date.parse(this.video.expiresAt) - this.now) / 1000) : 0; }, pulledAgo() { const timestamp = Date.parse(this.video.sourceSeenAt || this.video.seenAt || this.video.acquiredAt || ''); if (!Number.isFinite(timestamp)) return ''; const elapsed = Math.max(0, this.now - timestamp); if (elapsed > (23 * 60 + 59) * 60_000) return `${Math.max(1, Math.round(elapsed / 86_400_000))}D ago`; const minutes = Math.max(1, Math.floor(elapsed / 60_000)); if (minutes < 60) return `${minutes}m ago`; const hours = Math.floor(minutes / 60); const remainder = minutes % 60; return remainder ? `${hours}h${remainder}m ago` : `${hours}h ago`; }, publishedLabel() { const raw = String(this.video.publishedAt || ''); const precision = this.video.publishedAtPrecision || (/T/.test(raw) ? 'exact' : 'date'); const exactTime = precision === 'exact' ? Date.parse(raw) : NaN; const platform = this.video.sourceProvider === 'yahoo' ? 'Yahoo Finance' : this.video.sourceProvider === 'x' ? 'X' : 'YouTube'; if (Number.isFinite(exactTime) && exactTime <= this.now) { const elapsed = this.now - exactTime; if (elapsed < 86_400_000) { const minutes = Math.max(1, Math.floor(elapsed / 60_000)); return `First published on ${platform} ${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')} ago`; } return `First published on ${platform} ${new Date(exactTime).toLocaleString()}`; } const age = this.video.publishedAge || this.video.meta?.match(/\b(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago\b/i)?.[0] || ''; if (age) return `First published on ${platform} ${age}`; if (precision === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(raw)) return `First published on ${platform} ${new Date(`${raw}T00:00:00`).toLocaleDateString()}`; return ''; }, sourceUnavailableLabel() { const a = this.video.sourceAvailability || {}; const observed = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const publicLabel = a.status === 'private' ? 'Public check: private' : a.status === 'removed' ? 'YouTube reports removed' : a.status === 'unavailable' ? 'Public check: uncertain' : ''; const browserLabel = a.browserStatus === 'accessible' ? 'Signed-in browser: accessible' : a.browserStatus === 'blocked' ? 'Signed-in browser: unavailable' : ''; if (!publicLabel && !browserLabel) return ''; const time = publicLabel && Number.isFinite(observed) ? ` · first observed ${new Date(observed).toLocaleString()}` : ''; return [publicLabel, browserLabel].filter(Boolean).join(' · ') + time; }, sourceAvailabilityTitle() { const a = this.video.sourceAvailability || {}; const lastAvailable = Date.parse(a.lastAvailableAt || ''); const firstUnavailable = Date.parse(a.firstUnavailableAt || a.lastCheckedAt || ''); const nextCheck = Date.parse(a.nextCheckAt || ''); const browserChecked = Date.parse(a.browserCheckedAt || ''); return `Public server check · ${a.confidence || 'not checked'} confidence. Last confirmed publicly available: ${Number.isFinite(lastAvailable) ? new Date(lastAvailable).toLocaleString() : 'not confirmed'}. First observed public restriction: ${Number.isFinite(firstUnavailable) ? new Date(firstUnavailable).toLocaleString() : 'unknown'}. ${nextCheck > Date.now() ? `Next public check: ${new Date(nextCheck).toLocaleString()}. ` : ''}${a.browserStatus ? `Signed-in browser status: ${a.browserStatus}${Number.isFinite(browserChecked) ? ` at ${new Date(browserChecked).toLocaleString()}` : ''}. ` : ''}${a.reason || a.browserReason || ''}`; } }, mounted() { if (this.showExpiry || (this.sourceLabel && (this.video.sourceSeenAt || this.video.seenAt)) || this.video.publishedAt || this.video.publishedAge) this.expiryTimer = setInterval(() => { this.now = Date.now(); }, this.showExpiry ? 1000 : 30_000); document.addEventListener('click', this.closeMenuOnOutsideClick); }, beforeUnmount() { clearInterval(this.expiryTimer); document.removeEventListener('click', this.closeMenuOnOutsideClick); }, methods: { toggleMenu() { this.menuOpen = !this.menuOpen; }, handleVideoLink(event) { if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); event.stopPropagation(); if (this.offlineStub) this.$root.switchOnlineAndPlay(this.video, { shorts: this.isShort }); else this.$root.openVideoCard(this.video, event); }, closeMenuOnOutsideClick(event) { if (this.menuOpen && !this.$el.contains(event.target)) this.menuOpen = false; }, runAction(action) { this.menuOpen = false; this.$root.performVideoAction(action, this.video); }, channelHref(video) { if (!video?.channelKey) return ''; const key = String(video.channelKey); const path = key.startsWith('@') ? `@${encodeURIComponent(key.slice(1))}` : key.split('/').map(encodeURIComponent).join('/'); return `/channel/${path}/videos`; }, avatarInitials(channel) { return String(channel || '?').trim().split(/\s+/).map(word => word[0]).join('').slice(0, 2).toUpperCase() || '?'; }, thumbnailSrc(video) { return video.thumbnail || '/image-placeholder.svg'; }, thumbnailError(event) { const image = event.currentTarget; if (image.dataset.placeholderTried) image.remove(); else { image.dataset.placeholderTried = 'true'; image.src = '/image-placeholder.svg'; } }, viewedLabel(count) { const value = Number(count) || 0; return `Viewed ${value} ${value === 1 ? 'time' : 'times'}`; }, formatExpiry(seconds) { const value = Math.max(0, Number(seconds) || 0); const hours = Math.floor(value / 3600); const minutes = Math.floor(value % 3600 / 60); const secs = value % 60; return `${hours}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`; }, postpone(video) { if (this.postponing) return; this.postponing = true; this.$emit('postpone', video); setTimeout(() => { this.postponing = false; }, 3000); } } } },
+        data: () => ({ historyOverviewExpanded: false, historyOverviewLoading: false, historyOverviewRefreshing: false, historyOverviewCachedAt: '', historyOverviewRequest: 0, historyOverviewError: '', historyOverview: null, historySummary: null, historySummaryLoading: false, historySummaryError: '', videos: [], homeInitialLoaded: false, homeVideosOffset: 0, homeVideosHasMore: false, homeVideosLoadingMore: false, homeVideosLoadError: "", homeVideosLoadToken: 0, xHomepageTopic: '', xHomepageTopicFeed: { videos: [], offset: 0, hasMore: false, loading: false, error: '', token: 0, loadedAt: '' }, externalHomeFeeds: { x: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 }, yahoo: { videos: [], offset: 0, hasMore: false, loading: false, error: "", token: 0 } }, likedVideos: [], likedLoading: false, likedError: '', likedLoadToken: 0, likedLoadedAt: 0, shortsVideos: [], shortsPlatforms: window.yourtubeShortsSources?.get() || {}, shortsSource: 'live', shortsLiveSessionStartedAt: 0, liveShortsSessionIds: [], liveShortsPlaylistIds: [], liveShortsPlaylistActive: false, shortsLoading: false, shortsLoadToken: 0, homepageCategories: [], magicPlaylistCards: [], magicPlaylistSignature: '', magicPlaylistRefreshAttemptedAt: 0, homepageCategoryVideos: [], homepageCategoryLoading: false, homepageCategoryError: '', homepageCategoryOffset: 0, homepageCategoryHasMore: false, homepageCategoryTotal: 0, homepageCategoryLoadedAt: '', homepageCategoryRequestToken: 0, homepageLayout: { captureId: '', capturedAt: '', sections: [] }, downloadedVideos: [], downloadedVisibleRows: 3, downloadedAutoLoadAt: 0, downloadedLoading: false, historyVideos: [], historyPage: { nextCursor: '', hasMore: false, loading: false, error: '', loadedAt: 0 }, playlists: [], dailyMix: { items: [], localCount: 0 }, dailyMixLoading: false, dailyMixError: '', dailyMixLoadPromise: null, selectedPlaylist: null, selectedPlaylistId: '', playlistLoading: false, deletingPlaylistId: '', playlistSaving: false, playlistPlayLoading: false, playlistRedownloadLoading: false, playlistRedownloadResult: null, playlistRedownloadPlaylistId: '', playlistDuplicating: false, playlistOperationError: '', playlistOperationPlaylistId: '', playlistStatus: '', playlistCaptureStatus: '', playlistCaptureError: '', playlistCaptureRequestId: '', playlistCaptureRequestedId: '', playlistCaptureTimeout: null, playlistPollTimer: null, playlistLoadToken: 0, playlistPollInFlight: false, showPlaylistCreate: false, playlistCreateKind: 'manual', smartPlaylistRules: { source: 'all', phrase: '', localOnly: false, unwatchedOnly: false, likedOnly: false, sort: 'newest', limit: 50 }, newPlaylistTitle: '', playlistVideoToAdd: null, playlistDialogSelectedId: '', playlistDialogNewTitle: '', downloadSortOrder: 'newest', downloadedKindFilter: 'all', downloadedSourceFilter: 'all', autoDeleteEnabled: false, autoDeleteUpdating: false, autoDeleteUpdatedAt: '', searchVideos: [], searchResultCache: null, localSearchPreview: [], localSearchTotal: 0, subscriptions: [], networkMode: 'online', backgroundTrafficPaused: Boolean(window.yourtubeBackgroundTraffic?.paused), serverReachable: true, serverFailureCount: 0, homeInitialLoaded: false, networkModeUpdating: false, modeTransitionTarget: '', networkNotice: '', offlinePreparation: { phase: 'comments', completed: 0, total: 0 }, skipCommentAvatars: false, skipCommentAvatarUpdating: false, modePollTimer: null, backgroundQueueExpanded: false, backgroundQueueLoading: false, backgroundQueueError: '', backgroundRetrying: {}, backgroundQueueTimer: null, backgroundQueue: { updatedAt: '', totalItems: 0, groups: [] }, stats: { localFiles: 0, localVideos: 0, localShorts: 0, mediaBytes: 0, mediaIntegrity: { verified: 0, containerChecked: 0, unchecked: 0, failed: 0 }, historicalViews: 0, extensionVideos: 0, activeDownloads: 0, pausedDownloads: 0, queuedDownloads: 0, activeChannelCaptures: 0, durationLookupActive: false, pendingDurations: 0, downloadMetadata: { ready: 0, total: 0, pending: 0, active: false, phase: '', message: '' } }, error: '', actionNotice: '', actionError: false, noticeTimers: {}, mediaStorageNoticeCompact: false, dismissedNetworkNotice: '', refreshing: false, refreshTimer: null, searchPollTimer: null, searchLivePollTimer: null, searchDebounceTimer: null, searchCollectionTimer: null, searchHistoryTimer: null, searchRequestToken: 0, searchTerm: '', searchSessionId: '', searchSelectionRecorded: false, searchHistoryRecordedId: '', searchHistory: [], searchHistoryLoading: false, searchFocused: false, searchDropdownVisible: false, searchOutsideHandler: null, searchOffset: 0, searchVisibleRows: 3, searchTotal: 0, searchHasMore: false, searchResultsReady: false, searchStableCount: 0, searchLastSignature: '', searchLoading: false, searchError: '', searchSessionComplete: false, searchSessionAcknowledged: false, searchSource: 'youtube', activeSearchSource: 'youtube', currentView: 'home', channelKey: '', channelTab: 'videos', channelData: null, channelVideos: [], channelCaptures: [], channelCaptureId: '', channelCaptureStatus: '', channelCaptureError: '', channelLoading: false, channelPollTimer: null, channelOpenTimeout: null, channelLoadToken: 0, channelTabs: [{ key: 'home', label: 'Home' }, { key: 'videos', label: 'Videos' }, { key: 'shorts', label: 'Shorts' }, { key: 'streams', label: 'Live' }, { key: 'playlists', label: 'Playlists' }, { key: 'community', label: 'Community' }], query: '', activeChip: 'all', forYouAgeFilter: '', homeExpanded: {}, homeViewportWidth: window.innerWidth || 1280, subscriptionsExpanded: false, clipsVisible: false, collapsedSections: {}, topics: ['Music', 'Gaming', 'News', 'Live', 'Sports', 'Learning', 'Movies & TV', 'Podcasts'], youLinks: ['Your channel', 'History', 'Playlists', 'Daily Mix', 'Watch later', 'Liked videos', 'Your videos'], exploreLinks: ['Music', 'Movies & TV', 'Live'] }),
         computed: {
           homepageChips() {
             const fallback = [
@@ -1418,7 +1582,7 @@ function normalizeChannelDisplay(value) {
               }
               else if (action === 'watch-later') response = await fetch('/api/playlists/watch-later/items', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ videoId: video.id }) });
               else if (action === 'download' && video.sourceProvider === 'torrent' && /^[a-f0-9]{40}$/i.test(String(video.sourceId || ''))) response = await fetch(`/api/torrents/${encodeURIComponent(video.sourceId)}/redownload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ videoId: video.id }) });
-              else if (action === 'download') response = await fetch(`/api/downloads/${encodeURIComponent(video.id)}`, { method: 'POST' });
+              else if (action === 'download') response = await fetch(`/api/downloads/${encodeURIComponent(video.id)}?retry=1`, { method: 'POST' });
               else if (action === 'not-interested' || action === 'dont-recommend-channel') response = await fetch('/api/video-feedback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ videoId: video.id, action }) });
               else return;
               const result = await response.json().catch(() => ({}));
@@ -3524,28 +3688,45 @@ function normalizeChannelDisplay(value) {
           async toggleHistoryOverview() {
             this.historyOverviewExpanded = !this.historyOverviewExpanded;
             if (this.historyOverviewExpanded) await this.loadHistoryOverview();
-            else {
-              this.historyOverviewRequest++;
-              this.historyOverviewLoading = false;
-              this.historyOverview = null;
-            }
           },
           async loadHistoryOverview() {
-            if (this.historyOverviewLoading) return;
-            const request = ++this.historyOverviewRequest;
+            if (this.historyOverviewLoading || this.historyOverviewRefreshing) return;
             this.historyOverviewLoading = true;
-            this.historyOverview = null;
             this.historyOverviewError = '';
             try {
-              const response = await fetch(`/api/history/overview?refresh=${Date.now()}`, { cache: 'no-store' });
+              const response = await fetch('/api/history/overview', { cache: 'no-store' });
               const result = await response.json();
-              if (!response.ok) throw new Error(result.error || 'Library details could not be loaded.');
-              if (request === this.historyOverviewRequest) this.historyOverview = result;
+              if (!response.ok) throw new Error(result.error || 'Saved library statistics could not be loaded.');
+              if (result.snapshot) {
+                this.historyOverview = result.snapshot.overview;
+                this.historyOverviewCachedAt = result.snapshot.cachedAt;
+                if (!result.snapshot.overview?.insights || result.snapshot.overview?.comments?.sampleLimit !== 12) await this.refreshHistoryOverview();
+              } else {
+                await this.refreshHistoryOverview();
+              }
             } catch (error) {
-              if (request === this.historyOverviewRequest) this.historyOverviewError = error.message || 'Library details could not be loaded.';
-            } finally {
-              if (request === this.historyOverviewRequest) this.historyOverviewLoading = false;
-            }
+              this.historyOverviewError = error.message || 'Saved library statistics could not be loaded.';
+            } finally { this.historyOverviewLoading = false; }
+          },
+          async refreshHistoryOverview() {
+            if (this.historyOverviewRefreshing) return;
+            this.historyOverviewRefreshing = true;
+            this.historyOverviewError = '';
+            try {
+              const response = await fetch('/api/history/overview/refresh', { method: 'POST', cache: 'no-store' });
+              const result = await response.json();
+              if (!response.ok || !result.snapshot) throw new Error(result.error || 'Library statistics could not be refreshed.');
+              this.historyOverview = result.snapshot.overview;
+              this.historyOverviewCachedAt = result.snapshot.cachedAt;
+            } catch (error) {
+              this.historyOverviewError = error.message || 'Library statistics could not be refreshed.';
+            } finally { this.historyOverviewRefreshing = false; }
+          },
+          formatHistorySnapshotTime(value) {
+            const date = new Date(value);
+            return Number.isFinite(date.getTime()) ? date.toLocaleString(undefined, {
+              dateStyle: 'medium', timeStyle: 'short'
+            }) : '';
           },
           formatReadingEstimate(value) {
             const minutes = Math.max(0, Math.ceil(Number(value) || 0));

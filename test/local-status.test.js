@@ -8,6 +8,7 @@ function createTab() {
   const listeners = new Map();
   const events = [];
   const writes = [];
+  const warnings = [];
   const window = {
     addEventListener(type, handler) { listeners.set(type, handler); },
     dispatchEvent(event) { events.push(event); }
@@ -22,10 +23,22 @@ function createTab() {
     document: { addEventListener() {}, visibilityState: 'visible' },
     navigator: {}, crypto: { randomUUID: () => 'test-tab' },
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
-    clearTimeout, setTimeout, setInterval, clearInterval
+    console: { warn(...args) { warnings.push(args); } }, clearTimeout, setTimeout, setInterval, clearInterval
   });
-  return { controller: window.yourtubeBackgroundTraffic, values, listeners, events, writes };
+  return { controller: window.yourtubeBackgroundTraffic, values, listeners, events, writes, warnings };
 }
+
+test('cancelled polls remain retryable without warning about expected aborts', async () => {
+  const tab = createTab();
+  const result = await tab.controller.run('activity-bubbles', async () => {
+    throw Object.assign(new Error('Fetch is aborted'), { name: 'AbortError' });
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'aborted');
+  assert.equal(tab.warnings.length, 0);
+  await tab.controller.run('actual-error', async () => { throw new Error('unexpected'); });
+  assert.equal(tab.warnings.length, 1);
+});
 
 test('local status changes are stored only when the value changes', () => {
   const tab = createTab();

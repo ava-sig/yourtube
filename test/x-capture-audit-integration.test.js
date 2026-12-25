@@ -25,6 +25,7 @@ test('X checkpoints survive retries and link to their originating acquisition', 
   const sourceUrl = 'https://x.com/example/status/' + sourceId;
   const originRun = randomUUID();
   const originAcquisition = randomUUID();
+  const orphanCapture = randomUUID();
   db.prepare("INSERT INTO app_settings VALUES ('media_storage_preference', 'local', ?)").run(now);
   db.prepare(`INSERT INTO videos (video_id, url, title, channel, thumbnail, avatar, duration, meta, kind, section, topic, position, first_seen, last_seen)
     VALUES (?, ?, 'Fixture', '', '', '', '', '', 'short', '', '', 0, ?, ?)`).run(videoId, sourceUrl, now, now);
@@ -35,6 +36,10 @@ test('X checkpoints survive retries and link to their originating acquisition', 
     VALUES (?, 'x', 'replies', ?, 'queued', '', '', ?, ?)`).run(videoId, sourceUrl, now, now);
   db.prepare('INSERT INTO x_acquisition_observations VALUES (?, ?, ?, ?, ?)')
     .run(videoId, originRun, originAcquisition, now, now);
+  db.prepare(`INSERT INTO browser_capture_audit
+    (capture_id, run_id, video_id, provider, objective, started_at) VALUES (?, ?, ?, 'x', 'replies', ?)`)
+    .run(orphanCapture, originRun, videoId, now);
+  db.prepare('INSERT INTO browser_capture_origins VALUES (?, ?, ?)').run(orphanCapture, originRun, originAcquisition);
   const listener = createServer();
   listener.listen(0, '127.0.0.1');
   await once(listener, 'listening');
@@ -62,6 +67,13 @@ test('X checkpoints survive retries and link to their originating acquisition', 
       if (Date.now() > deadline || child.exitCode !== null) throw new Error('Server did not start: ' + output);
       await delay(100);
     }
+    const recovered = db.prepare('SELECT outcome, finished_at, metrics_json FROM browser_capture_audit WHERE capture_id=?').get(orphanCapture);
+    assert.equal(recovered.outcome, 'interrupted');
+    assert.ok(recovered.finished_at);
+    assert.equal(JSON.parse(recovered.metrics_json).stopReason, 'orphaned-capture');
+    const recoveryEvent = db.prepare(`SELECT details_json FROM system_action_ledger
+      WHERE action='acquisition.capture.finished' AND entity_id=?`).get(orphanCapture);
+    assert.equal(JSON.parse(recoveryEvent.details_json).acquisitionId, originAcquisition);
     const runId = randomUUID();
     const claim = await (await fetch(origin + '/api/extension/metadata-capture-jobs?runId=' + runId)).json();
     assert.equal(claim.job?.runId, runId, output);

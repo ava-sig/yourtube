@@ -391,7 +391,33 @@ body .watch-content { max-width: 1840px; }
 .viewing-overview-toggle svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; transition: transform 220ms ease; }
 .viewing-overview.is-expanded .viewing-overview-toggle svg { transform: rotate(180deg); }
 .history-overview-details { display: grid; gap: 20px; padding-top: 20px; border-top: 1px solid #ffffff18; animation: history-overview-reveal 260ms cubic-bezier(.2,.7,.25,1) both; }
+.history-snapshot-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #aab6c2; }
+.history-snapshot-controls button:disabled { opacity: .6; cursor: wait; }
 @keyframes history-overview-reveal { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+.history-insights, .history-insights-panel { display: grid; min-width: 0; gap: 16px; }
+.history-insights-tabs, .history-chart-switch { display: flex; align-items: center; gap: 4px; padding: 4px; border: 1px solid #ffffff16; border-radius: 14px; background: #080e14a6; }
+.history-insights-tabs { width: fit-content; max-width: 100%; overflow-x: auto; }
+.history-insights-tabs button, .history-chart-switch button { flex: 0 0 auto; padding: 9px 16px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #aab8c5; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; transition: background .2s, color .2s, border-color .2s; }
+.history-insights-tabs button[aria-selected="true"], .history-chart-switch button[aria-pressed="true"] { border-color: #e2c78e38; background: linear-gradient(135deg, #c8a66726, #889fb515); color: #f4dfb1; box-shadow: inset 0 1px #ffffff12, 0 3px 12px #0003; }
+.history-insights-tabs button:hover, .history-chart-switch button:hover { color: #fff1d2; }
+.history-insights button:focus-visible { outline: 2px solid #e6ca91; outline-offset: 2px; }
+.history-insights-panel { animation: history-overview-reveal .25s ease both; }
+.history-chart-card { background: radial-gradient(ellipse at 90% 0%, #bda06b18, transparent 55%), linear-gradient(145deg, #ffffff09, #ffffff03); }
+.history-chart-heading, .history-chart-caption { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.history-chart-heading { flex-wrap: wrap; }
+.history-chart-heading h4 { margin-bottom: 0; }
+.history-chart-switch button { padding: 5px 10px; font-size: 11px; }
+.history-chart-bars { display: flex; align-items: stretch; gap: clamp(4px, 1vw, 14px); height: 150px; margin: 20px 0 10px; padding: 8px 5px 0; border-bottom: 1px solid #ffffff24; background: repeating-linear-gradient(to top, transparent 0, transparent 36px, #ffffff0b 37px, transparent 38px); }
+.history-chart-column { display: flex; flex: 1 1 0; min-width: 0; align-items: flex-end; justify-content: center; padding: 0; border: 0; background: transparent; cursor: pointer; }
+.history-chart-column span { display: block; width: min(100%, 38px); border-radius: 6px 6px 0 0; background: linear-gradient(180deg, #83accb, #45647e); opacity: .7; transform-origin: bottom; animation: history-bar-rise .45s cubic-bezier(.2,.7,.25,1) both; transition: opacity .2s, filter .2s; }
+.history-chart-column:hover span, .history-chart-column.is-selected span { opacity: 1; background: linear-gradient(180deg, #f1d59c, #a8874d); filter: drop-shadow(0 0 7px #d5b47930); }
+.history-chart-caption { color: #aab8c5; font-size: 12px; }
+.history-chart-caption strong { color: #f0d7a7; font-variant-numeric: tabular-nums; }
+@keyframes history-bar-rise { from { transform: scaleY(0); opacity: .2; } to { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) {
+  .history-insights-panel, .history-chart-column span { animation: none; }
+  .history-insights-tabs button, .history-chart-switch button, .history-chart-column span { transition: none; }
+}
 .history-overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .history-detail-card { min-width: 0; padding: 18px 19px; border: 1px solid #ffffff12; border-radius: 16px; background: linear-gradient(145deg, #ffffff09, #ffffff03); box-shadow: inset 0 1px #ffffff08; }
 .history-detail-kicker { display: block; margin-bottom: 7px; color: #aebdcb; font-size: 10px; font-weight: 760; letter-spacing: .14em; }
@@ -428,8 +454,12 @@ body .watch-content { max-width: 1840px; }
 .history-comment-samples blockquote p { display: -webkit-box; margin: 0 0 7px; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; font-size: 12px; line-height: 1.55; }
 .history-comment-samples cite { color: #aab7c4; font-size: 11px; font-style: normal; }
 .history-comment-carousel { display: grid; gap: 14px; padding-top: 17px; border-top: 1px solid #ffffff12; }
-.history-comment-carousel blockquote { margin: 0 0 10px; padding: 3px 12px; border-left: 2px solid #d9c77c8a; color: #d8dfe7; }
-.history-comment-carousel blockquote p { margin: 0 0 7px; font-size: 13px; line-height: 1.55; }
+.history-comment-carousel-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.history-comment-card { display: flex; flex-direction: column; min-width: 0; gap: 8px; padding: 8px 12px; border-left: 2px solid #d9c77c8a; border-radius: 0 8px 8px 0; color: #d8dfe7; text-decoration: none; }
+.history-comment-card:hover, .history-comment-card:focus-visible { background: #ffffff0b; border-color: #e5d38d; }
+.history-comment-carousel blockquote { min-width: 0; margin: 0; color: #d8dfe7; }
+.history-comment-carousel blockquote p { display: -webkit-box; margin: 0 0 7px; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55; }
+.history-comment-card-source { margin-top: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d9c77c; font-size: 11px; }
 .history-comment-carousel cite { color: #aab7c4; font-size: 11px; font-style: normal; }
 .history-carousel-controls { display: flex; align-items: center; gap: 9px; }
 .history-carousel-controls button { display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid #ffffff25; border-radius: 50%; background: #ffffff0a; color: #e7edf4; font-size: 21px; cursor: pointer; }
@@ -784,6 +814,7 @@ body .mini-player-actions button:hover { border-color: #ffffff14; background: #f
   .viewing-overview-toggle { min-height: 34px; gap: 5px; padding: 0 9px; font-size: 11px; }
   .history-overview-grid { grid-template-columns: minmax(0, 1fr); }
   .history-comment-samples { grid-template-columns: minmax(0, 1fr); }
+  .history-comment-carousel-grid { grid-template-columns: minmax(0, 1fr); }
   .history-comment-samples-head { align-items: flex-start; flex-direction: column; gap: 4px; }
   .history-detail-card { padding: 16px; }
 }

@@ -16,9 +16,21 @@ The header notification bell opens a browser-local inbox of up to 100 recent not
 
 This guide covers installation, configuration, integrations, storage and operating details. For a tour of the app, start with the overview.
 
-## Panopticon
+## Planned headless discovery nodes
 
-The Shorts and playlist backgrounds use Panopticon to display publication dates, discovery sources, platform names and available engagement counts. The server stores compact metadata fields in `video_wallpaper_metadata`, maintained by SQLite triggers when video metadata changes. A worker fills historical entries in batches without blocking HTTP requests. Missing source values remain absent.
+A proposed headless deployment would reuse the server, stub database, acquisition ledger and scheduler on a VPS. It would omit the personal player and viewing-history services. Chrome and the extension could still run for sources that depend on rendered pages. Headless here describes the YourTube deployment; browser display requirements are a separate choice.
+
+The proposed flow has three parts.
+
+1. A discovery node captures stubs and records source IDs, URLs, observation times and available metadata.
+2. A syndication feed distributes selected public records to subscribing personal instances. Consumers retain provenance and deduplicate by source identity.
+3. Each personal instance applies its own preferences and manages downloads, storage and playback locally.
+
+Syndication describes distribution of records. Federation would let independent instances participate as peers with their own identities and publishing decisions. A node could publish to multiple subscribers without becoming a federated peer. Personal history and private library data would stay local by default.
+
+These are design proposals. The current scheduler and extension operate against the local YourTube instance. A deployment role, remote feed format and subscription workflow have not been implemented.
+
+## Browser and player caching
 
 The player reuses up to 256 rendered Shorts layouts during a session. Playlist headers reuse their layout until their source words change. Shorts storage availability is resolved in batches across mounted directories.
 
@@ -46,6 +58,8 @@ npm start
 For development, run `npm run dev`. Its bounded watcher observes `server.js`, `lib/`, and `scripts/`, then gracefully restarts the server after backend edits. The watcher uses a 2.5-second shutdown checkpoint; interrupted downloads and metadata work resume after restart. Refresh the browser after frontend edits; changes under `data/` do not trigger a restart.
 
 Stop the server with **Ctrl-C**. `npm start` gives active tasks up to 30 seconds to stop cleanly, preserves partial downloads, and saves restart state before closing SQLite. Interrupted downloads and background metadata work resume on the next start; integrity checks restart from the beginning. Set `YOURTUBE_SHUTDOWN_TIMEOUT_MS` to change the grace period in milliseconds (minimum one second). Pressing Ctrl-C again forces remaining processes to stop after the recovery state is saved.
+
+**Stop & skip** interrupts the video transfer and advances the player. When usable video was captured, the background finalizer requests audio through the captured video length if needed, trims the audio, and verifies the resulting file. If it cannot finalize, it preserves the captured files and pauses the item. Saved partials have their own SHA-256 and duration, separate from the complete source fingerprint. A checksum identifies the saved bytes and cannot establish that the original video was fully downloaded.
 
 Open <http://127.0.0.1:4173>. The server binds to loopback by default. To use YourTube from another device on your trusted home network:
 
@@ -113,7 +127,7 @@ The current source manifest is version **0.5.78**.
 
 Its toolbar popup shows server connectivity, network mode, queue counts, active browser captures, recent extension events, and the oldest video-length jobs.
 
-The Browser work section can pause new video-length capture tabs and set their concurrency from one to five; existing tabs stay open.
+The Browser captures card offers tab-limit pills for 5, 10, 20, and 30 simultaneous metadata tabs. The limit is saved in extension storage. Browser work can pause new tabs while existing tabs finish. Active FCAC requests may use one additional reserved tab. Server-side comment expansion retains its separate ceiling of five workers.
 
 If its background worker does not respond, the popup probes localhost directly and tells you to reload the extension instead of reporting a false server outage.
 
@@ -145,7 +159,7 @@ It sends structured records to `127.0.0.1:4173`; it does not send credentials.
 
 Homepage and search captures update the local stub database asynchronously.
 
-Channel-page prefetch uses one channel tab at a time; missing video-length jobs can use up to five configurable inactive metadata-capture tabs alongside channel work.
+Channel-page prefetch uses one channel tab at a time; metadata capture uses the configured browser tab limit alongside channel work.
 
 On X, hover a post containing a video or open its status page and use the YourTube circle over its player.
 
@@ -378,6 +392,8 @@ See [Third-party notices](../THIRD_PARTY_NOTICES.md) for bundled and runtime com
 See [Architecture](ARCHITECTURE.md) for the data flow and tables, [Features](FEATURES.md) for the implemented user-facing behavior, and [Decision record](DECISIONS.md) for the reasons behind the main choices and current limits.
 
 ## Operating controls
+
+**Media download limit** in the Settings panel controls simultaneous app-managed media downloads across YouTube, X and Yahoo Finance. Choose 5, 10, 20 or 30. The default is 5, and the server persists the setting in SQLite. Queued work waits for a slot. Lowering the limit lets existing transfers finish before starting more. Torrent collection transfers remain governed by their separate torrent worker and client.
 
 - **Online / Offline:** Online mode requires a successful connectivity check. If connectivity drops while Online is selected, YourTube switches Offline and returns Online automatically when the connection comes back. A deliberate Offline choice is remembered and will not be overridden by reconnection. Offline mode pauses discovery and retry work, limits search and Up next to local material, and prepares lengths, comments, thumbnails, and avatars for downloaded files. A status page reports background work. “Go offline immediately” pauses preparation and resumes it next time Online is enabled.
 - **Auto-delete:** When enabled, downloaded media expires after 24 hours. Turning it off clears active expiration deadlines. Deleting media preserves its stub and local viewing history.

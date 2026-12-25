@@ -1,7 +1,35 @@
 const $ = selector => document.querySelector(selector);
 let currentMode = 'preparing';
 let refreshing = false;
-let currentCaptureSettings = { paused: false, maxTabs: 2 };
+let currentCaptureSettings = { paused: false, maxTabs: YourTubeCaptureLimits.defaultLimit };
+let captureSettingsSaving = false;
+let captureWorkerUnavailable = true;
+let captureSettingsRevision = 0;
+const captureLimitButtons = [...document.querySelectorAll('[data-capture-limit]')];
+
+function renderCaptureControls() {
+  const limit = YourTubeCaptureLimits.normalize(currentCaptureSettings.maxTabs);
+  const disabled = captureSettingsSaving || captureWorkerUnavailable;
+  $('#capture-toggle').textContent = currentCaptureSettings.paused ? 'Resume' : 'Pause';
+  $('#capture-toggle').title = currentCaptureSettings.paused ? 'Resume browser metadata capture tabs' : 'Pause opening new browser metadata capture tabs';
+  $('#capture-toggle').disabled = disabled;
+  $('#capture-limit-label').textContent = YourTubeCaptureLimits.choices.includes(limit) ? 'Tab limit' : `Tab limit · ${limit} currently`;
+  captureLimitButtons.forEach(button => {
+    button.setAttribute('aria-pressed', String(Number(button.dataset.captureLimit) === limit));
+    button.disabled = disabled;
+  });
+}
+
+function summarizeCaptures(captures) {
+  const counts = new Map();
+  for (const capture of captures) {
+    const provider = capture.provider === 'x' ? 'X replies' : 'YouTube metadata';
+    const status = capture.challenge ? 'verification' : capture.redirected ? 'redirected' : capture.tabStatus || 'loading';
+    const key = `${provider} · ${status}`;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return [...counts].map(([label, count]) => `${count} × ${label}`).join(' · ');
+}
 
 function sendMessage(message, timeoutMs = 7000) {
   return new Promise((resolve, reject) => {
@@ -131,13 +159,10 @@ function render(data) {
   const autoAcquisition = data.autoAcquisition || { enabled: false, status: 'unavailable', message: 'Extension worker unavailable.' };
   $('#version').textContent = `v${data.extensionVersion || chrome.runtime.getManifest().version}`;
   $('#page-badge').textContent = data.currentPage || '—';
-  const captureLimit = Math.max(1, Math.min(5, Number(currentCaptureSettings.maxTabs) || 2));
-  const commentLimit = serverLimit(data, captureLimit);
-  $('#capture-toggle').textContent = currentCaptureSettings.paused ? 'Resume' : 'Pause';
-  $('#capture-toggle').title = currentCaptureSettings.paused ? 'Resume browser metadata capture tabs' : 'Pause opening new browser metadata capture tabs';
-  $('#capture-limit').value = String(captureLimit);
-  $('#capture-toggle').disabled = Boolean(data.workerUnavailable);
-  $('#capture-limit').disabled = Boolean(data.workerUnavailable);
+  const captureLimit = YourTubeCaptureLimits.normalize(currentCaptureSettings.maxTabs);
+  const commentLimit = serverLimit(data, Math.min(5, captureLimit));
+  captureWorkerUnavailable = Boolean(data.workerUnavailable);
+  renderCaptureControls();
   const autoToggle = $('#auto-acquisition-toggle');
   autoToggle.setAttribute('aria-checked', String(autoAcquisition.enabled === true));
   autoToggle.setAttribute('aria-label', autoAcquisition.enabled ? 'Pause automatic source acquisition' : 'Resume automatic source acquisition');
@@ -178,7 +203,7 @@ function render(data) {
   if (!acquisitionSchedule.length) scheduleContainer.textContent = 'Source schedules are unavailable.';
   $('#capture-control-note').textContent = currentCaptureSettings.paused
     ? `New metadata capture tabs paused · ${data.captures?.length || 0} existing tab${data.captures?.length === 1 ? '' : 's'} continue. Comment expansion continues in the background while you browse.`
-    : `Browser metadata captures · up to ${captureLimit} tabs shared by YouTube lookups and provider replies. Comment expansion runs in the background while you browse, up to ${commentLimit} at once; new batches start about once a minute.`;
+    : `Browser metadata captures · up to ${captureLimit} shared tabs, plus one reserved for active user requests. Background comment expansion runs up to ${commentLimit} at once; new batches start about once a minute.`;
   const connection = $('#connection');
   const server = data.server;
   if (!data.serverReachable) {
@@ -234,7 +259,7 @@ function render(data) {
     $('#capture-detail').textContent = data.workerUnavailable
       ? 'Extension worker unavailable'
       : data.captures?.length
-      ? data.captures.map(capture => `${capture.provider === 'x' ? 'X replies' : 'YouTube metadata'} · ${capture.challenge ? 'waiting for verification' : capture.redirected ? 'redirected · waiting' : capture.tabStatus}`).join(' · ')
+      ? summarizeCaptures(data.captures)
       : data.metadataQueueBusy
         ? `Queue worker checking for ${data.metadataQueueBusyForSeconds || 0}s · ${data.metadataQueueState?.message || 'reading queue'}`
         : currentCaptureSettings.paused
@@ -368,6 +393,8 @@ function render(data) {
 async function refreshDiagnostics() {
   if (refreshing) return;
   refreshing = true;
+  const settingsRevision = captureSettingsRevision;
+  const renderSnapshot = data => render(settingsRevision === captureSettingsRevision ? data : { ...data, captureSettings: currentCaptureSettings });
   $('#refresh').disabled = true;
   try {
     let data = null;
@@ -375,14 +402,14 @@ async function refreshDiagnostics() {
     try { data = await sendMessage({ type: 'yourtube:get-diagnostics' }); }
     catch (error) { workerError = error; }
     if (!workerError && data?.serverReachable) {
-      render(data);
+      renderSnapshot(data);
       return;
     }
     let server;
     try {
       server = await readServerDiagnosticsDirectly();
     } catch (serverError) {
-      render({
+      renderSnapshot({
         ...data,
         extensionVersion: data?.extensionVersion || chrome.runtime.getManifest().version,
         extensionMode: data?.extensionMode || currentMode,
@@ -393,7 +420,7 @@ async function refreshDiagnostics() {
       });
       return;
     }
-    render({
+    renderSnapshot({
       ...data,
       extensionVersion: data?.extensionVersion || chrome.runtime.getManifest().version,
       extensionMode: server.mode || data?.extensionMode || currentMode,
@@ -461,17 +488,25 @@ copyLinkButton.addEventListener('click', async () => {
   }
 });
 async function saveCaptureSettings(settings) {
-  $('#capture-toggle').disabled = true;
-  $('#capture-limit').disabled = true;
+  if (captureSettingsSaving || captureWorkerUnavailable) return;
+  captureSettingsSaving = true;
+  captureSettingsRevision++;
+  renderCaptureControls();
   try {
     const result = await sendMessage({ type: 'yourtube:set-metadata-capture-settings', ...settings });
     if (!result.ok) throw new Error(result.error || 'Capture settings could not be saved.');
     currentCaptureSettings = result.settings || currentCaptureSettings;
-    setNotice('#action-feedback', currentCaptureSettings.paused
-      ? 'New browser metadata capture tabs paused. Any open tabs will continue.'
-      : `Browser metadata captures resumed, with up to ${currentCaptureSettings.maxTabs} shared tabs.`);
+    setNotice('#action-feedback', settings.maxTabs !== undefined
+      ? `Browser capture limit set to ${currentCaptureSettings.maxTabs} tabs. Open tabs will finish normally.`
+      : currentCaptureSettings.paused
+        ? 'New browser metadata capture tabs paused. Any open tabs will continue.'
+        : `Browser metadata captures resumed, with up to ${currentCaptureSettings.maxTabs} shared tabs.`);
   } catch (error) {
     setNotice('#action-feedback', error.message);
+  } finally {
+    captureSettingsRevision++;
+    captureSettingsSaving = false;
+    renderCaptureControls();
   }
   await refreshDiagnostics();
 }
@@ -479,9 +514,10 @@ async function saveCaptureSettings(settings) {
 $('#capture-toggle').addEventListener('click', () => {
   void saveCaptureSettings({ paused: !currentCaptureSettings.paused });
 });
-$('#capture-limit').addEventListener('change', event => {
-  void saveCaptureSettings({ maxTabs: Number(event.currentTarget.value) });
-});
+captureLimitButtons.forEach(button => button.addEventListener('click', () => {
+  const maxTabs = Number(button.dataset.captureLimit);
+  if (maxTabs !== currentCaptureSettings.maxTabs) void saveCaptureSettings({ maxTabs });
+}));
 $('#auto-acquisition-toggle').addEventListener('click', async () => {
   const button = $('#auto-acquisition-toggle');
   const enabled = button.getAttribute('aria-checked') !== 'true';

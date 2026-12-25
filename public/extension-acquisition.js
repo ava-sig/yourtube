@@ -9,11 +9,12 @@
       const supported = Boolean(state);
       const enabled = Boolean(state?.enabled);
       button.disabled = pending || !supported;
+      button.dataset.availability = supported ? (pending ? 'updating' : 'ready') : 'unavailable';
       button.setAttribute('aria-checked', String(enabled));
-      button.setAttribute('aria-label', enabled ? 'Pause automatic source acquisition' : 'Resume automatic source acquisition');
+      button.setAttribute('aria-label', 'Automatic discovery');
       button.title = error || (enabled
-        ? `Automatic acquisition on · YouTube and both Yahoo Finance video catalogues check every five minutes. X checks the current Explore topics hourly and retries incomplete topics with backoff. ${state?.message || ''}`
-        : 'Automatic acquisition off · click to collect YouTube homepage stubs and Yahoo Finance Videos/Latest stubs every five minutes, plus one X trending topic each day and its video hashtag subtopics. Temporary source tabs close after each capture.');
+        ? `Automatic discovery is active. ${state?.message || 'The extension checks configured sources on its schedule.'}`
+        : 'Automatic discovery is paused. Scheduled source checks are stopped.');
       button.dataset.state = enabled ? 'on' : 'off';
     }
   }

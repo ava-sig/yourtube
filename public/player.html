@@ -9,6 +9,9 @@
     <script src="/shorts-source-filters.js"></script>
     <link rel="stylesheet" href="/sidebar-compact.css" />
     <link rel="stylesheet" href="/notification-center.css" />
+    <link rel="stylesheet" href="/header-chrome.css" />
+    <script defer src="/header-chrome.js"></script>
+    <script defer src="/media-download-limit.js"></script>
     <script src="/notification-center.js"></script>
     <script defer src="/connection-notice.js"></script>
     <script src="/background-traffic.js"></script>
@@ -913,17 +916,34 @@
         <button id="watch-search-toggle" class="watch-search-toggle" type="button" role="switch" aria-checked="true" aria-label="Search YouTube"><span class="mode-label">Local</span><span class="watch-search-switch" aria-hidden="true"></span><span class="mode-label active">YouTube</span></button>
         <div id="search-dropdown" class="search-dropdown" hidden><div id="search-dropdown-status" class="search-dropdown-status" aria-live="polite"></div><div id="search-dropdown-results" class="search-dropdown-results"></div></div>
       </form>
-      <button id="background-status" class="background-status" type="button" title="Open YourTube system status"><span id="background-status-dot" class="background-status-dot" aria-hidden="true"></span><span id="background-status-copy" class="background-status-copy">Checking background systems…</span><span class="background-status-open" aria-hidden="true"><svg class="ui-icon"><use href="#yt-icon-external"></use></svg></span></button>
-      <div class="header-mode-controls">
-        <button id="auto-delete-toggle" class="auto-delete-toggle" type="button" role="switch" aria-checked="false" aria-label="Automatically delete media after 24 hours"><span>Auto-delete</span><span class="network-mode-switch" aria-hidden="true"></span></button>
-        <button id="auto-acquisition-toggle" class="auto-acquisition-toggle" type="button" role="switch" data-auto-acquisition-toggle aria-checked="false" aria-label="Automatic source acquisition" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2M20.5 12h-2M12 20.5v-2M3.5 12h2M17.9 6.1l-1.4 1.4"/></svg></button>
-        <button id="background-traffic-toggle" class="background-traffic-toggle" type="button" role="switch" aria-checked="false" aria-label="Pause automatic updates" title="Pause automatic in-app requests across tabs. Server jobs and extension activity continue."><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="traffic-icon-pause" d="M8 5v14M16 5v14" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.2"/><path class="traffic-icon-play" d="M7 4.8v14.4L19 12 7 4.8Z" fill="currentColor"/></svg></button>
+      <div class="header-actions">
+        <div class="header-settings" data-header-settings>
+          <!-- header-settings-trigger -->
+          <section class="header-settings-panel" aria-label="Settings" hidden>
+            <div class="header-settings-heading">Settings <small>Application controls</small></div>
+            <div class="media-download-limit" data-media-download-limit>
+              <strong>Media download limit</strong><small>Simultaneous downloads across all sources.</small>
+              <div class="media-download-limit-options" role="group" aria-label="Simultaneous media downloads">
+                <button type="button" data-download-limit="5" aria-pressed="false" disabled>5</button>
+                <button type="button" data-download-limit="10" aria-pressed="false" disabled>10</button>
+                <button type="button" data-download-limit="20" aria-pressed="false" disabled>20</button>
+                <button type="button" data-download-limit="30" aria-pressed="false" disabled>30</button>
+              </div>
+              <span class="media-download-limit-message" aria-live="polite"></span>
+            </div>
+            <button id="background-status" class="background-status" type="button" title="Open YourTube system status"><span id="background-status-dot" class="background-status-dot" aria-hidden="true"></span><span id="background-status-copy" class="background-status-copy">Checking background systems…</span><span class="background-status-open" aria-hidden="true"><svg class="ui-icon"><use href="#yt-icon-external"></use></svg></span></button>
+            <button id="auto-delete-toggle" class="auto-delete-toggle" type="button" role="switch" aria-checked="false" aria-label="Automatically delete media after 24 hours"><span>Auto-delete</span><span class="network-mode-switch" aria-hidden="true"></span></button>
+            <button id="auto-acquisition-toggle" class="auto-acquisition-toggle" type="button" role="switch" data-auto-acquisition-toggle data-availability="unavailable" aria-checked="false" disabled aria-label="Automatic discovery" aria-description="Find new video entries through the browser extension."><span class="header-setting-copy"><strong>Automatic discovery</strong><small>Find new video entries through the browser extension.</small></span><span class="header-setting-state" aria-hidden="true"></span><span class="header-setting-switch" aria-hidden="true"></span></button>
+            <button id="background-traffic-toggle" class="background-traffic-toggle" type="button" role="switch" aria-checked="false" aria-label="Background refresh" aria-description="Refresh app data automatically across tabs. Server jobs and extension activity continue when paused."><span class="header-setting-copy"><strong>Background refresh</strong><small>Refresh app data automatically across tabs.</small></span><span class="header-setting-state" aria-hidden="true"></span><span class="header-setting-switch" aria-hidden="true"></span></button>
+          </section>
+        </div>
         <button id="network-mode-toggle" class="network-mode-toggle" type="button" role="switch" aria-checked="true"><span id="network-mode-label">Online</span><span class="network-mode-switch" aria-hidden="true"></span></button>
         <div class="notification-center" data-notification-center><button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false" aria-controls="notification-panel" title="Notifications"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 20a2.2 2.2 0 0 0 4 0"/></svg><span class="notification-count" hidden></span></button><section id="notification-panel" class="notification-panel" aria-label="Notifications" hidden>
           <header class="notification-panel-head"><div><strong>Notifications</strong><small>Recent activity</small></div><button type="button" data-mark-all>Mark all read</button></header>
-          <div id="notification-live-status" class="notification-live-status"></div>
+          <div class="notification-live-status"></div>
           <div class="notification-list"></div>
         </section></div>
+        <!-- header-profile -->
       </div>
     </header>
     <div id="watch-app" class="watch-app">

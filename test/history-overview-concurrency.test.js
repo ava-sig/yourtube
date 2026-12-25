@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureCoreDatabaseSchema } from '../lib/database/schema.js';
+import { ensureTorrentMediaSchema } from '../lib/torrent-schema.js';
 import { historyOverviewRows } from '../lib/database/repositories/history.js';
 
 test('history overview releases read snapshots before yielding to concurrent writers', async () => {
@@ -14,6 +15,7 @@ test('history overview releases read snapshots before yielding to concurrent wri
   let writer;
   try {
     ensureCoreDatabaseSchema(reader);
+    ensureTorrentMediaSchema(reader);
     writer = new DatabaseSync(filename);
     const insert = reader.prepare("INSERT INTO video_comments(video_id, status, comments_json, updated_at) VALUES (?, 'ready', '[]', '')");
     for (const id of ['a', 'b', 'c']) insert.run(id);

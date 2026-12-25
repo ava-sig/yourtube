@@ -147,6 +147,11 @@
         rememberResult(pollKey, { at: Date.now(), status: 'ran' });
         return { status: 'ran', value };
       } catch (error) {
+        if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+          const reason = error.name === 'TimeoutError' ? 'timeout' : 'aborted';
+          rememberResult(pollKey, { at: Date.now(), status: 'failed', reason });
+          return { status: 'failed', reason, error };
+        }
         rememberResult(pollKey, { at: Date.now(), status: 'failed', message: String(error?.message || error) });
         console.warn(`[YourTube background poll] ${pollKey} failed`, error);
         return { status: 'failed', error };
@@ -186,6 +191,8 @@
         task.nextAt = Date.now() + 900 + jitter(600);
       } else if (result.status === 'skipped' && result.reason === 'cooldown') {
         task.nextAt = Date.now() + Math.max(250, Number(result.retryAfterMs) || 500) + jitter(250);
+      } else if (result.status === 'failed' && ['aborted', 'timeout'].includes(result.reason)) {
+        task.nextAt = Date.now() + Math.max(5000, task.intervalMs) + jitter(500);
       }
     } finally {
       if (task.active && task.nextAt <= Date.now()) task.nextAt = Date.now() + task.intervalMs + jitter(Math.min(700, Math.round(task.intervalMs * 0.08)));

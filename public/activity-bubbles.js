@@ -147,7 +147,7 @@
   });
   traffic.schedule('activity-bubbles', async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
+    const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       const response = await fetch(`/api/activity/bubbles${cursor === null ? '' : `?after=${cursor}`}`, { cache: 'no-store', signal: controller.signal });
       if (!response.ok) throw new Error('Activity unavailable');

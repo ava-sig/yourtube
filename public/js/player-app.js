@@ -137,6 +137,7 @@ const initialPlayerRouteUrl = (() => {
       const shortsFeedRefreshIntervalMs = 10_000;
       let shortsAwaitingFreshItem = false;
       const shortsBatchRequestTimes = new Map();
+      let shortsBatchCoordination = null;
       const shortsTerminalIds = new Set();
       const shortsDeferredIds = new Set();
       let shortsFeedItems = [];
@@ -909,6 +910,7 @@ const initialPlayerRouteUrl = (() => {
         persistLiveShortsPlaylist();
       }
       function isLiveShortPlaylistCandidate(item) {
+        if (window.yourtubeShortsAcquisitionWindow?.isExcludedFromLive(item)) return false;
         if (!isShortUnplayed(item)) return false;
         if (Number(item?.downloaded) !== 1) return true;
         const acquiredAt = Date.parse(item?.lastAcquiredAt || item?.acquiredAt || '');
@@ -939,13 +941,14 @@ const initialPlayerRouteUrl = (() => {
         const byId = new Map(shortsFeedItems.map(item => [item.id, item]));
         return group.ids.map(id => byId.get(id)).filter(Boolean);
       }
-      async function queueShortsBatch(batchIndex) {
-        const group = shortsBatchGroups[batchIndex];
-        const batch = shortsBatchItems(batchIndex);
+      async function queueShortsBatch(batchIndex, extraItems = null) {
+        const group = extraItems ? null : shortsBatchGroups[batchIndex];
+        const batch = extraItems || shortsBatchItems(batchIndex);
         const alreadyHandledRetryStates = new Set(['pending', 'waiting-live', 'running', 'paused', 'paused-offline', 'paused-limit', 'exhausted']);
         const terminalDownloadStates = new Set(['paused', 'deleted', 'expired']);
         const ids = batch.filter(item => Number(item.downloaded) !== 1
           && !shortsTerminalIds.has(item.id)
+          && !window.yourtubeShortsAcquisitionWindow?.isExcludedFromLive(item)
           && !alreadyHandledRetryStates.has(item.retryStatus)
           && !terminalDownloadStates.has(item.downloadStatus))
           .map(item => item.id).filter(Boolean);
@@ -961,7 +964,9 @@ const initialPlayerRouteUrl = (() => {
           });
           const result = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(result.error || 'Shorts batch could not be queued.');
-          for (const item of result.skipped || []) if (item?.id) shortsTerminalIds.add(item.id);
+          for (const item of result.skipped || []) {
+            if (item?.id && ['removed', 'excluded', 'dismissed'].includes(item.code)) shortsTerminalIds.add(item.id);
+          }
           console.info('[YourTube Shorts batch] Submitted', {
             batch: batchIndex + 1, requested: ids.length,
             queued: result.queued?.length || 0, already: result.already?.length || 0,
@@ -976,7 +981,17 @@ const initialPlayerRouteUrl = (() => {
         }
       }
       async function coordinateShortsBatches() {
-        if (backgroundTrafficPaused() || !shortsMode || !shortsNetworkModeKnown || networkMode !== 'online' || shortsSource !== 'live' || !shortsFeedItems.length) return;
+        if (shortsBatchCoordination) return shortsBatchCoordination;
+        shortsBatchCoordination = coordinateShortsBatchesOnce();
+        try { return await shortsBatchCoordination; }
+        finally { shortsBatchCoordination = null; }
+      }
+      async function coordinateShortsBatchesOnce() {
+        if (backgroundTrafficPaused() || !shortsMode || shortsDirectSelection || !shortsNetworkModeKnown || networkMode !== 'online' || shortsSource !== 'live' || !shortsFeedItems.length) return;
+        // Deferred X items are outside the visible playlist. Retry only a
+        // bounded set for this session rather than draining the entire library.
+        void window.yourtubeRetryDeferredShorts?.(shortsAllItems.filter(item => item.deferredFromShorts
+          && window.yourtubeShortsSources?.allows(item) !== false).slice(0, 15));
         let currentBatch = shortsBatchGroups.findIndex(group => group.ids.includes(videoId));
         if (currentBatch < 0) currentBatch = 0;
         // Keep a rolling three-batch window: the batch around the viewer and
@@ -1170,7 +1185,6 @@ const initialPlayerRouteUrl = (() => {
           else if (item.deferredFromShorts) shortsDeferredIds.add(item.id);
         }
         if (networkMode === 'online' && shortsSource === 'live') {
-          void window.yourtubeRetryDeferredShorts?.(selectedShorts);
           const currentSessionIds = new Set();
           for (const item of allShorts) {
             if (!isShortUnplayed(item)) continue;
@@ -1192,7 +1206,8 @@ const initialPlayerRouteUrl = (() => {
           });
           const previousPlaylist = shortsLivePlaylistIds.join(',');
           const wasInitialized = shortsLivePlaylistInitialized;
-          const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)).map(item => [item.id, item]));
+          const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)
+            && !window.yourtubeShortsAcquisitionWindow?.isExcludedFromLive(item)).map(item => [item.id, item]));
           if (!shortsLivePlaylistInitialized) {
             shortsLivePlaylistIds = candidates.map(item => item.id);
             shortsLivePlaylistInitialized = true;
@@ -1312,7 +1327,7 @@ const initialPlayerRouteUrl = (() => {
         // the entire library every 10 seconds is unnecessary and can collide
         // with a user's next/previous gesture. Only the Live feed needs new
         // acquisition results while it is open.
-        const shouldPoll = shortsMode && shortsSource === 'live' && networkMode === 'online' && !backgroundTrafficPaused();
+        const shouldPoll = shortsMode && !shortsDirectSelection && shortsSource === 'live' && networkMode === 'online' && !backgroundTrafficPaused();
         const traffic = window.yourtubeBackgroundTraffic;
         if (!traffic?.schedule) return;
         if (!shortsFeedPoller) {
@@ -1781,6 +1796,11 @@ const initialPlayerRouteUrl = (() => {
           setNetworkModeFeedback(state.connectivityNotice || '');
           networkModeLabel.textContent = networkMode === 'preparing' ? `Preparing ${offlinePreparation.phase} ${offlinePreparation.completed}/${offlinePreparation.total}` : networkMode === 'offline' ? 'Offline' : 'Online';
           networkModeToggle.setAttribute('aria-checked', String(networkMode === 'online'));
+          networkModeToggle.classList.toggle('is-transitioning', networkMode === 'preparing');
+          networkModeToggle.classList.toggle('is-transitioning-to-offline', networkMode === 'preparing');
+          networkModeToggle.classList.remove('is-transitioning-to-online');
+          networkModeToggle.title = networkMode === 'preparing' ? 'Changing connection mode' : networkMode === 'online' ? 'Online mode · switch offline' : 'Offline mode · switch online';
+          networkModeToggle.setAttribute('aria-label', networkModeToggle.title);
           networkModeToggle.disabled = networkMode === 'preparing';
           if (['online', 'offline'].includes(networkMode) && previousMode !== networkMode) window.postMessage({ type: 'yourtube:mode-change', mode: networkMode }, location.origin);
           if (networkMode === 'offline' && previousMode !== 'offline') {
@@ -1815,6 +1835,7 @@ const initialPlayerRouteUrl = (() => {
       networkModeToggle.addEventListener('click', async () => {
         const mode = networkMode === 'online' ? 'offline' : 'online';
         networkModeToggle.disabled = true;
+        networkModeToggle.classList.add('is-transitioning', mode === 'offline' ? 'is-transitioning-to-offline' : 'is-transitioning-to-online');
         try {
           const response = await fetch(new URL('/api/mode', window.location.origin), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode }) });
           const state = await response.json();
@@ -1828,6 +1849,7 @@ const initialPlayerRouteUrl = (() => {
           refreshNetworkMode();
         } catch (error) {
           setNetworkModeFeedback(error.message, true);
+          networkModeToggle.classList.remove('is-transitioning', 'is-transitioning-to-offline', 'is-transitioning-to-online');
           networkModeToggle.disabled = false;
         }
       });
@@ -2513,6 +2535,22 @@ const initialPlayerRouteUrl = (() => {
         return until > Date.now() ? new Date(until).toISOString() : '';
       }
 
+      function acquisitionLibraryFacts(info, locationLabel = '') {
+        const context = info?.libraryContext;
+        const savedAt = context?.firstDownloadedAt;
+        const date = savedAt ? new Date(savedAt) : null;
+        const validDate = date && Number.isFinite(date.getTime());
+        const views = context?.viewCount ?? info?.viewCount;
+        const facts = [
+          locationLabel,
+          validDate ? `First saved ${date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}` : '',
+          views !== undefined && views !== null ? `Viewed ${Math.max(0, Number(views) || 0)} ${Number(views) === 1 ? 'time' : 'times'}` : ''
+        ].filter(Boolean);
+        const seconds = durationInSeconds(info?.duration);
+        if (seconds) facts.push(`Length ${formatTime(seconds)}`);
+        return facts.map(fact => `<span class="acquisition-fact">${escapeHtml(fact)}</span>`).join('');
+      }
+
       function showProgress(result = {}) {
         preserveOutgoingShort();
         clearPlayerGlobalListeners();
@@ -2521,7 +2559,7 @@ const initialPlayerRouteUrl = (() => {
         const known = percent > 0;
         const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
         const timeText = elapsed < 60 ? `${elapsed}s elapsed` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s elapsed`;
-        const retrying = ['pending', 'running'].includes(result.retryStatus);
+        const retrying = !['downloading', 'importing'].includes(result.status) && ['pending', 'running'].includes(result.retryStatus);
         const attempts = Math.max(0, Number(result.retryAttempts) || 0);
         const feedback = retrying
           ? [result.retryError || result.message, attempts ? `${attempts} ${attempts === 1 ? 'attempt' : 'attempts'} failed; next retry ${retryCountdown(result.retryAt)}.` : 'Waiting for an available download slot.']
@@ -2541,7 +2579,7 @@ const initialPlayerRouteUrl = (() => {
         const queueFailed = progressQueueActionStatus === 'error' && !isQueued;
         const queueLabel = queueBusy ? 'Adding…' : isQueued ? 'In Up next' : queueFailed ? 'Try again' : 'Add to Up next';
         const queueIcon = queueBusy ? '…' : isQueued ? '✓' : queueFailed ? '↻' : '+';
-        const statusLabel = retrying ? 'Retry scheduled' : result.playableDuringIntegrity ? 'Playing · integrity check' : result.status === 'downloading' || known ? 'Downloading locally' : ['queued', 'pending'].includes(result.status) ? 'In download queue' : 'Preparing local copy';
+        const statusLabel = retrying ? 'Retry scheduled' : result.playableDuringIntegrity ? 'Playing · integrity check' : result.integrityChecking && percent >= 99 ? 'Verifying local copy' : result.status === 'downloading' || known ? 'Downloading locally' : ['queued', 'pending'].includes(result.status) ? 'In download queue' : 'Preparing local copy';
         const statusClass = retrying ? 'is-retrying' : result.status === 'downloading' || known ? 'is-active' : '';
         const phaseText = String(result.stage || (known ? 'Saving the video to your library…' : 'Preparing the local copy…'));
         const integrityActive = Boolean(result.integrityChecking || result.integrityQueued);
@@ -2567,7 +2605,7 @@ const initialPlayerRouteUrl = (() => {
                 <span class="acquisition-author-avatar"><span>${escapeHtml(avatarInitial)}</span>${info?.avatar ? `<img src="${escapeHtml(info.avatar)}" alt="" referrerpolicy="no-referrer">` : ''}</span>
                 <span>${escapeHtml(author)}</span>
               </div>
-              <div class="acquisition-facts"><span class="acquisition-fact">Stored on this device</span><span class="acquisition-fact">${durationSeconds ? `Length ${formatTime(durationSeconds)}` : 'Length syncing'}</span></div>
+              <div class="acquisition-facts">${acquisitionLibraryFacts(info, result.playableDuringIntegrity ? 'Local copy ready' : result.integrityChecking ? 'Checking local copy' : 'Local copy in progress')}</div>
               <div class="acquisition-progress">
                 <div class="acquisition-progress-top"><span class="acquisition-progress-stage" title="${escapeHtml(phaseText)}">${escapeHtml(phaseText)}</span><strong class="acquisition-percent">${known ? `${Math.floor(percent)}%` : '···'}</strong></div>
                 <div class="acquisition-meter progress-track ${known ? '' : 'indeterminate'}" role="progressbar" aria-label="Download progress" ${known ? `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(percent)}"` : 'aria-valuetext="Preparing download"'}><div class="progress-fill" style="width:${known ? percent : 0}%"></div></div>
@@ -2576,7 +2614,7 @@ const initialPlayerRouteUrl = (() => {
               </div>
               <p class="acquisition-note">${result.playableDuringIntegrity ? 'Playback starts now. YourTube is checking the completed file before adding it to your saved library.' : 'Playback will start here automatically when the local copy is ready.'}</p>
               ${feedback ? `<p class="acquisition-feedback">${escapeHtml(feedback)}</p>` : ''}
-              <div class="acquisition-stop-row"><button class="acquisition-stop-button" type="button" data-acquisition-stop ${acquisitionStopPending ? 'disabled' : ''}>${acquisitionStopPending ? 'Stopping…' : 'Stop & skip'}</button><span class="acquisition-stop-hint">Stops this copy and continues to the next playlist item, if there is one.</span></div>
+              <div class="acquisition-stop-row"><button class="acquisition-stop-button" type="button" data-acquisition-stop ${acquisitionStopPending ? 'disabled' : ''}>${acquisitionStopPending ? 'Stopping…' : 'Stop & skip'}</button><span class="acquisition-stop-hint">Stops the video transfer, saves the captured portion with matching audio in the background, and advances to the next item.</span></div>
               ${acquisitionStopMessage ? `<p class="acquisition-feedback is-error" role="status">${escapeHtml(acquisitionStopMessage)}</p>` : ''}
               <div class="acquisition-queue-message${queueFailed ? ' is-error' : ''}" aria-live="polite">${escapeHtml(queueMessage)}</div>
             </div>
@@ -2604,17 +2642,28 @@ const initialPlayerRouteUrl = (() => {
         const info = activeVideoInfo?.id === videoId ? activeVideoInfo : null;
         const title = info?.title || videoId || 'Saved video';
         const author = info?.channel || 'Your library';
-        stage.innerHTML = `<section class="acquisition-card acquisition-reconnect-card" aria-label="Reconnect external media drive">
+        const countdown = `Checking for the drive · ${Math.max(0, Math.ceil(Number(remainingSeconds) || 0))} seconds`;
+        const existing = stage.querySelector('.acquisition-reconnect-card');
+        if (existing?.dataset.videoId === videoId) {
+          existing.querySelector('.acquisition-reconnect-countdown').textContent = countdown;
+          return;
+        }
+        const lastMove = info?.libraryContext?.lastExternalMove;
+        const moveDate = lastMove?.movedAt ? new Date(lastMove.movedAt) : null;
+        const locationLabel = lastMove ? 'Last recorded on external drive' : 'Previously saved · location unconfirmed';
+        stage.innerHTML = `<section class="acquisition-card acquisition-reconnect-card" data-video-id="${escapeHtml(videoId)}" aria-label="Reconnect external media drive">
           <div class="acquisition-art">${info?.thumbnail ? `<img class="acquisition-art-image has-image" src="${escapeHtml(info.thumbnail)}" alt="" referrerpolicy="no-referrer">` : '<div class="acquisition-art-placeholder" aria-hidden="true">▶</div>'}<span class="acquisition-art-kicker">YOUR SAVED COPY</span></div>
           <div class="acquisition-copy"><div class="acquisition-eyebrow">LIBRARY DRIVE <span class="acquisition-status is-retrying">WAITING</span></div>
           <h2 class="acquisition-title">${escapeHtml(title)}</h2><div class="acquisition-author"><span>${escapeHtml(author)}</span></div>
-          <p class="acquisition-reconnect-copy">Reconnect the drive holding this saved copy. YourTube will check for it before downloading another copy.</p>
-          <div class="acquisition-reconnect-countdown" role="status">Checking for the drive · ${Math.max(0, Math.ceil(Number(remainingSeconds) || 0))} seconds</div>
+          <div class="acquisition-facts">${acquisitionLibraryFacts(info, locationLabel)}</div>
+          <p class="acquisition-reconnect-copy">${lastMove ? `Last moved to ${escapeHtml(lastMove.path)}${moveDate && Number.isFinite(moveDate.getTime()) ? ` on ${escapeHtml(moveDate.toLocaleDateString())}` : ''}. Reconnect the drive to use that copy.` : 'This video was saved before. Reconnect your library drive so YourTube can check for it before downloading another copy.'}</p>
+          <div class="acquisition-reconnect-countdown" role="status">${escapeHtml(countdown)}</div>
           ${acquisitionStopMessage ? `<p class="acquisition-feedback" role="status">${escapeHtml(acquisitionStopMessage)}</p>` : ''}
-          <div class="acquisition-stop-row"><button class="acquisition-stop-button" type="button" data-acquisition-skip>Skip to next</button><span class="acquisition-stop-hint">A new download starts when the 30-second window ends.</span></div></div></section>`;
+          <div class="acquisition-stop-row"><button class="acquisition-stop-button" type="button" data-acquisition-skip>Skip to next</button><button class="acquisition-stop-button" type="button" data-acquisition-download>Download now</button><span class="acquisition-stop-hint">A new download starts when the 30-second window ends.</span></div></div></section>`;
         const image = stage.querySelector('.acquisition-art-image');
         image?.addEventListener('error', () => image.remove(), { once: true });
         stage.querySelector('[data-acquisition-skip]')?.addEventListener('click', () => { void stopAcquisitionAndAdvance({ noServerAction: true }); });
+        stage.querySelector('[data-acquisition-download]')?.addEventListener('click', () => { reconnectMediaUntil = 0; });
       }
 
       function nextAcquisitionPlaylistTarget() {
@@ -3013,7 +3062,10 @@ const initialPlayerRouteUrl = (() => {
               throw liveError;
             }
           }
-        if (reconnectMediaUntil > Date.now() && info.downloadStatus === 'ready' && !info.localMediaAvailable) {
+        // Direct Shorts, History and queue navigation can all reach a previously
+        // saved file without the recommendation link's reconnect parameter.
+        if (!reconnectMediaUntil && info.waitForExternalDrive) reconnectMediaUntil = Date.now() + 30_000;
+        if (reconnectMediaUntil > Date.now() && (info.downloadStatus === 'ready' || info.previouslyDownloaded) && !info.localMediaAvailable) {
           while (Date.now() < reconnectMediaUntil) {
             if (startToken !== playerStartToken) return;
             showDriveReconnectPrompt((reconnectMediaUntil - Date.now()) / 1000);
@@ -3047,33 +3099,46 @@ const initialPlayerRouteUrl = (() => {
             if (!response.ok && response.status !== 202) throw new Error(result.error || 'Could not start the local acquisition.');
           }
           if (result.status !== 'ready') showProgress(result);
-          while (result.status === 'downloading' && !result.playableDuringIntegrity) {
-            await wait(1000);
+          const progressClock = setInterval(() => {
             if (startToken !== playerStartToken) return;
-            response = await fetch(`/api/downloads/${activeVideoId}`);
-            result = await response.json();
-            if (startToken !== playerStartToken) return;
-            if (skipUnavailableXShort(result)) return;
-            if (result.status !== 'ready') showProgress(result);
-          }
-          while (result.status !== 'ready' && !result.playableDuringIntegrity && ['pending', 'running'].includes(result.retryStatus)) {
-            const secondsLeft = result.retryAt ? Math.max(0, Math.ceil((Date.parse(result.retryAt) - Date.now()) / 1000)) : 0;
-            showProgress({
-              ...result,
-              stage: result.status === 'downloading'
-                ? result.stage
-                : Number(result.retryAttempts) > 0
+            const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+            const label = stage.querySelector('.acquisition-progress-meta span:last-child');
+            if (label) label.textContent = elapsed < 60 ? `${elapsed}s elapsed` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s elapsed`;
+          }, 1000);
+          try {
+            let pollFailures = 0;
+            let renderedProgress = null;
+            while (result.status !== 'ready' && !result.playableDuringIntegrity &&
+              (['downloading', 'importing'].includes(result.status) || ['pending', 'running'].includes(result.retryStatus))) {
+              const retrying = !['downloading', 'importing'].includes(result.status) && ['pending', 'running'].includes(result.retryStatus);
+              if (renderedProgress !== result) {
+                showProgress(retrying ? { ...result, stage: Number(result.retryAttempts) > 0
                   ? `Retry scheduled · attempt ${Number(result.retryAttempts) + 1} of 10`
-                  : result.stage || 'Waiting in the download queue…'
-            });
-            await wait(1000);
-            if (startToken !== playerStartToken) return;
-            response = await fetch(`/api/downloads/${activeVideoId}`);
-            result = await response.json();
-            if (startToken !== playerStartToken) return;
-            if (skipUnavailableXShort(result)) return;
-            if (result.status === 'downloading') showProgress(result);
-          }
+                  : result.stage || 'Waiting in the download queue…' } : result);
+                renderedProgress = result;
+              }
+              await wait(pollFailures ? Math.min(8000, 1000 * 2 ** Math.min(pollFailures, 3)) : 1000);
+              if (startToken !== playerStartToken) return;
+              const controller = new AbortController();
+              const timeout = setTimeout(() => controller.abort(), 10000);
+              try {
+                response = await fetch(`/api/downloads/${activeVideoId}`, { cache: 'no-store', signal: controller.signal });
+                if (response.status >= 500) throw new Error('Local server temporarily unavailable');
+                const next = await response.json();
+                if (startToken !== playerStartToken) return;
+                if (!response.ok) throw Object.assign(new Error(next.error || 'Download status is unavailable.'), { terminal: true });
+                result = next;
+                pollFailures = 0;
+                if (skipUnavailableXShort(result)) return;
+              } catch (error) {
+                if (startToken !== playerStartToken) return;
+                if (error.terminal) throw error;
+                pollFailures += 1;
+                const label = stage.querySelector('.acquisition-progress-stage');
+                if (label) label.textContent = 'Waiting for updated download progress…';
+              } finally { clearTimeout(timeout); }
+            }
+          } finally { clearInterval(progressClock); }
           if (startToken !== playerStartToken) return;
           if (result.status !== 'ready' && !result.playableDuringIntegrity) throw new Error(result.message || 'The local video could not be prepared.');
           preserveOutgoingShort();
@@ -3322,7 +3387,7 @@ const initialPlayerRouteUrl = (() => {
               finishButton.type = 'button';
               finishButton.title = item.finishRequested || item.endRequested
                 ? (item.stage || 'Finishing and saving…')
-                : item.isLive ? 'End live stream and save the available audio and video' : 'Finish downloading audio, merge it with video, and save';
+                : item.isLive ? 'End live stream and save the available audio and video' : 'Save the captured video with audio trimmed to its length';
               finishButton.setAttribute('aria-label', finishButton.title);
               finishButton.disabled = item.finishRequested || item.endRequested || item.discardRequested || item.pauseRequested;
               finishButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v13m0 0 5-5m-5 5-5-5M5 21h14"/></svg>';
@@ -3526,7 +3591,7 @@ const initialPlayerRouteUrl = (() => {
 
       deletePausedDownloadsButton.addEventListener('click', async () => {
         const count = pausedDownloadsList.querySelectorAll('.active-download').length;
-        if (!count || !window.confirm(`Delete ${count} paused download${count === 1 ? '' : 's'} and their partial files? Completed local videos will be kept.`)) return;
+        if (!count || !window.confirm(`Dismiss ${count} paused download${count === 1 ? '' : 's'} and remove their partial files? They will stay out of automatic Shorts downloads. Saved stubs and completed local videos are kept.`)) return;
         deletePausedDownloadsButton.disabled = true;
         try {
           const response = await fetch('/api/downloads/paused', { method: 'DELETE' });
@@ -4986,6 +5051,9 @@ const initialPlayerRouteUrl = (() => {
         const fetchButton = watchApp.querySelector('#comments-fetch-now');
         const fetchStatus = watchApp.querySelector('#comments-fetch-status');
         const supportsFetch = isX || provider === 'youtube';
+        const retryTime = Date.parse(data?.nextAttemptAt || '');
+        const retryLabel = Number.isFinite(retryTime) && retryTime > Date.now()
+          ? ` after ${new Date(retryTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
         fetchButton.hidden = !supportsFetch;
         fetchButton.disabled = supportsFetch && data?.status === 'loading' && data?.captureStatus !== 'retry';
         fetchButton.textContent = fetchButton.disabled ? 'Fetching…' : 'Fetch now';
@@ -5025,7 +5093,7 @@ const initialPlayerRouteUrl = (() => {
         summary.textContent = isTvmaze
           ? (Number(data?.version) > 0 ? `TVmaze discussion · saved snapshot ${Number(data.version)}.` : 'TVmaze discussion is being collected and versioned locally.')
           : isX
-            ? (data?.captureStatus === 'retry' ? `X reply capture will retry automatically.${Number(data?.version) > 0 ? ` Showing saved snapshot ${Number(data.version)}.` : ''}`
+            ? (data?.captureStatus === 'retry' ? `X reply capture will retry automatically${retryLabel}.${Number(data?.version) > 0 ? ` Showing saved snapshot ${Number(data.version)}.` : ''}`
               : data?.status === 'loading' && Number(data?.version) > 0 ? `Fetching X replies · showing saved snapshot ${Number(data.version)}.`
               : data?.partial ? `Partial X thread saved · snapshot ${Number(data.version) || 1}. Use Fetch now for more replies.`
               : Number(data?.version) > 0 ? `Loaded replies captured from X · saved snapshot ${Number(data.version)}.`
@@ -5093,9 +5161,20 @@ const initialPlayerRouteUrl = (() => {
           updateChannel(data);
           pollChannel(data, activeVideoId, requestToken);
           if (data.status === 'loading' && Array.isArray(data.comments) && data.comments.length) paintComments(data.comments, true, data.provider, data.sourceUrl);
-          while (data.status === 'loading') {
-            await wait(data.captureStatus === 'retry' ? 15000 : 1500);
+          const watchingRetry = value => value?.provider === 'x' && value.captureStatus === 'retry'
+            && Boolean(value.nextAttemptAt) && networkMode === 'online'
+            && (!shortsMode || document.body.classList.contains('yourtube-shorts-comments-open'));
+          while (data.status === 'loading' || watchingRetry(data)) {
+            if (watchingRetry(data) && data.status !== 'loading') {
+              const saved = Array.isArray(data.comments) ? data.comments : [];
+              paintComments(saved, false, data.provider, data.sourceUrl);
+              if (!saved.length && data.message) state.textContent = data.message;
+            }
+            const retryAt = Date.parse(data.nextAttemptAt || '');
+            await wait(data.captureStatus === 'retry'
+              ? Math.max(15000, Math.min(60000, Number.isFinite(retryAt) ? retryAt - Date.now() : 15000)) : 1500);
             if (!isCurrent() || backgroundTrafficPaused()) return;
+            if (shortsMode && !document.body.classList.contains('yourtube-shorts-comments-open')) return;
             data = await fetchCommentsSnapshot(activeVideoId, isCurrent);
             if (!data) return;
             if (!isCurrent()) return;
@@ -5282,7 +5361,7 @@ const initialPlayerRouteUrl = (() => {
         sidebarDownloadStates.set(id, state);
         syncSidebarDownloadButtons(id);
         try {
-          let response = await fetch(`/api/downloads/${id}`, { method: 'POST' });
+          let response = await fetch(`/api/downloads/${id}?retry=1`, { method: 'POST' });
           let result = await response.json();
           if (!response.ok && response.status !== 202) throw new Error(result.error || 'Could not start the download.');
           while (result.status !== 'ready') {
@@ -6078,6 +6157,7 @@ const initialPlayerRouteUrl = (() => {
         if (details.channelFollowers != null) contextRows.push({ label: 'Channel subscribers', value: formatStatCount(details.channelFollowers) });
         if (info.downloadStatus === 'ready' && Number(info.localFileSizeBytes) > 0) {
           contextRows.push({ label: 'Local copy', value: formatBytes(info.localFileSizeBytes) });
+          if (info.partialVideoSeconds > 0) contextRows.push({ label: 'Saved partial', value: formatTime(info.partialVideoSeconds) });
           const integrityLabels = { verified: 'Verified', 'container-checked': 'Container checked', failed: 'Check failed', unchecked: 'Not checked' };
           contextRows.push({ label: 'Integrity', value: integrityLabels[info.integrityStatus] || 'Pending check' });
         }
@@ -7343,8 +7423,8 @@ const initialPlayerRouteUrl = (() => {
       }
       function syncBackgroundTrafficState(event) {
         const paused = Boolean(event?.detail?.paused ?? backgroundTrafficPaused());
-        backgroundTrafficToggle?.setAttribute('aria-checked', String(paused));
-        backgroundTrafficToggle?.setAttribute('aria-label', paused ? 'Resume automatic updates' : 'Pause automatic updates');
+        backgroundTrafficToggle?.setAttribute('aria-checked', String(!paused));
+        backgroundTrafficToggle?.setAttribute('aria-label', 'Background refresh');
         backgroundTrafficToggle?.setAttribute('title', paused
           ? 'Resume automatic in-app requests across tabs'
           : 'Pause automatic in-app requests across tabs. Server jobs and extension activity continue.');
@@ -7378,5 +7458,5 @@ const initialPlayerRouteUrl = (() => {
         const commentsState = watchApp.querySelector('#comments-state');
         if (!isUtilityView && commentsState?.dataset.state === 'loading') void loadComments();
       }
-      backgroundTrafficToggle?.setAttribute('aria-checked', String(backgroundTrafficPaused()));
+      backgroundTrafficToggle?.setAttribute('aria-checked', String(!backgroundTrafficPaused()));
       window.addEventListener('yourtube-background-traffic-change', syncBackgroundTrafficState);

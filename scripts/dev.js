@@ -10,8 +10,8 @@ const shutdownTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeou
   : 2500;
 const watchedDirectories = [
   { path: root, matches: filename => filename === 'server.js' },
-  { path: path.join(root, 'lib'), matches: filename => filename.endsWith('.js') },
-  { path: path.join(root, 'scripts'), matches: filename => filename.endsWith('.js') }
+  { path: path.join(root, 'lib'), recursive: true, matches: filename => filename.endsWith('.js') },
+  { path: path.join(root, 'scripts'), recursive: true, matches: filename => filename.endsWith('.js') }
 ];
 
 let serverProcess = null;
@@ -88,7 +88,7 @@ function scheduleRestart() {
 
 for (const target of watchedDirectories) {
   try {
-    const watcher = watch(target.path, (eventType, filename) => {
+    const watcher = watch(target.path, { recursive: Boolean(target.recursive) }, (eventType, filename) => {
       const changedName = filename == null ? '' : String(filename);
       if (changedName && !target.matches(changedName)) return;
       restartPending = true;
@@ -102,7 +102,7 @@ for (const target of watchedDirectories) {
   }
 }
 
-console.log('[dev] Watching server.js, lib/*.js, and scripts/*.js.');
+console.log('[dev] Watching server.js and JavaScript files under lib/ and scripts/.');
 startServer();
 
 function stop(signal) {

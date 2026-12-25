@@ -14,8 +14,13 @@ import { readActivityBubbles } from './lib/activity-bubbles.js';
 import { createStorageCapacityMonitor, isStorageFullError, isWithinStorageRoot,
   storageFreeBytes, writeStorageAsset } from './lib/storage-capacity.js';
 import { isDeferredXShort } from './lib/shorts-deferred.js';
+import { readPlaybackLibraryContext, shouldWaitForLibraryDrive } from './lib/playback-library-context.js';
+import { allowPendingMediaPlayback, matchesPendingMediaPlayback } from './lib/pending-media-playback.js';
+import { incompleteTrackCoverage } from './lib/media-track-coverage.js';
+import { createPacketSpan, partialTimingMatches } from './lib/media-partial-timing.js';
 import { X_REPLY_LIMIT, X_SNAPSHOT_LIMIT, X_REPLY_READER_VERSION, xReplySnapshotComplete, seedAvailableXReplyBackfill, seedXStubReplyBackfill, savedXReplyIds, xCaptureRetryDelay } from './lib/x-reply-backfill.js';
 import { selectDueBrowserMetadataJobs } from './lib/browser-metadata-queue.js';
+import { xCommentCaptureState, recoverOrphanBrowserAudits, releaseBrowserCaptureLease } from './lib/browser-capture-lifecycle.js';
 import { isCaptureUuid, summarizeCaptureMetrics, xCaptureMetrics } from './lib/x-capture-metrics.js';
 import {
   classifyYouTubeInfoFailure,
@@ -28,24 +33,31 @@ import { ensureTorrentMediaSchema } from './lib/torrent-schema.js';
 import { lookupTorrentTvmazeMetadata, scrapeTvmazeEpisodeDiscussion } from './lib/tvmaze.js';
 import { parseBencode, torrentFileList } from './lib/torrent-manifest.js';
 import { ensureCoreDatabaseSchema } from './lib/database/schema.js';
+import { downloadDismissal, dismissDownload, restoreDownload } from './lib/database/repositories/download-dismissals.js';
 import { createFcacQueue, FCAC_PREVIEW_LIMIT } from './lib/fcac.js';
 import { createWakeGapDetector, recoverBrowserCaptures } from './lib/wake-recovery.js';
 import { ensureMediaIntegrityHistorySchema, getMediaFingerprint, isVerifiedMediaRepresentation, rememberVerifiedRepresentation,
-  migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint } from './lib/media-integrity-history.js';
+  migrateMediaIntegrityHistory, rememberMediaFingerprint, torrentFileFingerprint, isSavedPartialMedia,
+  rememberPartialMedia, confirmPartialMedia } from './lib/media-integrity-history.js';
 import { fingerprintMediaStreams } from './lib/media-stream-fingerprint.js';
 import { mediaFileBytes } from './lib/media-file-size.js';
 import { openDatabase } from './lib/database/connection.js';
 import { listHomeFeedVideosWithAvailability } from './lib/database/repositories/home-feed.js';
+import { listBackgroundMedia, restoreHeldDownload } from './lib/database/repositories/background-media.js';
+import { canFetchRemoteImages, createImageFailureLog } from './lib/remote-image-policy.js';
 import { listDownloadLibraryRows, listAvailableRecentAcquisitions } from './lib/database/repositories/download-library.js';
 import { releaseStoragePausedDownload } from './lib/download-space-recovery.js';
 import { createDownloadStartControl } from './lib/download-start-control.js';
+import { createMediaDownloadSlots, DEFAULT_MEDIA_DOWNLOAD_LIMIT, MEDIA_DOWNLOAD_LIMITS, validMediaDownloadLimit } from './lib/media-download-slots.js';
 import { listShorts, shortsWallpaperColumns, applyShortsWallpaperMetadata } from './lib/database/repositories/shorts.js';
 import { cacheObservedXPost } from './lib/database/shorts-wallpaper-metadata.js';
-import { listHistory, createHistoryPageCache, getHistoryPlaybackSummary, historyOverviewRows } from './lib/database/repositories/history.js';
+import { listHistory, createHistoryPageCache, getHistoryPlaybackSummary, historyOverviewRows, getHistoryCommentOverview } from './lib/database/repositories/history.js';
+import { getHistoryInsights } from './lib/database/repositories/history-insights.js';
 import { listLikedVideos, listKeptVideos } from './lib/database/repositories/preferences.js';
 import { channelAvatarSelect } from './lib/database/repositories/channel-selects.js';
 import { searchLibrary } from './lib/database/repositories/search.js';
 import { serveFrontendAsset, versionFrontendDocument } from './lib/http/frontend-assets.js';
+import { renderHeaderChrome } from './lib/http/header-chrome.js';
 import { handleSearchRoute } from './lib/http/routes/search.js';
 import { handleTopicGraphRoute } from './lib/http/routes/topic-graphs.js';
 import { handleSavedLibraryRoute } from './lib/http/routes/saved-library.js';
@@ -231,6 +243,7 @@ const favicon = await readFile(path.join(root, 'public', 'favicon.ico'));
 const vueRuntime = await readFile(path.join(root, 'public', 'vendor', 'vue.global.prod.js'));
 const imagePlaceholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
 const database = openDatabase(databasePath);
+ensureCoreDatabaseSchema(database);
 ensureMediaIntegrityHistorySchema(database);
 const historyPageCache = createHistoryPageCache(database);
 const port = Number(process.env.PORT || 4173);
@@ -238,6 +251,10 @@ const hostArgument = process.argv.slice(2).find(argument => argument.startsWith(
 const hostIndex = process.argv.indexOf('--host');
 const host = hostArgument || (hostIndex >= 0 ? process.argv[hostIndex + 1] : '') || process.env.HOST || '127.0.0.1';
 const jobs = new Map();
+const mediaDownloadLimitKey = 'media_download_concurrency';
+const savedMediaDownloadLimit = Number(database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get(mediaDownloadLimitKey)?.value);
+let mediaDownloadLimit = validMediaDownloadLimit(savedMediaDownloadLimit) ? savedMediaDownloadLimit : DEFAULT_MEDIA_DOWNLOAD_LIMIT;
+const mediaDownloadSlots = createMediaDownloadSlots({ getLimit: () => mediaDownloadLimit, getActiveIds: () => jobs.keys() });
 const livePlaybackSessions = new Map();
 const livePlaybackIdleTimeoutMs = 180_000;
 let livePlaybackCleanupTimer = null;
@@ -1985,16 +2002,19 @@ function getStoredMediaExtension(id) {
   return storedPath ? path.extname(storedPath).slice(1).toLowerCase() : '';
 }
 
-async function markDownloadAwaitingIntegrity(id, downloadJob) {
+async function markDownloadAwaitingIntegrity(id, downloadJob, { allowPlayback = true } = {}) {
   const filePath = getStoredMediaPath(id);
   if (!filePath) throw new Error('No complete local media file was created.');
   const fileInfo = await stat(filePath);
   if (fileInfo.size <= 0) throw new Error('The completed local media file is empty.');
+  if (allowPlayback) await checkLocalTrackCoverage(filePath, fileInfo, downloadJob);
+  if (allowPlayback) allowPendingMediaPlayback(downloadJob, filePath, mediaIntegrityFileIdentity(fileInfo));
   downloadJob.stage = 'Download complete · checking integrity';
   saveDownload(id, 'downloading', '', 100, downloadJob.stage);
 }
 
 const integrityVerificationJobs = new Map();
+const playbackIntegrityJobs = new Map();
 const integrityVerificationQueue = [];
 const integrityVerificationConcurrency = 2;
 let integrityVerificationActive = 0;
@@ -2121,6 +2141,55 @@ async function hasReusableTranscriptionAudio(id, sourceChecksum) {
     FROM transcription_assets WHERE video_id = ?`).get(id);
   if (!row || !sourceChecksum || row.sourceChecksum !== sourceChecksum || !row.audioPath) return false;
   try { await access(path.resolve(dataDirectory, row.audioPath)); return true; } catch { return false; }
+}
+
+async function checkLocalTrackCoverage(filePath, fileInfo, downloadJob = null) {
+  throwIfIntegrityPaused(downloadJob);
+  const identity = mediaIntegrityFileIdentity(fileInfo);
+  if (!ffprobeAvailable || downloadJob?.trackCoverageIdentity === identity) return;
+  const probe = await new Promise((resolve, reject) => {
+    const child = spawnTracked(process.env.FFPROBE_PATH || 'ffprobe', [
+      '-v', 'error', '-show_entries', 'stream=codec_type,duration:stream_disposition=attached_pic:stream_tags=DURATION',
+      '-of', 'json', filePath
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    trackIntegrityProcess(child, downloadJob);
+    let output = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      untrackIntegrityProcess(child, downloadJob);
+      if (error) reject(error); else resolve(value);
+    };
+    const timeout = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(Object.assign(new Error('Media track inspection timed out.'), { code: 'INTEGRITY_PROBE_FAILED' }));
+    }, 30_000);
+    timeout.unref();
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => { output = (output + chunk).slice(-100_000); });
+    child.stderr.resume();
+    child.once('error', () => finish(Object.assign(new Error('Could not inspect media tracks.'), { code: 'INTEGRITY_PROBE_FAILED' })));
+    child.once('close', code => {
+      if (serverShuttingDown || downloadJob?.pauseRequested) { finish(integrityPauseError()); return; }
+      try {
+        if (code !== 0) throw new Error();
+        const parsed = JSON.parse(output);
+        if (!Array.isArray(parsed.streams)) throw new Error();
+        finish(null, parsed);
+      } catch { finish(Object.assign(new Error('Could not inspect media tracks.'), { code: 'INTEGRITY_PROBE_FAILED' })); }
+    });
+  });
+  if (!sameMediaFileVersion(fileInfo, await stat(filePath).catch(() => null))) {
+    throw Object.assign(new Error('The local media file changed during track inspection.'), { code: 'MEDIA_CHANGED' });
+  }
+  const incomplete = incompleteTrackCoverage(probe);
+  if (incomplete) {
+    throw Object.assign(new Error(`Video and audio lengths differ substantially (${incomplete.videoSeconds.toFixed(1)}s video, ${incomplete.audioSeconds.toFixed(1)}s audio). The partial file cannot be accepted as complete.`),
+      { code: 'MEDIA_INTEGRITY', incompleteTracks: true });
+  }
+  if (downloadJob) downloadJob.trackCoverageIdentity = identity;
 }
 
 function runFfprobeHasAudio(filePath, downloadJob = null) {
@@ -2461,6 +2530,7 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
   if (downloadJob) downloadJob.integrityFilePath = filePath;
   const before = await stat(filePath);
   if (before.size <= 0) throw Object.assign(new Error('The local media file is empty.'), { code: 'MEDIA_INTEGRITY' });
+  await checkLocalTrackCoverage(filePath, before, downloadJob);
   const now = new Date().toISOString();
   database.prepare(`INSERT OR IGNORE INTO downloads (video_id, status, message, progress, stage, updated_at, origin)
     VALUES (?, 'importing', 'Checking a local media file before saving it to the library.', 0, 'Checking file integrity', ?, 'media-folder')`).run(id, now);
@@ -2520,7 +2590,8 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
       if (!sameMediaFileVersion(before, await stat(filePath).catch(() => null))) {
         throw Object.assign(new Error('The local media file changed while its streams were fingerprinted.'), { code: 'MEDIA_CHANGED' });
       }
-      rememberVerifiedRepresentation(database, id, { checkedAt: previous.checkedAt || new Date().toISOString(), sha256: checksum, streamFingerprint });
+      if (isSavedPartialMedia(database, id, checksum)) confirmPartialMedia(database, id, checksum);
+      else rememberVerifiedRepresentation(database, id, { checkedAt: previous.checkedAt || new Date().toISOString(), sha256: checksum, streamFingerprint });
       database.prepare(`UPDATE downloads SET integrity_checksum = ?, integrity_file_size = ?, integrity_file_mtime_ms = ?, integrity_file_identity = ?
         WHERE video_id = ?`).run(checksum, afterChecksum.size, afterChecksum.mtimeMs, mediaIntegrityFileIdentity(afterChecksum), id);
       await ensureTranscriptionAudio(id, filePath, checksum,
@@ -2609,7 +2680,9 @@ async function verifyLocalMediaIntegrityOnce(id, { downloadJob = null } = {}) {
     if (!sameMediaFileVersion(before, await stat(filePath).catch(() => null))) {
       throw Object.assign(new Error('The local media file changed while its streams were fingerprinted.'), { code: 'MEDIA_CHANGED' });
     }
-    const relation = rememberVerifiedRepresentation(database, id, { checkedAt, sha256: checksum, torrentFingerprint,
+    let relation = 'partial';
+    if (isSavedPartialMedia(database, id, checksum)) confirmPartialMedia(database, id, checksum);
+    else relation = rememberVerifiedRepresentation(database, id, { checkedAt, sha256: checksum, torrentFingerprint,
       streamFingerprint, freshSource: downloadJob?.completedSourceDownload === true });
     if (relation === 'source-redownload-unmatched') {
       console.warn(`[integrity] ${id} · saved a fully decoded source redownload as a separate representation; original stream equivalence is unconfirmed.`);
@@ -2732,7 +2805,11 @@ function hasFiniteVideoDuration(duration) {
   return /^\d{1,3}:\d{2}(?::\d{2})?$/.test(String(duration || '').trim());
 }
 
-ensureCoreDatabaseSchema(database);
+// Earlier single-item dismissals already left this explicit marker. Preserve
+// those choices when upgrading; deleted bulk records cannot be inferred safely.
+database.prepare(`INSERT OR IGNORE INTO download_dismissals (video_id, reason, dismissed_at)
+  SELECT video_id, 'download-dismissed', updated_at FROM downloads
+  WHERE status = 'discarded' AND stage = 'Dismissed' AND message = 'Removed from the download queue.'`).run();
 if (!database.prepare('PRAGMA table_info(browser_metadata_capture_queue)').all().some(column => column.name === 'fcac_token')) {
   database.exec("ALTER TABLE browser_metadata_capture_queue ADD COLUMN fcac_token TEXT NOT NULL DEFAULT ''");
 }
@@ -2744,17 +2821,18 @@ function recordFcacAction(action) {
   try { recordSystemAction(action); }
   catch (error) { console.warn('[fcac] Could not write the activity ledger:', error.message || error); }
 }
-const fcac = createFcacQueue(database, { onLeaseExpired: row => {
+const fcac = createFcacQueue(database, { onRequestExpired: row => {
+  recordFcacAction({ action: 'fcac.request_expired', entityType: 'video', entityId: row.video_id,
+    outcome: 'expired', reasonCode: 'request-deadline', sourceComponent: 'fcac',
+    details: { requestId: row.request_id, objective: row.objective, scope: row.scope,
+      attempts: row.attempts, dueAt: row.due_at, expiresAt: row.expires_at } });
+}, onLeaseExpired: row => {
   for (const [mode, slot] of fcacSlots) {
     if (slot.job.running_token !== row.running_token) continue;
     slot.controller.abort();
     fcacSlots.delete(mode);
   }
-  const at = new Date().toISOString();
-  database.prepare(`UPDATE browser_metadata_capture_queue SET status='retry', capture_id='', fcac_token='',
-    next_attempt_at=?, message='Interactive capture lease expired.', updated_at=?
-    WHERE fcac_token=? AND status IN ('queued','capturing')`)
-    .run(new Date(Date.now() + 5 * 60_000).toISOString(), at, row.running_token);
+  releaseBrowserCaptureLease(database, row, { finishAudit: finishBrowserCaptureAudit, record: recordFcacAction });
   recordFcacAction({ action: 'fcac.lease_expired', entityType: 'video', entityId: row.video_id,
     outcome: 'retry-or-failed', reasonCode: 'worker-lease-expired', sourceComponent: 'fcac',
     details: { requestId: row.request_id, objective: row.objective, attempts: row.attempts } });
@@ -2860,7 +2938,7 @@ function recordMediaStorageAction(action) {
 const browserCaptureRestartAt = new Date().toISOString();
 const interruptedBrowserCaptures = database.prepare(`SELECT video_id AS videoId, provider, objective, capture_id AS captureId
   FROM browser_metadata_capture_queue WHERE status = 'capturing'`).all();
-database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'retry', capture_id = '',
+database.prepare(`UPDATE browser_metadata_capture_queue SET status = 'retry', capture_id = '', fcac_token = '',
   next_attempt_at = '', message = 'Browser metadata capture resumed after a server restart.', updated_at = ?
   WHERE status = 'capturing'`).run(browserCaptureRestartAt);
 for (const capture of interruptedBrowserCaptures) {
@@ -2871,6 +2949,7 @@ for (const capture of interruptedBrowserCaptures) {
     evidence: 'An active browser metadata capture was requeued after a server restart.',
     details: { provider: capture.provider, objective: capture.objective } });
 }
+recoverOrphanBrowserAudits(database, finishBrowserCaptureAudit);
 migrateYouTubeSourceAvailability(database);
 ensureTorrentMediaSchema(database);
 const torrentMetadataStartupTime = new Date().toISOString();
@@ -3153,16 +3232,24 @@ const interruptedFinishRecoveries = database.prepare(`
   )
 `).all();
 const interruptedFinishIds = new Set(interruptedFinishRecoveries.map(item => item.id));
-const interruptedDownloads = database.prepare("SELECT video_id AS id FROM downloads WHERE status = 'downloading'").all()
+const interruptedDownloads = database.prepare("SELECT video_id AS id, stage FROM downloads WHERE status = 'downloading'").all()
   .filter(({ id }) => !interruptedFinishIds.has(id));
 const restartRecoveryMessage = 'YourTube stopped while this download was running. It is queued to resume; this does not count as a failed attempt.';
 const markRestartInterrupted = database.prepare("UPDATE downloads SET status = 'error', message = ?, stage = 'Restart recovery', updated_at = ? WHERE video_id = ?");
 const findRetryForRestart = database.prepare('SELECT video_id FROM download_retry_queue WHERE video_id = ?');
 const queueRestartInterrupted = database.prepare(`INSERT INTO download_retry_queue (video_id, attempts, status, next_retry_at, last_error, updated_at)
   VALUES (?, 0, 'pending', ?, ?, ?) ON CONFLICT(video_id) DO NOTHING`);
-for (const { id } of interruptedDownloads) {
+for (const { id, stage } of interruptedDownloads) {
   const now = new Date();
   const updatedAt = now.toISOString();
+  if (/checking|verifying|integrity/i.test(stage || '') && getStoredMediaPath(id)) {
+    database.prepare(`UPDATE downloads SET status = 'error', stage = 'Completed media awaiting integrity',
+      message = 'The completed file is available while its integrity check resumes.', updated_at = ? WHERE video_id = ?`)
+      .run(updatedAt, id);
+    database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
+    continue;
+  }
+  if (restoreHeldDownload(database, id, updatedAt)) continue;
   markRestartInterrupted.run(restartRecoveryMessage, updatedAt, id);
   if (!findRetryForRestart.get(id)) {
     queueRestartInterrupted.run(id, new Date(now.getTime() + downloadRetryDelay).toISOString(), restartRecoveryMessage, updatedAt);
@@ -3171,6 +3258,12 @@ for (const { id } of interruptedDownloads) {
 const interruptedMediaFolderImports = database.prepare("SELECT video_id AS id FROM downloads WHERE status = 'importing' AND COALESCE(origin, '') <> 'torrent-import'").all();
 if (interruptedMediaFolderImports.length) {
   const recoveryTime = new Date().toISOString();
+  for (const { id } of interruptedMediaFolderImports) {
+    if (!getStoredMediaPath(id)) continue;
+    database.prepare(`UPDATE downloads SET status = 'error', stage = 'Completed media awaiting integrity',
+      message = 'The local file is available while its integrity check resumes.', updated_at = ?
+      WHERE video_id = ? AND status = 'importing'`).run(recoveryTime, id);
+  }
   database.prepare(`UPDATE downloads SET status = 'error',
     message = 'The local integrity check stopped with the previous server. YourTube will scan the media folder and resume it if the file is still present.',
     progress = 0, stage = 'Waiting for media-folder scan', updated_at = ?
@@ -4922,6 +5015,7 @@ function switchOfflineForConnectionLoss() {
   database.prepare("INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES ('offline_preparation_total', ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at").run(String(offlinePreparation.total || 0), now);
   if (offlinePreparationPaused) saveOfflinePreparationCheckpoint(offlinePreparation);
   pauseRetryQueueForOffline();
+  void pauseMetadataOnlyDownloads().catch(error => console.warn('[offline] Could not pause pending downloads:', error.message));
 }
 function switchOnlineAfterConnectivityRestore(automatic = false) {
   const resumePreparation = offlinePreparationPaused;
@@ -5241,6 +5335,7 @@ function isAllowedFilelistImageSource(source) {
 }
 const remoteImageInFlight = new Map();
 const remoteImageRetryAfter = new Map();
+const reportImageNotFound = createImageFailureLog();
 const remoteImageNotFoundRetryMs = 30 * 24 * 60 * 60_000;
 const remoteImageNotFoundLookup = database.prepare('SELECT status, reason, retry_at AS retryAt FROM remote_image_failures WHERE source_url = ?');
 const deleteRemoteImageNotFound = database.prepare('DELETE FROM remote_image_failures WHERE source_url = ?');
@@ -5265,7 +5360,7 @@ function deferRemoteImageRetry(source, retryMs, reason, status = 502) {
     database.prepare(`INSERT INTO remote_image_failures (source_url, status, reason, failed_at, retry_at) VALUES (?, 404, ?, ?, ?)
       ON CONFLICT(source_url) DO UPDATE SET status = 404, reason = excluded.reason,
         failed_at = excluded.failed_at, retry_at = excluded.retry_at`).run(source, reason, failedAt, new Date(retryAt).toISOString());
-    console.info(`[remote-image] ${reason}; treating this image URL as unavailable for 30 days`);
+    reportImageNotFound(source, reason);
     return;
   }
   console.warn(`[remote-image] ${reason}; retry in ${Math.max(1, Math.ceil(retryMs / 1000))}s`);
@@ -5303,6 +5398,7 @@ async function cacheRemoteImage(source) {
   if (!source || !/^https:\/\//i.test(source)) return false;
   if (mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive) return false;
   if (existingCachedImage(source)) return true;
+  if (!canFetchRemoteImages(networkMode, connectivityStatus.available)) return false;
   const isUnthrottledImage = isAllowedExternalImageSource(source)
     || isAllowedTvmazeImageSource(source) || isAllowedFilelistImageSource(source);
   if ((!isUnthrottledImage && youtubeRateLimitIsActive()) || (!isAllowedYoutubeImageSource(source) && !isUnthrottledImage)) return false;
@@ -5326,6 +5422,7 @@ async function cacheRemoteImage(source) {
     try {
       let response;
       for (let redirects = 0; redirects <= 4; redirects += 1) {
+        if (!canFetchRemoteImages(networkMode, connectivityStatus.available)) return false;
         response = await fetch(current, { signal: AbortSignal.timeout(12_000), redirect: 'manual', cache: 'no-store' });
         if (![301, 302, 303, 307, 308].includes(response.status)) break;
         const location = response.headers.get('location');
@@ -5340,6 +5437,10 @@ async function cacheRemoteImage(source) {
           deferRemoteImageRetry(source, 60_000, `upstream image redirected to an unapproved host (${current.hostname})`, 502);
           return false;
         }
+      }
+      if (!canFetchRemoteImages(networkMode, connectivityStatus.available)) {
+        await response.body?.cancel().catch(() => {});
+        return false;
       }
       if (response.status === 429) {
         await response.body?.cancel().catch(() => {});
@@ -5381,6 +5482,7 @@ async function cacheRemoteImage(source) {
       deleteRemoteImageNotFound.run(source);
       return true;
     } catch (error) {
+      if (!canFetchRemoteImages(networkMode, connectivityStatus.available)) return false;
       const message = String(error?.message || error || 'unknown network error').replace(/[\r\n]+/g, ' ').slice(0, 180);
       deferRemoteImageRetry(source, 60_000, `image fetch failed: ${message}`, 502);
       return false;
@@ -5390,6 +5492,16 @@ async function cacheRemoteImage(source) {
   })().finally(() => remoteImageInFlight.delete(source));
   remoteImageInFlight.set(source, pending);
   return pending;
+}
+
+async function sendImageFallback(response, { video = false, reason = 'image-fetch-unavailable', permanent = false } = {}) {
+  const avatar = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="#30343a"/><circle cx="32" cy="24" r="11" fill="#777e87"/><path d="M12 56c1-13 9-20 20-20s19 7 20 20" fill="#777e87"/></svg>';
+  const fallback = video ? await readFile(path.join(root, 'public', 'image-placeholder.svg')).catch(() => Buffer.from(avatar)) : Buffer.from(avatar);
+  response.writeHead(200, {
+    'content-type': 'image/svg+xml', 'content-length': fallback.length,
+    'cache-control': permanent ? 'public, max-age=3600' : 'no-store',
+    'x-yourtube-image-reason': reason
+  }).end(fallback);
 }
 const waitForBackground = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 function pauseRetryQueueForOffline() {
@@ -5506,14 +5618,18 @@ function markFinishWaitingForOnline(id, progress) {
 
 async function pauseMetadataOnlyDownloads() {
   for (const [id, job] of jobs) {
+    if (!offlinePreparationRequested && networkMode !== 'offline') return;
     if (job.transferStarted || job.finishRequested || job.endRequested || job.discardRequested) continue;
     if (await currentDownloadBytes(id) > 0) {
       job.transferStarted = true;
       continue;
     }
+    if (jobs.get(id) !== job || job.transferStarted || job.finishRequested || job.endRequested
+      || job.discardRequested || job.pauseRequested || job.offlinePauseRequested) continue;
+    if (!offlinePreparationRequested && networkMode !== 'offline') return;
     job.offlinePauseRequested = true;
     job.stage = 'Pausing before media transfer for Offline mode…';
-    saveDownload(id, 'downloading', '', job.progress, job.stage);
+    markDownloadPausedOffline(id, job.progress);
     try { job.process.kill('SIGINT'); } catch {}
   }
 }
@@ -5557,8 +5673,11 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
       ORDER BY v.last_seen DESC`).all(new Date().toISOString());
     offlinePreparation = { status: 'running', phase: 'video lengths', completed: 0, total: durationRows.length, message: 'Preparing video lengths…' };
     let durationWarning = '';
+    let recoveredLengths = 0;
+    let checkedLengths = 0;
     for (const video of durationRows) {
       if (runId !== offlinePreparationRun) return;
+      checkedLengths += 1;
       if (isYouTubeSourceUnavailable(video.id)) {
         offlinePreparation.completed += 1;
         offlinePreparation.current = offlinePreparation.completed;
@@ -5590,7 +5709,9 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
       const progressDuration = database.prepare('SELECT duration FROM video_progress WHERE video_id = ?').get(video.id)?.duration;
       const knownDuration = formatDurationSeconds(progressDuration);
       const localDuration = knownDuration || await probeLocalDuration(video.id);
-      if (localDuration) saveDurationLabel(video.id, localDuration);
+      if (localDuration) {
+        recoveredLengths += Number(saveDurationLabel(video.id, localDuration)) || 0;
+      }
       else {
         if (lookupStatus === 'unavailable') {
           offlinePreparation.completed += 1;
@@ -5599,6 +5720,7 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
           continue;
         }
         const result = await lookupVideoDuration(video.id, video.url);
+        if (result.duration && !/^(LIVE|UPCOMING)$/i.test(result.duration)) recoveredLengths += 1;
         if (result.blocked || result.fatal) {
           durationWarning = result.fatal ? 'yt-dlp is unavailable; some video lengths could not be prepared.' : 'YouTube temporarily limited metadata lookups; some video lengths could not be prepared.';
           offlinePreparation.completed += 1;
@@ -5703,7 +5825,8 @@ async function prepareOfflineCache({ backgroundOnly = false } = {}) {
     offlinePreparationBackground = false;
     setOfflinePreparationTarget('online');
     const missingDurations = database.prepare("SELECT COUNT(*) AS count FROM videos WHERE trim(duration) = ''").get().count;
-    const durationSummary = missingDurations ? ` ${missingDurations} video lengths remain unavailable.` : '';
+    const durationSummary = ` Checked ${checkedLengths} length candidates, recovered ${recoveredLengths}.` +
+      (missingDurations ? ` ${missingDurations} video lengths remain missing, including unavailable sources.` : ' No video lengths remain missing.');
     const metadataSummary = localMetadataPending ? ` ${localMetadataPending} downloaded videos still need local metadata; YourTube will retry when Online.` : '';
     offlinePreparation = {
       ...offlinePreparation, status: 'complete', phase: 'complete', completed: offlinePreparation.total,
@@ -6083,6 +6206,7 @@ async function importMediaFolderFile(id, filePath, observedStats, fingerprint, k
         progress = 0, stage = excluded.stage, updated_at = excluded.updated_at, origin = excluded.origin`)
       .run(id, importMessage, now, origin);
     const integrityJob = createMediaFolderIntegrityJob();
+    allowPendingMediaPlayback(integrityJob, filePath, mediaIntegrityFileIdentity(before));
     mediaFolderImportJobs.set(id, integrityJob);
     try {
       const verification = verifyLocalMediaIntegrity(id, { downloadJob: integrityJob });
@@ -6220,6 +6344,18 @@ async function scanMediaFolderOnce() {
     const priorDownload = database.prepare(`SELECT status, stage, origin, integrity_status AS integrityStatus,
       integrity_file_size AS integrityFileSize, integrity_file_mtime_ms AS integrityFileMtimeMs,
       integrity_file_identity AS integrityFileIdentity FROM downloads WHERE video_id = ?`).get(id);
+    // A scan or restart does not invalidate a previously verified, unchanged
+    // file. Rehash only when its filesystem identity has changed.
+    if (priorDownload?.status === 'ready' && ['verified', 'container-checked'].includes(priorDownload.integrityStatus)
+      && priorDownload.integrityFileIdentity && priorDownload.integrityFileIdentity === mediaIntegrityFileIdentity(info)
+      && Number(priorDownload.integrityFileSize) === info.size
+      && Math.abs(Number(priorDownload.integrityFileMtimeMs) - info.mtimeMs) < 1
+      && hasSavedIntegrityChecksum(id)) {
+      mediaFolderCandidates.set(id, { fingerprint, firstSeenAt: nowMs, checked: true });
+      mediaFolderFailedFingerprints.delete(id);
+      mediaFolderMissingCandidates.delete(id);
+      continue;
+    }
     if (entry.origin === 'torrent-import' && priorDownload?.status === 'ready'
       && priorDownload.origin === 'torrent-import' && priorDownload.integrityStatus === 'torrent-verified'
       && Number(priorDownload.integrityFileSize) === info.size
@@ -6611,18 +6747,62 @@ function getDownload(id) {
     m.status AS metadataStatus, m.phase AS metadataPhase, m.message AS metadataMessage
     FROM downloads d LEFT JOIN download_retry_queue r ON r.video_id = d.video_id
     LEFT JOIN download_metadata m ON m.video_id = d.video_id WHERE d.video_id = ?`).get(id) || null;
-  const job = jobs.get(id) || mediaFolderImportJobs.get(id);
+  const job = jobs.get(id) || mediaFolderImportJobs.get(id) || playbackIntegrityJobs.get(id);
   return result ? {
     ...result,
+    partialVideoSeconds: savedPartialVideoSeconds(id, result.integrityChecksum),
     externalSource: externalMediaSource(id),
     youtubeCooldownUntil: getEnforcedYoutubeDownloadCooldownUntil(),
     mediaExtension: getStoredMediaExtension(id),
-    playableDuringIntegrity: false,
+    playableDuringIntegrity: Boolean(pendingMediaIsPlayable(id, job)),
     integrityQueued: Boolean(job?.integrityQueued),
     integrityChecking: Boolean(job?.integrityChecking),
     integrityProgress: Number.isFinite(job?.integrityProgress) ? job.integrityProgress : null,
     integrityPhase: job?.integrityPhase || ''
   } : null;
+}
+
+function savedPartialVideoSeconds(id, checksum) {
+  if (checksum === undefined) {
+    return Number(database.prepare(`SELECT p.video_seconds FROM media_partial_representations p
+      JOIN downloads d ON d.video_id = p.video_id AND d.integrity_checksum = p.sha256
+      WHERE p.video_id = ? AND p.verified = 1`).get(id)?.video_seconds) || 0;
+  }
+  if (!checksum) return 0;
+  return Number(database.prepare(`SELECT video_seconds FROM media_partial_representations
+    WHERE video_id = ? AND sha256 = ? AND verified = 1`).get(id, checksum)?.video_seconds) || 0;
+}
+
+function pendingMediaIsPlayable(id, job = jobs.get(id) || mediaFolderImportJobs.get(id) || playbackIntegrityJobs.get(id)) {
+  if (!job?.pendingPlayback) return false;
+  const filePath = getStoredMediaPath(id);
+  if (!filePath) return false;
+  try {
+    const file = statSync(filePath);
+    return file.isFile() && file.size > 0
+      && matchesPendingMediaPlayback(job, filePath, mediaIntegrityFileIdentity(file));
+  } catch { return false; }
+}
+
+async function resumeCompletedMediaForPlayback(id, filePath) {
+  const existing = playbackIntegrityJobs.get(id);
+  if (existing) return;
+  const file = await stat(filePath);
+  if (!file.isFile() || file.size <= 0) return;
+  if (playbackIntegrityJobs.has(id) || jobs.has(id) || mediaFolderImportJobs.has(id)) return;
+  const job = { mediaFolderImport: true, progress: 100, integrityQueued: false, integrityChecking: false };
+  allowPendingMediaPlayback(job, filePath, mediaIntegrityFileIdentity(file));
+  playbackIntegrityJobs.set(id, job);
+  saveDownload(id, 'importing', '', 100, 'Download complete · checking integrity');
+  // The HTTP request can return immediately. Verification still owns the
+  // normal concurrency slots and is responsible for the final ready state.
+  void verifyLocalMediaIntegrity(id, { downloadJob: job }).then(() => {
+    saveDownload(id, 'ready', '', 100, 'Ready to play');
+  }).catch(async error => {
+    if (error.code === 'INTEGRITY_PAUSED') markMediaIntegrityPaused(id);
+    else await recordMediaIntegrityFailure(id, error);
+  }).catch(error => console.error(`[integrity] Could not finish playback check ${id}:`, error))
+    .finally(() => { playbackIntegrityJobs.delete(id); scheduleMediaFolderScan(500); });
 }
 
 const maxDownloadRetryDelay = 30 * 60_000;
@@ -6796,14 +6976,16 @@ function recordDownloadFailure(id, message) {
 }
 
 async function recordMediaIntegrityFailureOnce(id, error, { paused = false, progress = 0 } = {}) {
-  const pauseForReview = paused || error.representationMismatch === true;
+  const playbackJob = jobs.get(id) || mediaFolderImportJobs.get(id) || playbackIntegrityJobs.get(id);
+  if (playbackJob) delete playbackJob.pendingPlayback;
+  const pauseForReview = paused || error.representationMismatch === true || error.incompleteTracks === true || error.code === 'INTEGRITY_PROBE_FAILED';
   let quarantined = false;
   const shouldQuarantine = ['MEDIA_INTEGRITY', 'INTEGRITY_TIMEOUT'].includes(error.code);
   if (shouldQuarantine) {
     try { quarantined = Boolean(await quarantineMediaFile(id)); }
     catch (quarantineError) { console.error(`[media-integrity] Could not quarantine damaged media ${id}:`, quarantineError); }
   }
-  if (shouldQuarantine) {
+  if (shouldQuarantine && !pauseForReview) {
     try {
       const cleared = await discardIncompleteYtDlpArtifacts(id);
       if (cleared) console.warn(`[media-integrity] Cleared ${cleared} incomplete yt-dlp artifact${cleared === 1 ? '' : 's'} for ${id} before retry.`);
@@ -6824,6 +7006,14 @@ async function recordMediaIntegrityFailureOnce(id, error, { paused = false, prog
 }
 
 function recordMediaIntegrityFailure(id, error, options = {}) {
+  // An interrupted local check says nothing about the file's integrity.
+  // In particular, never turn an offline/shutdown pause into a remote
+  // download retry for a file that may already be on a library volume.
+  if (error?.code === 'INTEGRITY_PAUSED') {
+    const job = jobs.get(id) || mediaFolderImportJobs.get(id) || playbackIntegrityJobs.get(id);
+    if (job) delete job.pendingPlayback;
+    return Promise.resolve(markMediaIntegrityPaused(id));
+  }
   const { paused = false } = options;
   const deduplicate = !paused && ['MEDIA_INTEGRITY', 'INTEGRITY_TIMEOUT'].includes(error.code);
   if (!deduplicate) return recordMediaIntegrityFailureOnce(id, error, options);
@@ -6891,6 +7081,7 @@ async function runPlaylistDownloadQueue() {
     try {
       const result = await beginDownload(id);
       if (serverShuttingDown) return true;
+      if (result?.status === 'queued') return false;
       database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
       if (!result) {
         database.prepare("UPDATE download_retry_queue SET status = 'exhausted', last_error = 'Video stub is no longer available.', updated_at = ? WHERE video_id = ?")
@@ -6930,6 +7121,10 @@ function handoffRetryToLocalIntegrity(id) {
 
 async function runDownloadRetries() {
   if (serverShuttingDown) return;
+  // A dismissed item can be rediscovered by a provider while a stale retry
+  // exists. Retire that work before any worker selects it.
+  database.prepare('DELETE FROM download_retry_queue WHERE video_id IN (SELECT video_id FROM download_dismissals)').run();
+  database.prepare('DELETE FROM playlist_download_queue WHERE video_id IN (SELECT video_id FROM download_dismissals)').run();
   // Older builds treated LIVE cards like finite files. Retire those stale
   // retries before selecting work, so a search-discovered broadcast cannot
   // consume all ten download attempts in the background.
@@ -6976,6 +7171,7 @@ async function runDownloadRetries() {
   // Playlist batches advance one item at a time and wait for any active media
   // transfer to finish. They remain inside the existing persistent retry queue.
   if (protectionsActive && jobs.size) return;
+  if (!mediaDownloadSlots.available()) return;
   if (!jobs.size && !youtubeCooldownActive && await runPlaylistDownloadQueue()) return;
   const now = new Date().toISOString();
   const due = database.prepare(`SELECT video_id AS id FROM download_retry_queue
@@ -6984,7 +7180,8 @@ async function runDownloadRetries() {
       AND (? = 0 OR EXISTS (SELECT 1 FROM external_media_sources x WHERE x.video_id = download_retry_queue.video_id))
       AND NOT EXISTS (SELECT 1 FROM downloads d WHERE d.video_id = download_retry_queue.video_id
         AND d.origin = 'media-folder' AND d.status = 'error' AND d.stage = 'Waiting for media-folder scan')
-    ORDER BY next_retry_at LIMIT ${protectionsActive ? 1 : 3}`).all(now, youtubeCooldownActive ? 1 : 0);
+    ORDER BY next_retry_at LIMIT ?`).all(now, youtubeCooldownActive ? 1 : 0,
+      Math.min(protectionsActive ? 1 : 3, mediaDownloadSlots.available()));
   for (const { id } of due) {
     if (serverShuttingDown) return;
     if (jobs.has(id)) continue;
@@ -7071,7 +7268,8 @@ function queueBrowserMetadataCapture(videoId, provider, objective, { force = fal
   recordSystemAction({ action: 'metadata.capture_queued', entityType: 'video', entityId: videoId,
     outcome: 'queued', reasonCode: `${provider}-${objective}`, sourceComponent: `metadata-adapter.${provider}`,
     ruleId: 'browser-metadata-queue-v1', evidence: message,
-    details: { provider, objective, previousAttempts: Number(existing?.attempts) || 0 } });
+    details: { provider, objective, previousAttempts: Number(existing?.attempts) || 0,
+      requestId: fcacToken ? database.prepare("SELECT request_id AS id FROM fcac_requests WHERE running_token=? AND status='running'").get(fcacToken)?.id || '' : '' } });
   return { queued: true, status: 'queued' };
 }
 
@@ -7151,7 +7349,7 @@ function finishBrowserCaptureAudit(captureId, outcome, reason) {
   const origin = database.prepare('SELECT run_id AS runId, acquisition_id AS acquisitionId FROM browser_capture_origins WHERE capture_id = ?').get(captureId);
   recordSystemAction({ action: 'acquisition.capture.finished', entityType: 'browser-capture', entityId: captureId,
     outcome, reasonCode: reason, sourceComponent: 'metadata-browser-queue',
-    details: { runId: audit.runId, acquisitionId: captureId, videoId: audit.videoId, origin: origin || null, metrics } });
+    details: { runId: audit.runId, captureId, acquisitionId: origin?.acquisitionId || '', videoId: audit.videoId, origin: origin || null, metrics } });
 }
 
 function getComments(id) {
@@ -7162,15 +7360,19 @@ function getComments(id) {
         parser_version AS parserVersion, version, comments_json AS commentsJson, message,
         last_scraped_at AS capturedAt, updated_at AS updatedAt
       FROM media_comment_feeds WHERE video_id = ? AND provider = 'x'`).get(id);
-    const capture = database.prepare(`SELECT status, message, next_attempt_at AS nextAttemptAt
-      FROM browser_metadata_capture_queue WHERE video_id = ? AND provider = 'x' AND objective = 'replies'`).get(id);
+    const capture = database.prepare(`SELECT status, message, next_attempt_at AS nextAttemptAt, updated_at AS updatedAt,
+        (fcac_token='' OR EXISTS (SELECT 1 FROM fcac_requests f WHERE f.running_token=q.fcac_token
+          AND f.status='running' AND f.lease_until > ?)) AS leaseValid
+      FROM browser_metadata_capture_queue q WHERE video_id = ? AND provider = 'x' AND objective = 'replies'`).get(Date.now(), id);
+    const captureState = xCommentCaptureState(capture, {
+      online: reportedNetworkMode() === 'online' && connectivityStatus.available !== false,
+      leaseValid: Boolean(capture?.leaseValid)
+    });
     const snapshotComplete = hasCompleteXReplySnapshot(id);
     if (!row) {
-      const active = reportedNetworkMode() === 'online' && connectivityStatus.available !== false
-        && ['queued', 'capturing', 'retry'].includes(capture?.status);
       return {
-        ...unavailableCommentsForSource(id), status: active ? 'loading' : 'unavailable', provider: 'x', sourceLabel: 'X',
-        sourceUrl: source?.sourceUrl || '', version: 0, captureStatus: capture?.status || '', nextAttemptAt: capture?.nextAttemptAt || '',
+        ...unavailableCommentsForSource(id), status: captureState.status, provider: 'x', sourceLabel: 'X',
+        sourceUrl: source?.sourceUrl || '', version: 0, captureStatus: captureState.captureStatus, nextAttemptAt: captureState.nextAttemptAt,
         message: capture?.message || (reportedNetworkMode() === 'online'
           ? 'The browser metadata queue will capture replies from this saved X post.'
           : 'Switch YourTube Online to queue browser capture of this X conversation.')
@@ -7183,11 +7385,10 @@ function getComments(id) {
       authorThumbnail: sourceCommentImage(comment.authorThumbnail, 'x')
     })) : [];
     return {
-      status: reportedNetworkMode() === 'online' && connectivityStatus.available !== false
-        && ['queued', 'capturing', 'retry'].includes(capture?.status) ? 'loading' : snapshotComplete ? 'ready' : 'unavailable',
+      status: captureState.inFlight ? 'loading' : comments.length || snapshotComplete ? 'ready' : 'unavailable',
       provider: 'x', sourceLabel: 'X', sourceUrl: row.sourceUrl,
       providerItemId: row.providerItemId, parserVersion: row.parserVersion,
-      version: Number(row.version) || 0, comments, partial: !snapshotComplete, captureStatus: capture?.status || '', nextAttemptAt: capture?.nextAttemptAt || '', message: row.message || capture?.message || '',
+      version: Number(row.version) || 0, comments, partial: !snapshotComplete, captureStatus: captureState.captureStatus, nextAttemptAt: captureState.nextAttemptAt, message: capture?.message || row.message || '',
       capturedAt: row.capturedAt || '', updatedAt: row.updatedAt || '',
       channel: '', channelStatus: 'unavailable'
     };
@@ -8300,6 +8501,7 @@ for (const lookup of database.prepare("SELECT video_id AS id, message, updated_a
   }
 }
 
+const durationLookupOwners = new Map();
 function lookupVideoDuration(id, url, { manualSourceRecheck = false, signal } = {}) {
   if (signal?.aborted) return Promise.resolve({ duration: '', interrupted: true });
   if (isYouTubeSourceUnavailable(id) && !manualSourceRecheck) {
@@ -8307,6 +8509,8 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false, signal } = 
     return Promise.resolve({ duration: '', blocked: false, terminal: true, sourceUnavailable: true, message: state?.reason || 'YouTube reports this video as unavailable.' });
   }
   return new Promise(resolve => {
+    const owner = Symbol(id);
+    durationLookupOwners.set(id, owner);
     database.prepare("UPDATE videos SET duration = '' WHERE video_id = ? AND upper(trim(duration)) = 'UPCOMING'").run(id);
     setDurationLookup(id, 'running');
     const child = spawnTracked(process.env.YT_DLP_PATH || 'yt-dlp', [
@@ -8321,6 +8525,16 @@ function lookupVideoDuration(id, url, { manualSourceRecheck = false, signal } = 
       finished = true;
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abort);
+      if (durationLookupOwners.get(id) === owner) {
+        durationLookupOwners.delete(id);
+        const status = database.prepare('SELECT status FROM video_duration_lookups WHERE video_id = ?').get(id)?.status;
+        if (status === 'running') {
+          setDurationLookup(id, 'pending', result.interrupted
+            ? 'Duration lookup was interrupted and will retry later.'
+            : 'Duration lookup did not return a length and will retry later.',
+          new Date(Date.now() + backgroundDurationPendingRetryMs).toISOString());
+        }
+      }
       resolve(result);
     };
     const abort = () => {
@@ -8423,7 +8637,8 @@ function probeLocalDuration(id) {
 }
 
 function saveDurationLabel(id, duration) {
-  if (duration) database.prepare("UPDATE videos SET duration = ? WHERE video_id = ? AND trim(duration) = ''").run(duration, id);
+  if (!duration) return 0;
+  return database.prepare("UPDATE videos SET duration = ? WHERE video_id = ? AND trim(duration) = ''").run(duration, id).changes;
 }
 
 const backgroundDurationLookupIntervalMs = 5 * 60_000;
@@ -9532,7 +9747,21 @@ function markLiveBroadcastEnded(id, observedStatus = '') {
 async function beginDownload(id) {
   const token = downloadStartControl.begin(id);
   try { return await beginDownloadAttempt(id, token); }
-  finally { downloadStartControl.end(id, token); }
+  finally {
+    mediaDownloadSlots.release(id, token.mediaSlot);
+    downloadStartControl.end(id, token);
+  }
+}
+
+function queueDownloadForCapacity(id) {
+  const now = new Date().toISOString();
+  const message = 'Waiting for an available media download slot.';
+  database.prepare(`INSERT INTO download_retry_queue (video_id, attempts, status, next_retry_at, last_error, updated_at)
+    VALUES (?, 0, 'pending', ?, ?, ?)
+    ON CONFLICT(video_id) DO UPDATE SET status = 'pending', next_retry_at = excluded.next_retry_at,
+      last_error = excluded.last_error, updated_at = excluded.updated_at`).run(id, now, message, now);
+  saveDownload(id, 'queued', message, 0, 'Waiting for a download slot');
+  return { status: 'queued', message, stage: 'Waiting for a download slot', progress: 0 };
 }
 
 async function beginDownloadAttempt(id, token) {
@@ -9569,6 +9798,10 @@ async function beginDownloadAttempt(id, token) {
     return { status: 'ready', message: '', progress: 100, stage: 'Ready to play', mediaExtension: getStoredMediaExtension(id) };
   }
 
+  if (downloadDismissal(database, id)) {
+    return { status: 'error', code: 'download_dismissed', message: 'This download was dismissed. Choose Try again to restore it.' };
+  }
+
   if (torrentMediaSource(id)) {
     database.prepare('DELETE FROM download_retry_queue WHERE video_id = ?').run(id);
     const current = getDownload(id);
@@ -9592,6 +9825,14 @@ async function beginDownloadAttempt(id, token) {
   if (liveBroadcast) {
     clearKnownLiveDownloadWork(id, { trigger: 'retry-worker' });
     return livePlaybackRedirect(id, liveBroadcast);
+  }
+
+  // All media sources and entry points share this limit, including direct
+  // requests and retries. Reserve before any asynchronous source resolution.
+  token.mediaSlot = mediaDownloadSlots.reserve(id);
+  if (!token.mediaSlot) {
+    if (mediaDownloadSlots.has(id)) return getDownload(id) || { status: 'queued', stage: 'Download already starting' };
+    return queueDownloadForCapacity(id);
   }
 
   const externalSource = externalMediaSource(id);
@@ -9762,6 +10003,9 @@ async function beginDownloadAttempt(id, token) {
             ? 'Merging the saved video and audio…'
             : 'Stopping video transfer to save the current footage…';
       }
+      // A late yt-dlp progress line must not turn a persisted offline pause
+      // back into an active download while the process is exiting.
+      if (job.offlinePauseRequested) continue;
       if (stage !== job.stage || progress !== job.progress) {
         job.stage = stage;
         job.progress = progress;
@@ -9782,6 +10026,11 @@ async function beginDownloadAttempt(id, token) {
   downloadProcess.on('error', error => {
     if (serverShuttingDown || job.shutdownRequested) {
       preserveJobForShutdown(id, job);
+      releaseDownloadJob(id);
+      return;
+    }
+    if (job.offlinePauseRequested) {
+      markDownloadPausedOffline(id, job.progress);
       releaseDownloadJob(id);
       return;
     }
@@ -9821,21 +10070,25 @@ async function beginDownloadAttempt(id, token) {
     }
     if (job.stopForSkip) {
       database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
-      if (getStoredMediaPath(id)) {
-        try {
-          await markDownloadAwaitingIntegrity(id, job);
-          await verifyLocalMediaIntegrity(id, { downloadJob: job });
-          saveDownload(id, 'ready', '', 100, 'Ready to play');
-          await markFreshMediaAcquisition(id);
-        } catch (error) {
-          if (String(error.code || '').startsWith('INTEGRITY_') || error.code === 'MEDIA_INTEGRITY' || error.code === 'MEDIA_MISSING') {
-            await recordMediaIntegrityFailure(id, error, { progress: job.progress });
-          } else {
-            markDownloadPausedByUser(id, job.progress, `Acquisition stopped by you. Partial data was retained; choose Retry to continue. ${error.message}`);
-          }
+      try {
+        // Stop the video transfer immediately. Finalize the captured portion in
+        // the background while the player advances to the next item.
+        job.finishRequested = true;
+        const video = database.prepare('SELECT url FROM videos WHERE video_id = ?').get(id);
+        await finishPartialDownload(id, video?.url || '', job);
+        await markDownloadAwaitingIntegrity(id, job);
+        await verifyLocalMediaIntegrity(id, { downloadJob: job });
+        saveDownload(id, 'ready', '', 100, 'Ready to play');
+        await cleanupSavedPartialTracks(id);
+        await recordMediaAcquisitionEvent(id, { newAcquisition: true });
+      } catch (error) {
+        if (serverShuttingDown) preserveJobForShutdown(id, job);
+        else if (error.code === 'WAITING_FOR_ONLINE') markFinishWaitingForOnline(id, job.progress);
+        else if (String(error.code || '').startsWith('INTEGRITY_') || error.code === 'MEDIA_INTEGRITY') {
+          await recordMediaIntegrityFailure(id, error, { paused: true, progress: job.progress });
+        } else {
+          markDownloadPausedByUser(id, job.progress, `Acquisition stopped by you. Captured files are preserved; could not save the partial copy yet: ${error.message}`);
         }
-      } else {
-        markDownloadPausedByUser(id, job.progress, 'Acquisition stopped by you. Partial data was retained; choose Retry to continue.');
       }
       releaseDownloadJob(id);
       void runPlaylistDownloadQueue().catch(error => console.error('Playlist download queue after user stop:', error));
@@ -9855,7 +10108,11 @@ async function beginDownloadAttempt(id, token) {
         await markDownloadAwaitingIntegrity(id, job);
         await verifyLocalMediaIntegrity(id, { downloadJob: job });
         saveDownload(id, 'ready', '', 100, 'Ready to play');
-        await markFreshMediaAcquisition(id);
+        if (job.isLive) await markFreshMediaAcquisition(id);
+        else {
+          await cleanupSavedPartialTracks(id);
+          await recordMediaAcquisitionEvent(id, { newAcquisition: true });
+        }
       } catch (error) {
         if (serverShuttingDown) preserveJobForShutdown(id, job);
         else if (error.code === 'WAITING_FOR_ONLINE') markFinishWaitingForOnline(id, job.progress);
@@ -9940,7 +10197,7 @@ async function beginDownloadAttempt(id, token) {
       // Only a normally completed source download may establish a separate
       // legacy representation. Imports and partial/live captures cannot.
       job.completedSourceDownload = code === 0 && !job.isLive;
-      await markDownloadAwaitingIntegrity(id, job);
+      await markDownloadAwaitingIntegrity(id, job, { allowPlayback: code === 0 });
       await verifyLocalMediaIntegrity(id, { downloadJob: job });
       saveDownload(id, 'ready', '', 100, 'Ready to play');
       await markFreshMediaAcquisition(id);
@@ -9990,7 +10247,8 @@ async function beginDownloadAttempt(id, token) {
 async function serveMedia(request, response, id) {
   if (request.method === 'GET') trackMediaPlaybackRequest(response);
   const download = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
-  if (download?.status !== 'ready') {
+  const pendingJob = jobs.get(id) || mediaFolderImportJobs.get(id) || playbackIntegrityJobs.get(id);
+  if (download?.status !== 'ready' && !pendingJob?.pendingPlayback) {
     response.writeHead(404).end('Media is not ready for playback');
     return;
   }
@@ -10018,6 +10276,14 @@ async function serveMedia(request, response, id) {
       if (fileDescriptor !== null) closeSync(fileDescriptor);
       response.writeHead(404).end('Media not found'); return;
     }
+  }
+  // Verify the opened file is still the exact completed version released for
+  // playback. Never serve a partial or replaced file as ready.
+  if (download?.status !== 'ready'
+    && !matchesPendingMediaPlayback(pendingJob, filePath, mediaIntegrityFileIdentity(fileInfo))) {
+    if (fileDescriptor !== null) closeSync(fileDescriptor);
+    response.writeHead(404).end('Media is not ready for playback');
+    return;
   }
   const range = request.headers.range;
   response.setHeader('Accept-Ranges', 'bytes');
@@ -10189,19 +10455,51 @@ async function cleanupExpiredMedia() {
   }
 }
 
-async function finalizePartialWebm(id, { allowLongerAudio = false, requireAudioThroughVideo = false } = {}) {
+function inspectPacketSeconds(filePath, stream) {
+  return new Promise((resolve, reject) => {
+    const child = spawnTracked(process.env.FFPROBE_PATH || 'ffprobe', [
+      '-v', 'error', '-select_streams', stream, '-show_packets', '-show_entries',
+      'packet=pts_time,duration_time', '-of', 'csv=p=0', filePath
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const span = createPacketSpan();
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (error) reject(error); else resolve(value);
+    };
+    const timeout = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(new Error('Inspecting the captured track timed out. The original files are preserved.'));
+    }, 20 * 60_000);
+    timeout.unref();
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => span.push(chunk));
+    child.stderr.resume();
+    child.once('error', () => finish(new Error('Could not inspect the captured track.')));
+    child.once('close', code => {
+      const seconds = span.seconds();
+      if (code !== 0 || !seconds) finish(new Error('Could not determine the captured track length.'));
+      else finish(null, seconds);
+    });
+  });
+}
+
+async function finalizePartialWebm(id, { allowLongerAudio = false, requireAudioThroughVideo = false, capture = null } = {}) {
   const directory = await ensureVideoMediaDirectory(id);
-  const outputPath = path.join(directory, `${id}.webm`);
+  let outputPath = path.join(directory, `${id}.webm`);
   const finalizeError = (code, message) => Object.assign(new Error(message), { code });
   const names = await readdir(directory);
   const candidates = names
-    .filter(name => name.startsWith(`${id}.`) && /\.webm(?:\.part)?$/i.test(name) && !name.includes('.finalizing.'))
+    .filter(name => name.startsWith(`${id}.`) && (capture ? /\.(?:webm|mp4|m4a)(?:\.part)?$/i : /\.webm(?:\.part)?$/i).test(name) && !name.includes('.finalizing.'))
+    .sort((a, b) => Number(a.includes('.capture-original-')) - Number(b.includes('.capture-original-')))
     .map(name => path.join(directory, name));
   if (!candidates.length) throw finalizeError('NO_MEDIA', 'No partial WebM media files were found.');
 
   const inspectStreams = filePath => new Promise((resolve, reject) => {
     const probe = spawnTracked(process.env.FFPROBE_PATH || 'ffprobe', [
-      '-v', 'error', '-show_entries', 'stream=codec_type,duration:format=duration', '-of', 'json', filePath
+      '-v', 'error', '-show_entries', 'stream=codec_type,duration:stream_disposition=attached_pic:format=duration', '-of', 'json', filePath
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     let errors = '';
@@ -10221,7 +10519,7 @@ async function finalizePartialWebm(id, { allowLongerAudio = false, requireAudioT
       try {
         const metadata = JSON.parse(output);
         const streams = Array.isArray(metadata.streams) ? metadata.streams : [];
-        const types = new Set(streams.map(stream => stream.codec_type).filter(Boolean));
+        const types = new Set(streams.filter(stream => !stream.disposition?.attached_pic).map(stream => stream.codec_type).filter(Boolean));
         const durationOf = value => {
           const duration = Number(value);
           return Number.isFinite(duration) && duration > 0 ? duration : null;
@@ -10247,7 +10545,57 @@ async function finalizePartialWebm(id, { allowLongerAudio = false, requireAudioT
     .filter(item => item.types.has('audio'))
     .sort((first, second) => Number(second.filePath.includes('.finish-audio.')) - Number(first.filePath.includes('.finish-audio.')))[0];
   if (!videoSource) throw finalizeError('MISSING_VIDEO', 'No playable video track is available yet.');
+  if (requireAudioThroughVideo && capture) {
+    capture.videoExtension = /\.mp4(?:\.part)?$/i.test(videoSource.filePath) ? 'mp4' : 'webm';
+    outputPath = path.join(directory, `${id}.${capture.videoExtension}`);
+    capture.videoSeconds = await inspectPacketSeconds(videoSource.filePath, 'v:0');
+  }
   if (!audioSource) throw finalizeError('MISSING_AUDIO', 'The audio track is not available yet.');
+  if (requireAudioThroughVideo && capture) {
+    const videoSeconds = capture.videoSeconds;
+    const audioSeconds = await inspectPacketSeconds(audioSource.filePath, 'a:0');
+    if (audioSeconds + Math.max(2, Math.min(5, videoSeconds * 0.01)) < videoSeconds) {
+      throw finalizeError('AUDIO_TOO_SHORT', 'The captured audio does not cover the available video.');
+    }
+    if (!ffmpegAvailable) throw new Error('ffmpeg is required to trim and save the captured tracks.');
+    const temporaryPath = path.join(directory, `${id}.finalizing.${capture.videoExtension}`);
+    const args = ['-y', '-fflags', '+genpts', '-i', videoSource.filePath];
+    if (audioSource.filePath !== videoSource.filePath) args.push('-i', audioSource.filePath);
+    args.push('-map', '0:v:0', '-map', audioSource.filePath === videoSource.filePath ? '0:a:0' : '1:a:0',
+      '-c', 'copy', '-t', String(videoSeconds), '-shortest',
+      ...(capture.videoExtension === 'mp4' ? ['-movflags', '+faststart'] : []),
+      '-f', capture.videoExtension, temporaryPath);
+    try {
+      await new Promise((resolve, reject) => {
+        const child = spawnTracked(process.env.FFMPEG_PATH || 'ffmpeg', args, { stdio: 'ignore' });
+        child.once('error', reject);
+        child.once('close', code => code === 0 ? resolve() : reject(new Error('Could not trim the captured tracks.')));
+      });
+      const videoLength = await inspectPacketSeconds(temporaryPath, 'v:0');
+      const audioLength = await inspectPacketSeconds(temporaryPath, 'a:0');
+      if (!partialTimingMatches(videoLength, audioLength, videoSeconds)) {
+        throw new Error('The saved tracks do not cover the captured video length. The original files are preserved.');
+      }
+      const checksum = await checksumMediaFile(temporaryPath);
+      rememberPartialMedia(database, id, { sha256: checksum, videoSeconds: videoLength, checkedAt: new Date().toISOString() });
+      // Keep any existing muxed capture until the new file passes decoding.
+      let backup = '';
+      try {
+        await stat(outputPath);
+        backup = path.join(directory, `${id}.capture-original-${randomUUID()}.${capture.videoExtension}`);
+        await rename(outputPath, backup);
+      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      try { await rename(temporaryPath, outputPath); }
+      catch (error) {
+        if (backup) await rename(backup, outputPath).catch(() => {});
+        throw error;
+      }
+    } catch (error) {
+      await unlink(temporaryPath).catch(() => {});
+      throw error;
+    }
+    return true;
+  }
   if (videoSource.filePath !== audioSource.filePath) {
     const videoDuration = videoSource.durations.video;
     const audioDuration = audioSource.durations.audio;
@@ -10312,7 +10660,8 @@ async function downloadAudioTrackForFinish(id, url, job) {
     throw Object.assign(new Error('The missing audio track needs an online request.'), { code: 'WAITING_FOR_ONLINE' });
   }
   const directory = await ensureVideoMediaDirectory(id);
-  const outputPath = path.join(directory, `${id}.finish-audio.webm`);
+  const audioExtension = job.videoExtension === 'mp4' ? 'm4a' : 'webm';
+  const outputPath = path.join(directory, `${id}.finish-audio.${audioExtension}`);
   const files = await readdir(directory);
   await Promise.all(files
     .filter(name => name.startsWith(`${id}.finish-audio.`))
@@ -10321,11 +10670,12 @@ async function downloadAudioTrackForFinish(id, url, job) {
   const args = [
     '--ignore-config', '--no-cookies', '--no-playlist', '--no-color', '--newline', '--progress', '--progress-delta', '0.5',
     '--progress-template', 'download:YT_PROGRESS:%(progress._percent_str)s',
-    '--format', 'bestaudio[ext=webm]', '--output', outputPath, url
+    ...(Number.isFinite(job.videoSeconds) && job.videoSeconds > 0 ? ['--download-sections', `*0-${job.videoSeconds.toFixed(3)}`] : []),
+    '--format', `bestaudio[ext=${audioExtension}]`, '--output', outputPath, url
   ];
   job.finishPhase = 'audio';
   job.progress = 0;
-  job.stage = 'Downloading the complete audio track… 0%';
+  job.stage = 'Downloading audio for the captured video… 0%';
   saveDownload(id, 'downloading', '', job.progress, job.stage);
 
   await new Promise((resolve, reject) => {
@@ -10342,7 +10692,7 @@ async function downloadAudioTrackForFinish(id, url, job) {
         const match = cleanLine.match(/YT_PROGRESS:\s*([\d.]+)%|\[download\]\s+([\d.]+)%/i);
         if (match) {
           job.progress = Math.max(0, Math.min(99, Number(match[1] || match[2]) || 0));
-          job.stage = `Downloading the complete audio track… ${Math.floor(job.progress)}%`;
+          job.stage = `Downloading audio for the captured video… ${Math.floor(job.progress)}%`;
           saveDownload(id, 'downloading', '', job.progress, job.stage);
         } else if (/\[Merger\]|Merging formats/i.test(cleanLine)) {
           job.finishPhase = 'merge';
@@ -10370,7 +10720,7 @@ async function downloadAudioTrackForFinish(id, url, job) {
         }
         resolve();
       } catch {
-        reject(new Error(code === 0 ? 'yt-dlp finished without producing the WebM audio track.' : 'The WebM audio-track download was interrupted.'));
+        reject(new Error(code === 0 ? 'yt-dlp finished without producing the audio track.' : 'The audio-track download was interrupted.'));
       }
     });
   });
@@ -10381,7 +10731,7 @@ async function finishPartialDownload(id, url, job) {
   job.stage = 'Checking the captured audio and video tracks…';
   saveDownload(id, 'downloading', '', job.progress, job.stage);
   try {
-    await finalizePartialWebm(id, { allowLongerAudio: true, requireAudioThroughVideo: true });
+    await finalizePartialWebm(id, { allowLongerAudio: true, requireAudioThroughVideo: true, capture: job });
     return;
   } catch (error) {
     if (!['MISSING_AUDIO', 'AUDIO_TOO_SHORT', 'TRACK_LENGTH_MISMATCH'].includes(error.code)) throw error;
@@ -10393,7 +10743,24 @@ async function finishPartialDownload(id, url, job) {
   job.finishPhase = 'merge';
   job.stage = 'Merging the saved video and audio…';
   saveDownload(id, 'downloading', '', job.progress, job.stage);
-  await finalizePartialWebm(id, { allowLongerAudio: true, requireAudioThroughVideo: true });
+  await finalizePartialWebm(id, { allowLongerAudio: true, requireAudioThroughVideo: true, capture: job });
+}
+
+async function cleanupSavedPartialTracks(id) {
+  const filePath = getStoredMediaPath(id);
+  if (!filePath) return;
+  const checksum = database.prepare('SELECT integrity_checksum AS checksum FROM downloads WHERE video_id = ?').get(id)?.checksum;
+  if (!checksum || !isSavedPartialMedia(database, id, checksum)) return;
+  const directory = path.dirname(filePath);
+  try {
+    const names = await readdir(directory);
+    const fragments = names.filter(name => name.startsWith(`${id}.`) && path.join(directory, name) !== filePath
+      && !new RegExp(`^${id}\\.(?:webm|mp4)$`, 'i').test(name)
+      && /\.(?:webm|mp4|m4a)(?:\.part)?$/i.test(name) && !name.includes('.finalizing.'));
+    await Promise.all(fragments.map(name => unlink(path.join(directory, name)).catch(error => {
+      if (error.code !== 'ENOENT') console.warn(`[download] Could not remove saved fragment ${name}:`, error.message);
+    })));
+  } catch (error) { console.warn(`[download] Could not clean up saved fragments for ${id}:`, error.message); }
 }
 
 function resumePendingLiveFinishRecoveries() {
@@ -10443,6 +10810,8 @@ function resumePendingFinishRecoveries() {
       FROM downloads d
       WHERE (d.status = 'downloading' AND (
         d.stage LIKE 'Finishing the audio track%' OR
+        d.stage LIKE 'Checking the captured audio and video tracks%' OR
+        d.stage LIKE 'Downloading audio for the captured video%' OR
         d.stage LIKE 'Stopping video transfer to save%' OR
         d.stage LIKE 'Downloading audio track to finish%' OR
         d.stage LIKE 'Merging the saved video and audio%'
@@ -10457,6 +10826,8 @@ function resumePendingFinishRecoveries() {
     FROM downloads d JOIN videos v ON v.video_id = d.video_id
     WHERE (d.status = 'downloading' AND (
       d.stage LIKE 'Finishing the audio track%' OR
+      d.stage LIKE 'Checking the captured audio and video tracks%' OR
+      d.stage LIKE 'Downloading audio for the captured video%' OR
       d.stage LIKE 'Stopping video transfer to save%' OR
       d.stage LIKE 'Downloading audio track to finish%' OR
       d.stage LIKE 'Merging the saved video and audio%'
@@ -10482,7 +10853,8 @@ function resumePendingFinishRecoveries() {
       await markDownloadAwaitingIntegrity(item.id, job);
       await verifyLocalMediaIntegrity(item.id, { downloadJob: job });
       saveDownload(item.id, 'ready', '', 100, 'Ready to play');
-      await markFreshMediaAcquisition(item.id);
+      await cleanupSavedPartialTracks(item.id);
+      await recordMediaAcquisitionEvent(item.id, { newAcquisition: true });
     })
     .catch(async error => {
       if (serverShuttingDown) {
@@ -10543,26 +10915,12 @@ async function getHistoryOverview() {
     label: item.provider === 'x' ? 'X / Twitter' : item.provider === 'yahoo' ? 'Yahoo Finance' : item.provider === 'youtube' ? 'YouTube' : item.provider === 'torrent' ? 'Torrent' : item.provider
   }));
 
-  let savedComments = 0;
-  let commentWords = 0;
-  const sampleComments = [];
-  for await (const row of historyOverviewRows(database, 'comments', 40)) {
-    let comments = [];
-    try { comments = JSON.parse(row.commentsJson || '[]'); } catch {}
-    if (Array.isArray(comments)) for (const comment of comments) {
-      const text = String(comment?.text || '').trim();
-      if (!text) continue;
-      savedComments += 1;
-      commentWords += (text.match(/[\p{L}\p{N}]+(?:['’.-][\p{L}\p{N}]+)*/gu) || []).length;
-      const sample = { text: text.replace(/\s+/g, ' ').slice(0, 170), author: String(comment.author || 'YouTube user').slice(0, 80),
-        videoId: row.videoId || '', videoTitle: String(row.videoTitle || '').slice(0, 200), kind: row.kind || '' };
-      if (sampleComments.length < 4) sampleComments.push(sample);
-      else {
-        const pick = Math.floor(Math.random() * savedComments);
-        if (pick < sampleComments.length) sampleComments[pick] = sample;
-      }
-    }
-  }
+  const commentOverview = await getHistoryCommentOverview(database);
+  const storageLocations = mediaStorageRoots.map(root => {
+    const files = availableFiles.filter(file => pathIsWithin(root.directory, file.filePath));
+    return { path: root.directory, local: root.directory === localMediaDirectory,
+      count: files.length, bytes: files.reduce((total, file) => total + file.size, 0) };
+  }).filter(location => location.count > 0);
   const commenterAvatarKeys = new Set();
   for await (const row of historyOverviewRows(database, 'assets', 80)) {
     let assets = [];
@@ -10574,6 +10932,7 @@ async function getHistoryOverview() {
     }
   }
   const overview = {
+    insights: getHistoryInsights(database, { availableFiles, storageLocations }),
     playback: {
       videoMs: videoPlaybackMs,
       shortsMs: shortsPlaybackMs,
@@ -10589,15 +10948,31 @@ async function getHistoryOverview() {
       trackedSince: mediaAcquisitionTrackingStartedAt
     },
     liked: Number(liked) || 0,
-    comments: {
-      count: savedComments,
-      words: commentWords,
-      readingMinutes: commentWords / 238,
-      samples: sampleComments,
-      commenterAvatars: commenterAvatarKeys.size
-    }
+    comments: { ...commentOverview, commenterAvatars: commenterAvatarKeys.size }
   };
   return overview;
+}
+
+const historyOverviewCacheKey = 'history_overview_snapshot_v1';
+let historyOverviewRefresh = null;
+function readHistoryOverviewSnapshot() {
+  const row = database.prepare('SELECT setting_value AS value, updated_at AS cachedAt FROM app_settings WHERE setting_key = ?')
+    .get(historyOverviewCacheKey);
+  if (!row) return null;
+  try { return { overview: JSON.parse(row.value), cachedAt: row.cachedAt }; }
+  catch { return null; }
+}
+function refreshHistoryOverviewSnapshot() {
+  if (!historyOverviewRefresh) {
+    historyOverviewRefresh = getHistoryOverview().then(overview => {
+      const cachedAt = new Date().toISOString();
+      database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at`)
+        .run(historyOverviewCacheKey, JSON.stringify(overview), cachedAt);
+      return { overview, cachedAt };
+    }).finally(() => { historyOverviewRefresh = null; });
+  }
+  return historyOverviewRefresh;
 }
 
 const server = createServer(async (request, response) => {
@@ -10821,12 +11196,29 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === 'GET' && url.pathname === '/__app/player-template') {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
-    response.end(await readFile(path.join(root, 'public', 'player.html')));
+    response.end(renderHeaderChrome(await readFile(path.join(root, 'public', 'player.html'), 'utf8')));
     return;
   }
   if (request.method === 'GET' && url.pathname === '/image-placeholder.svg') {
     response.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400' });
     response.end(imagePlaceholder);
+    return;
+  }
+
+  if (url.pathname === '/api/media-download-limit' && ['GET', 'POST'].includes(request.method)) {
+    if (request.method === 'POST') {
+      let body;
+      try { body = await readBody(request, 8_000); }
+      catch { sendJson(response, 400, { error: 'Invalid download limit request.' }); return; }
+      if (typeof body?.limit !== 'number' || !validMediaDownloadLimit(body.limit)) {
+        sendJson(response, 400, { error: 'Choose a media download limit of 5, 10, 20, or 30.' });
+        return;
+      }
+      persistAppSetting(mediaDownloadLimitKey, body.limit);
+      mediaDownloadLimit = body.limit;
+      void runDownloadRetries().catch(error => console.error('Download queue after limit change:', error));
+    }
+    sendJson(response, 200, { limit: mediaDownloadLimit, options: MEDIA_DOWNLOAD_LIMITS });
     return;
   }
 
@@ -11011,13 +11403,11 @@ const server = createServer(async (request, response) => {
     if (!cached) cached = existingCachedImage(source);
     if (!cached && !isAllowedExternalImageSource(source) && !isAllowedTvmazeImageSource(source)
       && !isAllowedFilelistImageSource(source) && youtubeRateLimitIsActive()) {
-      const retryAfter = Math.max(1, Math.ceil((youtubeRateLimitUntil - Date.now()) / 1000));
-      response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': 'youtube-rate-limit' }).end('YouTube image requests are temporarily paused after rate limiting.');
+      await sendImageFallback(response, { video: Boolean(videoId), reason: 'youtube-rate-limit' });
       return;
     }
-    if (!cached && networkMode === 'offline') {
-      response.writeHead(503, { 'cache-control': 'no-store', 'x-yourtube-image-reason': 'offline-cache-miss' })
-        .end('This image is not present in the local library cache.');
+    if (!cached && !canFetchRemoteImages(networkMode, connectivityStatus.available)) {
+      await sendImageFallback(response, { video: Boolean(videoId), reason: 'offline-cache-miss' });
       return;
     }
     if (!cached && !await cacheRemoteImage(source)) {
@@ -11036,19 +11426,9 @@ const server = createServer(async (request, response) => {
       }
       if (!cached) {
         retry = remoteImageRetryAfter.get(source);
-        if (videoId && retry?.status === 404) {
-          try {
-            const placeholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
-            response.writeHead(200, {
-              'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=3600',
-              'content-length': placeholder.length, 'x-yourtube-image-reason': 'thumbnail-unavailable'
-            }).end(placeholder);
-            return;
-          } catch {}
-        }
-        const retryAfter = retry?.retryAt > Date.now() ? Math.max(1, Math.ceil((retry.retryAt - Date.now()) / 1000)) : 2;
-        const reason = retry?.reason || 'image-fetch-unavailable';
-        response.writeHead(retry?.status || 503, { 'cache-control': 'no-store', 'retry-after': String(retryAfter), 'x-yourtube-image-reason': reason.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 120) }).end(reason);
+        // Keep retry state on the server while serving a renderable image.
+        await sendImageFallback(response, { video: Boolean(videoId),
+          reason: retry?.status === 404 ? 'image-not-found' : 'image-fetch-unavailable', permanent: retry?.status === 404 });
         return;
       }
     }
@@ -11361,8 +11741,13 @@ const server = createServer(async (request, response) => {
         last_error = excluded.last_error, updated_at = excluded.updated_at
       WHERE download_retry_queue.status IN ('pending', 'waiting-live', 'running')`);
     for (const id of ids) {
-      if (!getShort.get(id) || isAcquisitionExcluded(id)) { skipped.push({ id, reason: 'Short unavailable for acquisition.' }); continue; }
+      if (!getShort.get(id) || isAcquisitionExcluded(id)) { skipped.push({ id, code: 'excluded', reason: 'Short unavailable for acquisition.' }); continue; }
+      if (downloadDismissal(database, id) && !getStoredMediaPath(id)) {
+        skipped.push({ id, code: 'dismissed', reason: 'This download was dismissed by the user.' });
+        continue;
+      }
       if (getStoredMediaPath(id)) {
+        if (pendingMediaIsPlayable(id)) { already.push(id); continue; }
         try {
           // Shorts use the same integrity path as standard media. Re-hash an existing
           // local copy before declaring it ready; unchanged files reuse the saved
@@ -11374,6 +11759,10 @@ const server = createServer(async (request, response) => {
           await recordMediaIntegrityFailure(id, error);
           skipped.push({ id, reason: error.message || 'This Short failed its local integrity check.' });
         }
+        continue;
+      }
+      if (isYouTubeMediaSource(id) && isYouTubeSourceRemoved(id)) {
+        skipped.push({ id, code: 'removed', reason: 'YouTube explicitly reported this video removed. Use a manual source recheck to verify it again.' });
         continue;
       }
       if (jobs.has(id)) { already.push(id); continue; }
@@ -12652,6 +13041,8 @@ const server = createServer(async (request, response) => {
         if (retry?.status === 'paused-limit' && areDownloadProtectionsActive()) { paused += 1; continue; }
         const video = database.prepare('SELECT kind FROM videos WHERE video_id = ?').get(id);
         if (!video || video.kind === 'short') { skipped += 1; continue; }
+        // This endpoint is an explicit user request to download the playlist.
+        restoreDownload(database, id);
         enqueue.run(id, now, now);
         enqueuePlaylistItem.run(id, playlistId, now);
         saveDownload(id, 'error', 'Queued from playlist.', 0, 'Queued for download');
@@ -12882,7 +13273,11 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'GET' && url.pathname === '/api/history/overview') {
-    try { sendJson(response, 200, await getHistoryOverview()); }
+    sendJson(response, 200, { snapshot: readHistoryOverviewSnapshot(), refreshing: Boolean(historyOverviewRefresh) });
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/api/history/overview/refresh' && localAppOriginRequest) {
+    try { sendJson(response, 200, { snapshot: await refreshHistoryOverviewSnapshot() }); }
     catch (error) {
       console.warn('[history-overview] Could not prepare expanded library stats:', error.message || error);
       sendJson(response, 500, { error: 'Expanded library statistics could not be prepared.' });
@@ -13205,10 +13600,14 @@ const server = createServer(async (request, response) => {
             .get(externalJob.videoId, captureId);
           try { savedReplies.lastBranchId = String(JSON.parse(priorAudit?.metricsJson || '{}').lastBranchId || ''); } catch {}
         }
+        const fcacRequest = database.prepare(`SELECT f.request_id AS requestId FROM browser_metadata_capture_queue q
+          JOIN fcac_requests f ON f.running_token=q.fcac_token AND f.status='running'
+          WHERE q.capture_id=? AND q.fcac_token<>''`).get(captureId);
         recordSystemAction({ action: 'metadata.capture_started', entityType: 'video', entityId: externalJob.videoId,
           outcome: 'capturing', reasonCode: `${externalJob.provider}-${externalJob.objective}`,
           sourceComponent: `metadata-adapter.${externalJob.provider}`,
-          ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective, captureId } });
+          ruleId: 'browser-metadata-claim-v1', details: { provider: externalJob.provider, objective: externalJob.objective,
+            captureId, requestId: fcacRequest?.requestId || '', originRunId: origin?.runId || '', originAcquisitionId: origin?.acquisitionId || '' } });
         const progress = database.prepare("SELECT completed_branches AS branches FROM browser_metadata_capture_queue WHERE capture_id=?").get(captureId);
         const prior = database.prepare("SELECT comments_json AS comments FROM media_comment_feeds WHERE video_id=? AND provider='x' AND status='partial'")
           .get(externalJob.videoId);
@@ -13520,28 +13919,7 @@ const server = createServer(async (request, response) => {
       FROM downloads d LEFT JOIN videos v ON v.video_id = d.video_id
       WHERE d.status = 'importing' AND d.origin = 'media-folder'
       ORDER BY d.updated_at`).all();
-    const activeMedia = database.prepare(`SELECT d.video_id AS videoId, v.title, v.channel, d.status,
-      d.stage AS phase, d.message, d.progress, d.updated_at AS updatedAt
-      FROM downloads d LEFT JOIN videos v ON v.video_id = d.video_id
-      WHERE d.status = 'downloading' ORDER BY d.updated_at DESC`).all();
-    const queuedMedia = database.prepare(`SELECT q.video_id AS videoId, v.title, v.channel, q.status,
-      COALESCE(d.stage, 'Queued for download') AS phase,
-      COALESCE(NULLIF(q.last_error, ''), d.message, '') AS message,
-      q.attempts, q.next_retry_at AS nextAttemptAt, q.updated_at AS updatedAt
-      FROM download_retry_queue q LEFT JOIN videos v ON v.video_id = q.video_id
-      LEFT JOIN downloads d ON d.video_id = q.video_id
-      WHERE q.status IN ('pending', 'waiting-live') AND COALESCE(d.status, '') <> 'importing'
-      ORDER BY q.next_retry_at, q.updated_at`).all()
-      .map(item => ({ ...item, retryAction: item.status === 'pending' ? { type: 'media', id: item.videoId } : null }));
-    const heldMedia = database.prepare(`SELECT q.video_id AS videoId, v.title, v.channel, q.status,
-      COALESCE(d.stage, 'Paused') AS phase,
-      COALESCE(NULLIF(q.last_error, ''), d.message, '') AS message,
-      q.attempts, q.next_retry_at AS nextAttemptAt, q.updated_at AS updatedAt
-      FROM download_retry_queue q LEFT JOIN videos v ON v.video_id = q.video_id
-      LEFT JOIN downloads d ON d.video_id = q.video_id
-      WHERE q.status IN ('paused', 'paused-offline', 'paused-limit', 'exhausted')
-        AND COALESCE(d.status, '') <> 'importing' ORDER BY q.updated_at DESC`).all()
-      .map(item => ({ ...item, retryAction: { type: 'media', id: item.videoId } }));
+    const { active: activeMedia, queued: queuedMedia, held: heldMedia } = listBackgroundMedia(database);
     const localMetadata = database.prepare(`SELECT d.video_id AS videoId, v.title, v.channel,
       COALESCE(m.status, 'pending') AS status, COALESCE(m.phase, 'queued') AS phase,
       COALESCE(m.message, 'Waiting for local metadata preparation.') AS message,
@@ -14039,7 +14417,7 @@ const server = createServer(async (request, response) => {
     const id = commentsMatch[1];
     const video = database.prepare('SELECT video_id FROM videos WHERE video_id = ?').get(id);
     if (!video) { sendJson(response, 404, { error: 'Video is not in the local feed.' }); return; }
-    if (fcac.pending(id, 'comments') && reportedNetworkMode() === 'online' && connectivityStatus.available !== false) {
+    if (videoSourceProvider(id) !== 'x' && fcac.pending(id, 'comments') && reportedNetworkMode() === 'online' && connectivityStatus.available !== false) {
       sendJson(response, 200, { ...(getComments(id) || { comments: [] }), status: 'loading',
         provider: videoSourceProvider(id), captureStatus: 'queued', message: 'Comments are queued through FCAC.' });
       return;
@@ -14065,6 +14443,7 @@ const server = createServer(async (request, response) => {
       const current = getComments(id);
       const result = fcac.result(id, 'comments');
       sendJson(response, 200, result?.mode === 'active' && result.status === 'failed'
+        && !['retry', 'queued', 'capturing'].includes(current.captureStatus) && !current.comments?.length
         ? { ...current, status: 'unavailable', captureStatus: 'failed', message: result.message } : current);
       return;
     }
@@ -14382,7 +14761,8 @@ const server = createServer(async (request, response) => {
         COALESCE(NULLIF(ems.provider, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceProvider'), 'youtube') AS sourceProvider,
         COALESCE(NULLIF(ems.source_id, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceId'), '') AS sourceId,
         COALESCE(NULLIF(ems.source_url, ''), json_extract(CASE WHEN json_valid(vm.metadata_json) THEN vm.metadata_json ELSE '{}' END, '$.sourceUrl'), '') AS sourceUrl,
-        d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
+        d.status AS downloadStatus, d.previously_downloaded AS previouslyDownloaded,
+        d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
         COALESCE(w.view_count, 0) AS viewCount,
         COALESCE(pref.liked, 0) AS liked, COALESCE(pref.kept, 0) AS kept
       FROM videos v LEFT JOIN video_metadata vm ON vm.video_id = v.video_id
@@ -14406,6 +14786,15 @@ const server = createServer(async (request, response) => {
       // considers a current Live stream. A ready database record by itself is
       // not enough when a file was moved or removed outside the app.
       video.localMediaAvailable = Boolean(getStoredMediaPath(video.id));
+      video.partialVideoSeconds = savedPartialVideoSeconds(video.id);
+      video.libraryContext = readPlaybackLibraryContext(database, video.id, {
+        isExternalPath: file => Boolean(configuredVolumeRoot(file)
+          || (configuredExternalMediaDirectory && pathIsWithin(configuredExternalMediaDirectory, file))),
+        externalConfigured: Boolean(configuredExternalMediaDirectory || lastKnownExternalStorageDistribution?.path
+          || externalMediaTargetUnavailable),
+        externalConnected: Boolean(externalStorageTarget)
+      });
+      video.waitForExternalDrive = shouldWaitForLibraryDrive(video);
       video.mediaExtension = getStoredMediaExtension(video.id);
       video.keptLocal = keptLocalMediaState(video.id);
       video.details = watchMetadataFromStored(video.metadataJson);
@@ -14563,11 +14952,11 @@ const server = createServer(async (request, response) => {
   }
 
   if (request.method === 'DELETE' && url.pathname === '/api/downloads/paused') {
-    const paused = database.prepare("SELECT video_id AS id FROM download_retry_queue WHERE status IN ('paused', 'paused-offline', 'paused-limit')").all();
+    const paused = database.prepare("SELECT video_id AS id FROM download_retry_queue WHERE status IN ('paused', 'paused-offline', 'paused-limit', 'exhausted')").all();
     let deleted = 0;
     let skipped = 0;
     for (const { id } of paused) {
-      if (jobs.has(id)) { skipped += 1; continue; }
+      if (jobs.has(id) || downloadStartingIds.has(id) || mediaFolderImports.has(id) || integrityVerificationJobs.has(id)) { skipped += 1; continue; }
       const mediaExists = Boolean(getStoredMediaPath(id));
       if (mediaExists) {
         try { await verifyLocalMediaIntegrity(id); }
@@ -14582,10 +14971,23 @@ const server = createServer(async (request, response) => {
         deleted += 1;
         continue;
       }
-      await discardDownloadFiles(id);
-      database.prepare("DELETE FROM downloads WHERE video_id = ? AND status IN ('paused', 'paused-offline')").run(id);
-      database.prepare("DELETE FROM download_retry_queue WHERE video_id = ? AND status IN ('paused', 'paused-offline', 'paused-limit')").run(id);
-      database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+      const now = new Date().toISOString();
+      database.exec('BEGIN IMMEDIATE');
+      try {
+        dismissDownload(database, id, 'paused-download-deleted', now);
+        database.prepare(`UPDATE downloads SET status = 'discarded', message = 'Dismissed by you. The saved stub is retained.',
+          progress = 0, stage = 'Dismissed', updated_at = ? WHERE video_id = ? AND status IN ('paused', 'paused-offline', 'paused-limit', 'exhausted')`).run(now, id);
+        database.prepare("DELETE FROM download_retry_queue WHERE video_id = ? AND status IN ('paused', 'paused-offline', 'paused-limit', 'exhausted')").run(id);
+        database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
+        database.exec('COMMIT');
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+      shortsApiCache = null;
+      // Remove only incomplete fragments. A completed file on a disconnected
+      // drive must never be treated as a disposable partial.
+      await discardIncompleteYtDlpArtifacts(id).catch(error => console.warn(`[download-dismissal] ${id}: ${error.message}`));
       deleted += 1;
     }
     sendJson(response, 200, { deleted, skipped });
@@ -14761,8 +15163,12 @@ const server = createServer(async (request, response) => {
     const id = finishMatch[1];
     const job = jobs.get(id);
     if (!job) { sendJson(response, 404, { error: 'This download is no longer active.' }); return; }
-    if (!finishWindowElapsed(job.startedAt)) {
+    if (job.isLive && !finishWindowElapsed(job.startedAt)) {
       sendJson(response, 409, { error: 'Finish and save becomes available after this download has run for 20 minutes.' });
+      return;
+    }
+    if (!job.isLive && !job.transferStarted) {
+      sendJson(response, 409, { error: 'No media transfer has started yet.' });
       return;
     }
     if (job.finishRequested || job.endRequested || job.discardRequested || job.pauseRequested || job.offlinePauseRequested) {
@@ -14815,6 +15221,10 @@ const server = createServer(async (request, response) => {
   if (request.method === 'POST' && /^\/api\/downloads\/[A-Za-z0-9_-]{11}$/.test(url.pathname)) {
     const id = url.pathname.split('/').at(-1);
     if (jobs.has(id)) { sendJson(response, 202, getDownload(id) || { status: 'downloading', message: '' }); return; }
+    if (pendingMediaIsPlayable(id)) {
+      sendJson(response, 202, getDownload(id) || { status: 'importing', playableDuringIntegrity: true, mediaExtension: getStoredMediaExtension(id) });
+      return;
+    }
     if (!getStoredMediaPath(id)) {
       const liveBroadcast = knownLiveBroadcast(id);
       if (liveBroadcast) {
@@ -14824,8 +15234,16 @@ const server = createServer(async (request, response) => {
       }
     }
     if (getStoredMediaPath(id)) {
-      const previousDownload = database.prepare('SELECT status, origin FROM downloads WHERE video_id = ?').get(id);
+      const previousDownload = database.prepare('SELECT status, origin, stage FROM downloads WHERE video_id = ?').get(id);
       const previousStatus = previousDownload?.status;
+      if ((['downloading', 'importing'].includes(previousStatus)
+        && (/checking|verifying|integrity/i.test(previousDownload?.stage || '') || integrityVerificationJobs.has(id))
+        || previousDownload?.stage === 'Completed media awaiting integrity')
+        && !downloadStartingIds.has(id) && !mediaFolderImportJobs.has(id)) {
+        await resumeCompletedMediaForPlayback(id, getStoredMediaPath(id));
+        sendJson(response, 202, getDownload(id) || { status: 'importing', message: 'Integrity check pending.' });
+        return;
+      }
       if (previousStatus !== 'ready' || !hasSavedIntegrityChecksum(id)) {
         const isMediaFolderCheck = previousDownload?.origin === 'media-folder';
         if (isMediaFolderCheck && mediaFolderImportJobs.has(id)) {
@@ -14868,6 +15286,15 @@ const server = createServer(async (request, response) => {
     if (areDownloadProtectionsActive() && Number.isFinite(blockedUntil) && blockedUntil > Date.now()) {
       sendJson(response, 429, { error: 'YouTube sign-in cooldown is active. Manual retries and new downloads are unavailable until it ends.', retryAt: new Date(blockedUntil).toISOString() });
       return;
+    }
+    const dismissal = downloadDismissal(database, id);
+    if (dismissal) {
+      if (url.searchParams.get('retry') !== '1') {
+        sendJson(response, 409, { code: 'download_dismissed', error: 'This download was dismissed. Choose Try again to restore it.', dismissedAt: dismissal.dismissedAt });
+        return;
+      }
+      restoreDownload(database, id);
+      shortsApiCache = null;
     }
     const retry = database.prepare('SELECT status, next_retry_at FROM download_retry_queue WHERE video_id = ?').get(id);
     const explicitlyRetried = url.searchParams.get('retry') === '1';
@@ -15043,10 +15470,13 @@ const server = createServer(async (request, response) => {
       database.prepare('DELETE FROM playlist_download_queue WHERE video_id = ?').run(id);
       database.prepare('DELETE FROM download_storage_locations WHERE video_id = ?').run(id);
       if (!localMediaPreserved) {
+        dismissDownload(database, id, 'download-dismissed', now);
         database.prepare(`UPDATE downloads SET status = 'discarded', message = 'Removed from the download queue.',
           progress = 0, stage = 'Dismissed', updated_at = ? WHERE video_id = ? AND status NOT IN ('downloading', 'importing', 'ready')`).run(now, id);
       }
       database.exec('COMMIT');
+      shortsApiCache = null;
+      if (!localMediaPreserved) await discardIncompleteYtDlpArtifacts(id).catch(error => console.warn(`[download-dismissal] ${id}: ${error.message}`));
       sendJson(response, 200, { dismissed: true, id, localMediaPreserved });
     } catch (error) {
       try { database.exec('ROLLBACK'); } catch {}
@@ -15215,7 +15645,8 @@ const server = createServer(async (request, response) => {
             } catch {}
           }
         }
-        return { ...row, downloaded: 1, previouslyDownloaded: 1, localMediaAvailable: true, fileSizeBytes, mediaExtension: path.extname(mediaPath).slice(1).toLowerCase() };
+        return { ...row, downloaded: 1, previouslyDownloaded: 1, localMediaAvailable: true, fileSizeBytes,
+          localPartialDuration: formatDurationSeconds(row.partialVideoSeconds), mediaExtension: path.extname(mediaPath).slice(1).toLowerCase() };
       }));
       rows.push(...batch.filter(Boolean));
     }
@@ -16205,7 +16636,7 @@ const server = createServer(async (request, response) => {
         integrityChecking: Boolean(job?.integrityChecking),
         integrityProgress: Number.isFinite(job?.integrityProgress) ? job.integrityProgress : null,
         integrityPhase: job?.integrityPhase || '',
-        finishAvailable: finishWindowElapsed(row.startedAt || job?.startedAt),
+        finishAvailable: Boolean(job?.isLive ? finishWindowElapsed(row.startedAt || job?.startedAt) : job?.transferStarted),
         pauseRequested: Boolean(job?.pauseRequested),
         finishRequested: Boolean(job?.finishRequested),
         endRequested: Boolean(job?.endRequested),
@@ -16542,6 +16973,12 @@ const server = createServer(async (request, response) => {
         return;
       }
 
+      if (downloadDismissal(database, id) && !getStoredMediaPath(id)) {
+        sendJson(response, 200, { id, provider: 'x', sourceId: parsed.sourceId, sourceUrl: parsed.sourceUrl,
+          issues, downloadDismissed: true, updated: alreadyHasCapture });
+        return;
+      }
+
       if (getStoredMediaPath(id)) {
         const current = database.prepare('SELECT status FROM downloads WHERE video_id = ?').get(id);
         if (current?.status !== 'ready' || !hasSavedIntegrityChecksum(id)) await beginDownload(id);
@@ -16846,7 +17283,15 @@ function recoverAfterWake(gap) {
   // Recovery runs before new claims, including requests arriving immediately
   // after wake. A claim or promotion can occur between the last tick and sleep.
   const recovered = fcac.recoverInterrupted(gap.before, { observedAt: gap.now, allRunning: true });
+  const interrupted = database.prepare("SELECT video_id AS videoId, provider, objective, capture_id AS captureId FROM browser_metadata_capture_queue WHERE status='capturing' AND updated_at<=?")
+    .all(new Date(gap.now).toISOString());
   const captures = recoverBrowserCaptures(database, { before: gap.now, now: Date.now() });
+  for (const capture of interrupted) {
+    finishBrowserCaptureAudit(capture.captureId, 'interrupted', 'system-wake');
+    recordFcacAction({ action: 'metadata.capture_retry_scheduled', entityType: 'video', entityId: capture.videoId,
+      outcome: 'queued', reasonCode: 'system-wake', sourceComponent: `metadata-adapter.${capture.provider}`,
+      details: { provider: capture.provider, objective: capture.objective, captureId: capture.captureId } });
+  }
   for (const [mode, slot] of fcacSlots) {
     slot.controller.abort();
     fcacSlots.delete(mode);
@@ -16929,7 +17374,7 @@ const shutdownMediaFolderIds = new Set();
 const shutdownGraceMs = Math.max(1_000, Number(process.env.YOURTUBE_SHUTDOWN_TIMEOUT_MS) || 30_000);
 
 function shutdownWorkPending() {
-  return Boolean(jobs.size || downloadStartingIds.size || mediaFolderImports.size || mediaFolderImportJobs.size ||
+  return Boolean(panopticonProcess || jobs.size || downloadStartingIds.size || mediaFolderImports.size || mediaFolderImportJobs.size ||
     integrityVerificationJobs.size || activeChildProcesses.size || commentJobs.size || remoteImageInFlight.size ||
     mediaFolderScanPromise || offlinePreparationTask || downloadedMetadataWorkerRunning || backgroundDurationLookupRunning || keptLocalMediaWorkerRunning ||
     commentBackfillWorkerRunning || playlistDownloadQueueRunning || torrentThumbnailBackfillRunning ||
@@ -16957,7 +17402,6 @@ function stopBackgroundWork() {
     mediaStorageMonitor]) {
     clearInterval(timer);
   }
-  void panopticonBackfill.terminate();
   for (const controller of keptLocalMediaAbortControllers.values()) {
     controller.abort(Object.assign(new Error('Server shutdown paused the local media copy.'), { code: 'KEEP_COPY_PAUSED' }));
   }
@@ -17084,6 +17528,7 @@ async function gracefulShutdown(signal) {
     }
     if (shutdownWorkPending() || forceShutdownRequested || mustExitAfterShutdown) {
       console.warn('Shutdown grace period ended; terminating remaining subprocesses after saving restart state.');
+      try { panopticonProcess?.kill('SIGKILL'); } catch {}
       for (const child of activeChildProcesses) {
         try { child.kill('SIGKILL'); } catch {}
       }
@@ -17115,6 +17560,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     }
     forceShutdownRequested = true;
     console.warn(`Received another ${signal}; forcing shutdown after the recovery checkpoint.`);
+    try { panopticonProcess?.kill('SIGKILL'); } catch {}
     for (const child of activeChildProcesses) {
       try { child.kill('SIGKILL'); } catch {}
     }

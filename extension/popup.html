@@ -56,6 +56,15 @@
           <span class="metric-label">Browser captures</span>
           <strong id="capture-count" class="metric-value">—</strong>
           <div id="capture-detail" class="metric-breakdown">Up to 2 at once</div>
+          <div class="capture-limit-picker">
+            <span id="capture-limit-label">Tab limit</span>
+            <div class="capture-limit-pills" role="group" aria-labelledby="capture-limit-label">
+              <button type="button" data-capture-limit="5" aria-pressed="false" disabled>5</button>
+              <button type="button" data-capture-limit="10" aria-pressed="false" disabled>10</button>
+              <button type="button" data-capture-limit="20" aria-pressed="false" disabled>20</button>
+              <button type="button" data-capture-limit="30" aria-pressed="false" disabled>30</button>
+            </div>
+          </div>
         </article>
         <article class="metric-card">
           <span class="metric-label">Media downloads</span>
@@ -89,11 +98,6 @@
         <div><div class="eyebrow">IN FLIGHT</div><h2>Browser work</h2></div>
         <div class="browser-capture-controls">
           <button id="capture-toggle" class="capture-control-button" type="button" disabled>Pause</button>
-          <label class="capture-limit-label" for="capture-limit">Tabs
-            <select id="capture-limit" aria-label="Maximum simultaneous metadata capture tabs" disabled>
-              <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option>
-            </select>
-          </label>
         </div>
       </div>
       <div class="browser-work-meta">
@@ -122,6 +126,7 @@
 
     <footer><span id="updated">Last checked —</span><span>Local diagnostics</span></footer>
   </main>
+  <script src="capture-limits.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

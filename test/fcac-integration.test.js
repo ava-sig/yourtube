@@ -137,6 +137,18 @@ test('local FCAC requests run through the server and preserve a full comment sna
     assert.equal(resumed?.videoId, xId, output);
     assert.deepEqual(resumed.completedBranches, ['2']);
     assert.ok(resumed.priorCommentIds.includes('2'));
+
+    // Reproduce a lease expiring after the browser loses its claim. A
+    // scheduled retry must not keep the comments endpoint in loading.
+    db.prepare("DELETE FROM media_comment_feeds WHERE video_id=?").run(xId);
+    db.prepare("UPDATE fcac_requests SET status='expired', running_token='', lease_until=0 WHERE video_id=? AND objective='comments'").run(xId);
+    const retryAt = new Date(Date.now() + 300_000).toISOString();
+    db.prepare(`UPDATE browser_metadata_capture_queue SET status='retry', capture_id='', fcac_token='',
+      next_attempt_at=?, message='Interactive capture lease expired.' WHERE video_id=?`).run(retryAt, xId);
+    const retryComments = await (await fetch(`${base}/api/videos/${xId}/comments`)).json();
+    assert.equal(retryComments.status, 'unavailable', JSON.stringify(retryComments));
+    assert.equal(retryComments.captureStatus, 'retry');
+    assert.equal(retryComments.nextAttemptAt, retryAt);
   } finally {
     db?.close();
     if (child.exitCode === null) {

@@ -1,5 +1,6 @@
 importScripts('acquisition-scheduler.js');
 importScripts('tab-groups.js');
+importScripts('capture-limits.js');
 
 const RETRY_KEY = 'yourtubeSyncRetryQueue';
 const RETRY_ALARM = 'yourtube-sync-retry';
@@ -20,9 +21,7 @@ const METADATA_CAPTURE_PAUSED_KEY = 'yourtubeMetadataCapturePaused';
 const METADATA_CAPTURE_LIMIT_KEY = 'yourtubeMetadataCaptureLimit';
 const DIAGNOSTICS_KEY = 'yourtubeExtensionDiagnostics';
 const METADATA_QUEUE_STATE_KEY = 'yourtubeMetadataQueueState';
-const DEFAULT_METADATA_CAPTURE_LIMIT = 2;
-const MAX_METADATA_CAPTURE_TABS = 5;
-const MAX_METADATA_CAPTURE_LIMIT = MAX_METADATA_CAPTURE_TABS; // Compatibility alias for the settings field name.
+const DEFAULT_METADATA_CAPTURE_LIMIT = YourTubeCaptureLimits.defaultLimit;
 const METADATA_CAPTURE_MAX_AGE_MS = 10 * 60_000;
 const TRANSIENT_TAB_GC_ALARM = 'yourtube-transient-tab-gc';
 const TRANSIENT_TAB_GC_INTERVAL_MINUTES = 2;
@@ -759,8 +758,7 @@ function metadataCaptureAdapter(capture) {
 async function readMetadataCaptureSettings() {
   const settings = await chrome.storage.local.get([METADATA_CAPTURE_PAUSED_KEY, METADATA_CAPTURE_LIMIT_KEY]);
   metadataCapturePaused = settings[METADATA_CAPTURE_PAUSED_KEY] === true;
-  const limit = Number(settings[METADATA_CAPTURE_LIMIT_KEY]);
-  metadataCaptureLimit = Number.isInteger(limit) ? Math.max(1, Math.min(MAX_METADATA_CAPTURE_LIMIT, limit)) : DEFAULT_METADATA_CAPTURE_LIMIT;
+  metadataCaptureLimit = YourTubeCaptureLimits.normalize(settings[METADATA_CAPTURE_LIMIT_KEY], DEFAULT_METADATA_CAPTURE_LIMIT);
   return { paused: metadataCapturePaused, maxTabs: metadataCaptureLimit };
 }
 
@@ -2495,7 +2493,8 @@ async function extensionDiagnosticsSnapshot() {
   try {
     await refreshMode();
     const diagnosticsUrl = new URL('http://127.0.0.1:4173/api/extension/diagnostics');
-    diagnosticsUrl.searchParams.set('maxTabs', String(captureSettings.maxTabs));
+    // Comment expansion has its own server-side ceiling, independent of browser tabs.
+    diagnosticsUrl.searchParams.set('maxTabs', String(Math.min(5, captureSettings.maxTabs)));
     const response = await fetch(diagnosticsUrl, { cache: 'no-store' });
     if (!response.ok) throw new Error(`YourTube returned HTTP ${response.status}`);
     server = await response.json();
@@ -3429,10 +3428,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const current = await readMetadataCaptureSettings();
       const paused = typeof message.paused === 'boolean' ? message.paused : current.paused;
-      const requestedLimit = Number(message.maxTabs);
-      const maxTabs = Number.isInteger(requestedLimit)
-        ? Math.max(1, Math.min(MAX_METADATA_CAPTURE_LIMIT, requestedLimit))
-        : current.maxTabs;
+      if (message.maxTabs !== undefined && !YourTubeCaptureLimits.choices.includes(message.maxTabs)) {
+        return { ok: false, error: 'Choose a browser tab limit of 5, 10, 20, or 30.' };
+      }
+      const maxTabs = message.maxTabs ?? current.maxTabs;
       await chrome.storage.local.set({
         [METADATA_CAPTURE_PAUSED_KEY]: paused,
         [METADATA_CAPTURE_LIMIT_KEY]: maxTabs
