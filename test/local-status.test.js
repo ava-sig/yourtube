@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-function createTab() {
+function createTab(fetch = async () => ({ ok: true, text: async () => 'ok' })) {
   const values = new Map();
   const listeners = new Map();
   const events = [];
@@ -23,7 +23,8 @@ function createTab() {
     document: { addEventListener() {}, visibilityState: 'visible' },
     navigator: {}, crypto: { randomUUID: () => 'test-tab' },
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
-    console: { warn(...args) { warnings.push(args); } }, clearTimeout, setTimeout, setInterval, clearInterval
+    console: { warn(...args) { warnings.push(args); } }, clearTimeout,
+    setTimeout: fn => { queueMicrotask(fn); return 1; }, setInterval, clearInterval, fetch, AbortSignal
   });
   return { controller: window.yourtubeBackgroundTraffic, values, listeners, events, writes, warnings };
 }
@@ -50,11 +51,30 @@ test('local status changes are stored only when the value changes', () => {
   assert.equal(tab.values.get('yourtube-local-status-v1:connection'), '{"reachable":true}');
 });
 
-test('other tabs receive connection and drive changes without a second poll', () => {
+test('other tabs verify connection changes locally and receive drive changes', async () => {
   const tab = createTab();
   tab.listeners.get('storage')({ key: 'yourtube-local-status-v1:connection', newValue: '{"reachable":false}' });
   tab.listeners.get('storage')({ key: 'yourtube-local-status-v1:media-storage', newValue: '{"storage":{"state":"unavailable"}}' });
-  assert.equal(tab.events[0].type, 'yourtube-local-status');
-  assert.equal(tab.events[0].detail.value.reachable, false);
-  assert.equal(tab.events[1].detail.value.storage.state, 'unavailable');
+  await tab.controller.checkConnection();
+  assert.equal(tab.events.length, 1);
+  assert.equal(tab.events[0].detail.value.storage.state, 'unavailable');
+});
+
+test('transient health failures do not announce a disconnection', async () => {
+  let attempts = 0;
+  const tab = createTab(async () => ++attempts < 3
+    ? { ok: false } : { ok: true, text: async () => 'ok' });
+  assert.equal(await tab.controller.checkConnection(), true);
+  assert.equal(attempts, 3);
+  assert.equal(tab.events.length, 0);
+});
+
+test('confirmed failure and recovery each produce one transition', async () => {
+  let healthy = false;
+  const tab = createTab(async () => ({ ok: healthy, text: async () => 'ok' }));
+  assert.equal(await tab.controller.checkConnection(), false);
+  assert.equal(await tab.controller.checkConnection(), false);
+  healthy = true;
+  assert.equal(await tab.controller.checkConnection(), true);
+  assert.deepEqual(tab.events.map(event => event.detail.reachable), [false, true]);
 });

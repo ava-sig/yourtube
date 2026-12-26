@@ -87,6 +87,12 @@ test('trend context and observation date remain separate from OP engagement', ()
     assert.equal(row.sourceCommentCount, 2);
     assert.deepEqual(row.trendContext.lines, ['Trending in Germany', '26K posts', 'Trending with Frohes Fest']);
     assert.equal(row.trendContext.observedAt, '2026-12-23T12:00:00Z');
+    db.exec("DELETE FROM x_trending_topic_observations WHERE topic_key = 'xtrend-test'");
+    const withoutObservation = listShorts(db)[0].trendContext;
+    assert.equal(withoutObservation.topicKey, 'xtrend-test');
+    assert.equal(withoutObservation.label, 'Weihnachten');
+    assert.deepEqual(withoutObservation.lines, []);
+    assert.equal(withoutObservation.observedAt, null);
   } finally { db.close(); }
 });
 

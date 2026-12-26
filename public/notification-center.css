@@ -59,6 +59,21 @@
   animation: notice-arrive 240ms cubic-bezier(.2,.8,.2,1) both;
 }
 .notification-live-status .connection-notice[data-state='restored'] { --notice-accent: #80d5a0; }
+.player-connection-notice.notification-live-status:not(:empty) {
+  width: min(440px, calc(100% - 32px)); padding: 0;
+}
+.shorts-connection-overlay {
+  position: absolute; inset: 0; z-index: 20; display: grid; place-items: center;
+  border-radius: 18px; background: #08090ac9; pointer-events: none;
+}
+.shorts-connection-overlay .player-connection-notice.notification-live-status:not(:empty) {
+  width: min(360px, calc(100% - 24px)); padding: 0;
+}
+.shorts-connection-overlay .connection-notice { overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .shorts-connection-overlay .connection-notice { padding: 12px 10px 14px; gap: 8px; grid-template-columns: 28px minmax(0, 1fr); }
+  .shorts-connection-overlay .connection-notice-mark { width: 28px; height: 28px; border-radius: 9px; }
+}
 .notification-list { overflow: visible; flex: 0 0 auto; min-width: 0; }
 @media (prefers-reduced-motion: reduce) { .notification-live-status .connection-notice { animation: none; } }
 .notification-count.is-live-only { min-width: 9px; width: 9px; height: 9px; padding: 0; background: #e8b76e; }
@@ -75,8 +90,37 @@
 .notification-live-status .connection-notice-track { position: absolute; bottom: 0; left: 0; width: 100%; height: 3px; background: #ffffff0b; }
 .notification-live-status .connection-notice-track i { display: block; width: 30%; height: 100%; border-radius: 8px; background: var(--notice-accent); box-shadow: 0 0 12px var(--notice-accent); }
 .notification-live-status .connection-notice[data-state='offline'] .connection-notice-track i { animation: connection-search 1.7s ease-in-out infinite alternate; }
-.notification-live-status .connection-notice[data-state='restored'] .connection-notice-track i { width: 100%; animation: connection-restored 4s linear forwards; transform-origin: left; }
+.notification-live-status .connection-notice[data-state='restored'] .connection-notice-track { display: none; }
 @keyframes connection-search { from { transform: translateX(0); } to { transform: translateX(230%); } }
 @keyframes connection-restored { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 @keyframes notice-arrive { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+/* A countdown appears only while a dismissal timer is running. */
+.has-notice-countdown { position: relative; }
+.has-notice-countdown::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: 3px;
+  border-radius: 0 3px 3px 0;
+  background: linear-gradient(90deg, #79aee5, #bba8ec);
+  transform-origin: left;
+  animation: notice-countdown var(--notice-countdown-duration) linear forwards;
+  pointer-events: none;
+}
+.has-notice-countdown.is-success::after { background: linear-gradient(90deg, #6bb589, #a2d4a9); }
+.has-notice-countdown.is-warning::after { background: linear-gradient(90deg, #bd9157, #e8bd78); }
+.has-notice-countdown.is-error::after { background: linear-gradient(90deg, #b86670, #f1a0a5); }
+.rate-limit-clock { display: grid; gap: 3px; margin-top: 5px; }
+.rate-limit-clock strong { color: #e8bd78; font-size: 13px; font-variant-numeric: tabular-nums; }
+.rate-limit-clock small { color: #b7c0ca; font-size: 11px; line-height: 1.4; }
+@keyframes notice-countdown { to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .has-notice-countdown::after {
+    animation-duration: var(--notice-countdown-duration) !important;
+    animation-timing-function: steps(10, end) !important;
+  }
+}
 @media (prefers-reduced-motion: reduce) { .notification-live-status .connection-notice-track i { animation: none !important; } }

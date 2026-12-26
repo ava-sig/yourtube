@@ -12,6 +12,9 @@
   let paused = false;
   let pumpTimer = null;
   let pumpRunning = false;
+  let connectionReachable = true;
+  let connectionCheck = null;
+  let connectionEvidence = 0;
 
   try { paused = localStorage.getItem(storageKey) === 'true'; } catch {}
 
@@ -266,9 +269,39 @@
     } catch {}
   }
 
+  function markConnection(reachable) {
+    if (reachable === true) connectionEvidence++;
+    if (typeof reachable !== 'boolean' || reachable === connectionReachable) return;
+    connectionReachable = reachable;
+    publishLocalStatus('connection', { reachable });
+  }
+
+  // A slow application request is not evidence that the server is down.
+  // Confirm with the lightweight health endpoint, sharing one probe sequence
+  // between callers in this tab.
+  function checkConnection() {
+    if (connectionCheck) return connectionCheck;
+    const evidence = connectionEvidence;
+    connectionCheck = (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 750));
+        try {
+          const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+          if (response.ok && (await response.text()).trim() === 'ok') { markConnection(true); return true; }
+        } catch {}
+      }
+      if (evidence !== connectionEvidence) return true;
+      markConnection(false);
+      return false;
+    })().finally(() => { connectionCheck = null; });
+    return connectionCheck;
+  }
+
   const controller = {
     storageKey,
     publishLocalStatus,
+    markConnection,
+    checkConnection,
     get paused() { return paused; },
     setPaused(value) {
       const nextPaused = Boolean(value);
@@ -307,8 +340,15 @@
   window.addEventListener('storage', event => {
     if (event.key?.startsWith(localStatusPrefix) && event.newValue) {
       try {
+        const value = JSON.parse(event.newValue);
+        if (event.key === localStatusPrefix + 'connection' && typeof value?.reachable === 'boolean') {
+          // Another tab's request may have failed while this tab is healthy.
+          // Verify from this tab before showing a connection transition.
+          void checkConnection();
+          return;
+        }
         window.dispatchEvent(new CustomEvent(localStatusEvent, {
-          detail: { kind: event.key.slice(localStatusPrefix.length), value: JSON.parse(event.newValue) }
+          detail: { kind: event.key.slice(localStatusPrefix.length), value }
         }));
       } catch {}
       return;

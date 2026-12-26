@@ -34,6 +34,7 @@ import { lookupTorrentTvmazeMetadata, scrapeTvmazeEpisodeDiscussion } from './li
 import { parseBencode, torrentFileList } from './lib/torrent-manifest.js';
 import { ensureCoreDatabaseSchema } from './lib/database/schema.js';
 import { downloadDismissal, dismissDownload, restoreDownload } from './lib/database/repositories/download-dismissals.js';
+import { deleteMediaAndDismiss } from './lib/delete-media-and-dismiss.js';
 import { createFcacQueue, FCAC_PREVIEW_LIMIT } from './lib/fcac.js';
 import { createWakeGapDetector, recoverBrowserCaptures } from './lib/wake-recovery.js';
 import { ensureMediaIntegrityHistorySchema, getMediaFingerprint, isVerifiedMediaRepresentation, rememberVerifiedRepresentation,
@@ -64,7 +65,9 @@ import { handleSavedLibraryRoute } from './lib/http/routes/saved-library.js';
 import { handleHomeFeedRoute } from './lib/http/routes/home-feed.js';
 import { handleFilelistTorrentRoute } from './lib/http/routes/filelist-torrents.js';
 import { getFilelistCollectionEnrichment, runFilelistCollectionMetadataQueue } from './lib/filelist-enrichment.js';
-import { saveObservedXTrendingTopics } from './lib/x-trending-topics.js';
+import { listActiveXHomepageTopics, saveObservedXTrendingTopics } from './lib/x-trending-topics.js';
+import { observeTopicCharacters, setTopicCharacterRule, listTopicCharacterRules } from './lib/x-topic-character-filter.js';
+import { xTrendIsBlocked, setXTrendBlocked, listXTrendBlacklist, listVideoXTrends, shortHasBlockedXTrend } from './lib/x-trend-blacklist.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 try { process.loadEnvFile(path.join(root, '.env')); }
@@ -244,6 +247,8 @@ const vueRuntime = await readFile(path.join(root, 'public', 'vendor', 'vue.globa
 const imagePlaceholder = await readFile(path.join(root, 'public', 'image-placeholder.svg'));
 const database = openDatabase(databasePath);
 ensureCoreDatabaseSchema(database);
+observeTopicCharacters(database, database.prepare('SELECT label, query FROM x_trending_topics').all()
+  .flatMap(topic => [topic.label, topic.query]));
 ensureMediaIntegrityHistorySchema(database);
 const historyPageCache = createHistoryPageCache(database);
 const port = Number(process.env.PORT || 4173);
@@ -288,6 +293,12 @@ const dockerGatewayAddresses = readDockerGatewayAddresses();
 
 function configuredVolumeRoot(directory) {
   const absolute = path.resolve(directory);
+  const explicitRoot = String(process.env.YOURTUBE_EXTERNAL_MEDIA_VOLUME_ROOT || '').trim();
+  if (explicitRoot) {
+    const root = path.resolve(explicitRoot);
+    const within = path.relative(root, absolute);
+    if (!within || (!within.startsWith(`..${path.sep}`) && within !== '..' && !path.isAbsolute(within))) return root;
+  }
   const relative = path.relative('/Volumes', absolute);
   if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) return '';
   const volumeName = relative.split(path.sep)[0];
@@ -297,7 +308,7 @@ function configuredVolumeRoot(directory) {
 async function mountedVolumeRoot(volumeRoot) {
   if (!volumeRoot) return true;
   const [volumeInfo, volumesInfo] = await Promise.all([
-    stat(volumeRoot).catch(() => null), stat('/Volumes').catch(() => null)
+    stat(volumeRoot).catch(() => null), stat(path.dirname(volumeRoot)).catch(() => null)
   ]);
   return Boolean(volumeInfo?.isDirectory() && volumesInfo?.isDirectory() && volumeInfo.dev !== volumesInfo.dev);
 }
@@ -307,7 +318,7 @@ function mediaStorageRootIsMountedSync(directory) {
   if (!volumeRoot) return true;
   try {
     const volumeInfo = statSync(volumeRoot);
-    const volumesInfo = statSync('/Volumes');
+    const volumesInfo = statSync(path.dirname(volumeRoot));
     const directoryInfo = statSync(directory);
     return volumeInfo.isDirectory() && volumesInfo.isDirectory()
       && volumeInfo.dev !== volumesInfo.dev && directoryInfo.isDirectory()
@@ -389,6 +400,10 @@ async function discoverExternalStorageTarget() {
     if (await mountedVolumeRoot(volumeRoot)) {
       return resolveExternalStorageTargetOnVolume(makeExternalStorageTarget(configuredExternalMediaDirectory, volumeRoot));
     }
+
+    // Explicit Linux/container mounts have a fixed location. Do not search
+    // macOS volumes or fall back to writing into the unmounted directory.
+    if (!volumeRoot.startsWith('/Volumes/')) return null;
 
     // macOS may assign a different mount name than the one recorded in .env.
     // Follow the same YourTube directory on the mounted drive and remap all
@@ -4829,6 +4844,7 @@ const youtubeRateLimitUntilKey = 'youtube_rate_limit_until';
 const youtubeRateLimitReasonKey = 'youtube_rate_limit_reason';
 const youtubeRateLimitCooldownMs = 30 * 60_000;
 let youtubeRateLimitUntil = Date.parse(database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get(youtubeRateLimitUntilKey)?.value || '') || 0;
+let youtubeRateLimitStartedAt = Date.parse(database.prepare('SELECT updated_at FROM app_settings WHERE setting_key = ?').get(youtubeRateLimitUntilKey)?.updated_at || '') || 0;
 let youtubeRateLimitReason = database.prepare('SELECT setting_value AS value FROM app_settings WHERE setting_key = ?').get(youtubeRateLimitReasonKey)?.value || '';
 let youtubeRateLimitResumePending = youtubeRateLimitUntil > 0;
 const persistAppSetting = (key, value) => database.prepare(`INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)
@@ -4934,8 +4950,7 @@ let connectivityFailureCount = 0;
 const connectivityFailuresBeforeOffline = 3;
 const youtubeRateLimitIsActive = () => youtubeRateLimitUntil > Date.now();
 function youtubeRateLimitMessage() {
-  const source = youtubeRateLimitReason || 'YouTube returned HTTP 429 Too Many Requests.';
-  return `${source} YourTube switched to Local mode and paused new YouTube captures and downloads for 30 minutes. Existing transfers can finish; local media remains available. YourTube will return Online after the pause unless you chose Offline.`;
+  return 'YouTube returned HTTP 429. New captures and downloads are paused in Local mode.';
 }
 const reportedNetworkMode = () => networkMode !== 'offline' && (offlinePreparationRequested || !offlinePreparationBackground && ['queued', 'running'].includes(offlinePreparation.status)) ? 'preparing' : networkMode;
 const mediaDiscoveryPaused = () => reportedNetworkMode() !== 'online';
@@ -5049,6 +5064,7 @@ function switchOnlineAfterConnectivityRestore(automatic = false) {
 function reportYouTubeRateLimit(reason = 'YouTube returned HTTP 429 Too Many Requests.') {
   if (youtubeRateLimitIsActive()) return;
   const now = Date.now();
+  youtubeRateLimitStartedAt = now;
   youtubeRateLimitUntil = now + youtubeRateLimitCooldownMs;
   youtubeRateLimitReason = String(reason || 'YouTube returned HTTP 429 Too Many Requests.').replace(/\s+/g, ' ').slice(0, 220);
   youtubeRateLimitResumePending = !explicitOfflinePreference;
@@ -5073,6 +5089,7 @@ async function finishYouTubeRateLimitPause(probeAvailable) {
   if (!youtubeRateLimitUntil || youtubeRateLimitUntil > Date.now()) return;
   database.prepare('DELETE FROM app_settings WHERE setting_key IN (?, ?)').run(youtubeRateLimitUntilKey, youtubeRateLimitReasonKey);
   youtubeRateLimitUntil = 0;
+  youtubeRateLimitStartedAt = 0;
   youtubeRateLimitReason = '';
   if (explicitOfflinePreference) {
     youtubeRateLimitResumePending = false;
@@ -10370,6 +10387,23 @@ async function discardIncompleteYtDlpArtifacts(id) {
   return removed;
 }
 
+// Dismissal must never traverse an unmounted volume's leftover mount point.
+async function discardMountedDismissalArtifacts(id) {
+  const directories = new Set(mediaStorageRoots
+    .filter(root => mediaStorageRootIsMountedSync(root.directory))
+    .flatMap(root => [root.directory, root.shorts, root.torrents]));
+  for (const directory of directories) {
+    const entries = await readdir(directory, { withFileTypes: true })
+      .catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error));
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith(id + '.')) continue;
+      const suffix = entry.name.slice(id.length + 1);
+      if (!/\.part(?:$|-)|\.ytdl$|^f\d+\.(?:webm|mp4|m4a|opus|aac|mp3|ogg|wav)(?:\.|$)/i.test(suffix)) continue;
+      await unlink(path.join(directory, entry.name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+  }
+}
+
 async function findArchivedTorrentManifest(infoHash, preferredName = '') {
   const directoryEntries = await readdir(torrentProcessedDirectory, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return [];
@@ -11298,6 +11332,10 @@ const server = createServer(async (request, response) => {
       mode: reportedNetworkMode(), preparation: offlinePreparation,
       skipCommentAvatars: skipCommentAvatarPreparation,
       internetAvailable: connectivityStatus.available, connectivityNotice,
+      youtubeRateLimit: youtubeRateLimitIsActive() ? {
+        startedAt: youtubeRateLimitStartedAt ? new Date(youtubeRateLimitStartedAt).toISOString() : '',
+        until: new Date(youtubeRateLimitUntil).toISOString()
+      } : null,
       youtubeRateLimitedUntil: youtubeRateLimitUntil ? new Date(youtubeRateLimitUntil).toISOString() : ''
     });
     return;
@@ -11742,6 +11780,7 @@ const server = createServer(async (request, response) => {
       WHERE download_retry_queue.status IN ('pending', 'waiting-live', 'running')`);
     for (const id of ids) {
       if (!getShort.get(id) || isAcquisitionExcluded(id)) { skipped.push({ id, code: 'excluded', reason: 'Short unavailable for acquisition.' }); continue; }
+      if (shortHasBlockedXTrend(database, id)) { skipped.push({ id, code: 'blocked-trend', reason: 'This Short belongs to a blocked X trend.' }); continue; }
       if (downloadDismissal(database, id) && !getStoredMediaPath(id)) {
         skipped.push({ id, code: 'dismissed', reason: 'This download was dismissed by the user.' });
         continue;
@@ -11863,6 +11902,44 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  const videoXTrendsMatch = /^\/api\/videos\/([A-Za-z0-9_-]{11})\/x-trends$/.exec(url.pathname);
+  if (request.method === 'GET' && videoXTrendsMatch) {
+    sendJson(response, 200, { topics: listVideoXTrends(database, videoXTrendsMatch[1]) }); return;
+  }
+  if (url.pathname === '/api/x-trend-blacklist' && ['GET', 'PUT'].includes(request.method)) {
+    try {
+      if (request.method === 'PUT') {
+        const body = await readBody(request, 4000);
+        setXTrendBlocked(database, String(body.topicKey || ''), body.blocked);
+        shortsApiCache = null;
+      }
+      sendJson(response, 200, { topics: listXTrendBlacklist(database) });
+    } catch (error) { sendJson(response, 400, { error: error.message }); }
+    return;
+  }
+  if (url.pathname === '/api/x-topic-character-blacklist' && ['GET', 'PUT'].includes(request.method)) {
+    try {
+      if (request.method === 'PUT') {
+        const body = await readBody(request, 32_000);
+        if (!Array.isArray(body.rules) || body.rules.length > 500) throw new Error('Provide at most 500 character rules.');
+        // Validate the entire request before changing any rules.
+        for (const rule of body.rules) {
+          if ([...String(rule?.character || '').normalize('NFC')].length !== 1 || typeof rule.blocked !== 'boolean')
+            throw new Error('Each rule needs one character and a blocked setting.');
+        }
+        database.exec('BEGIN IMMEDIATE');
+        try {
+          for (const rule of body.rules) setTopicCharacterRule(database, rule.character, rule.blocked);
+          database.exec('COMMIT');
+        } catch (error) { database.exec('ROLLBACK'); throw error; }
+      }
+      const observed = database.prepare('SELECT label, query FROM x_trending_topics').all();
+      observeTopicCharacters(database, observed.flatMap(topic => [topic.label, topic.query]));
+      sendJson(response, 200, { rules: listTopicCharacterRules(database) });
+    } catch (error) { sendJson(response, 400, { error: error.message }); }
+    return;
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/x-trending-topics/sync' && localExtensionRequest) {
     try {
       const body = await readBody(request, 32_000);
@@ -11899,6 +11976,7 @@ const server = createServer(async (request, response) => {
       // Invalid or duplicate entries make the snapshot partial even if the
       // browser believed it had reached the end of the list.
       const complete = body.complete === true && topics.length === incoming.length;
+      observeTopicCharacters(database, topics.flatMap(topic => [topic.label, topic.query]), now);
       saveObservedXTrendingTopics(database, topics, now, { complete });
       recordSystemAction({ actor: 'extension', action: 'x.trending_topics_refreshed', entityType: 'source',
         entityId: 'x-explore-trending', outcome: complete ? 'updated' : 'partial',
@@ -11906,7 +11984,7 @@ const server = createServer(async (request, response) => {
         sourceComponent: 'extension.x-trending',
         evidence: `Saved a ${complete ? 'complete' : 'partial'} snapshot containing ${topics.length} observed X Explore topics. Unseen topics ${complete ? 'were retired' : 'remain visible until their observations expire'}.`,
         details: { runId: String(body.runId || '').slice(0, 80), complete, topicKeys: topics.map(topic => topic.topicKey) } });
-      sendJson(response, 200, { ok: true, complete, topics });
+      sendJson(response, 200, { ok: true, complete, topics: topics.filter(topic => !xTrendIsBlocked(database, topic)) });
     } catch (error) {
       sendJson(response, error instanceof RangeError ? 413 : 400,
         { error: error instanceof RangeError ? 'The X trending topic snapshot was too large.' : error.message || 'X trending topics could not be saved.' });
@@ -11920,13 +11998,7 @@ const server = createServer(async (request, response) => {
         (SELECT COUNT(*) FROM homepage_category_videos cv WHERE cv.category_key = c.category_key) AS videoCount
       FROM homepage_categories c WHERE c.last_seen = (SELECT MAX(last_seen) FROM homepage_categories)
       ORDER BY c.sort_position, c.title COLLATE NOCASE`).all();
-    const xTopics = database.prepare(`SELECT t.topic_key AS key, t.label AS title, t.sort_position AS position,
-        t.first_seen AS discoveredAt, t.last_seen AS lastSeen,
-        COALESCE((SELECT MAX(tv.last_seen) FROM x_trending_topic_videos tv WHERE tv.topic_key = t.topic_key), '') AS lastCapturedAt,
-        (SELECT COUNT(*) FROM x_trending_topic_videos tv WHERE tv.topic_key = t.topic_key) AS videoCount,
-        'x' AS provider, t.search_url AS sourceUrl
-      FROM x_trending_topics t WHERE t.active = 1 AND t.last_seen >= ?
-      ORDER BY t.last_seen DESC, t.sort_position, t.label COLLATE NOCASE`).all(new Date(Date.now() - 2 * 60 * 60_000).toISOString());
+    const xTopics = listActiveXHomepageTopics(database);
     sendJson(response, 200, localizeCachedImages([...rows, ...xTopics]));
     return;
   }
@@ -11935,8 +12007,8 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && homepageCategoryVideosMatch) {
     const categoryKey = homepageCategoryVideosMatch[1].toLowerCase();
     if (categoryKey.startsWith('xtrend-')) {
-      const category = database.prepare('SELECT label AS title FROM x_trending_topics WHERE topic_key = ? AND active = 1').get(categoryKey);
-      if (!category) { sendJson(response, 200, { key: categoryKey, title: '', videos: [], offset: 0, limit: 24, hasMore: false, total: 0 }); return; }
+      const category = database.prepare('SELECT topic_key AS topicKey, label AS title, query FROM x_trending_topics WHERE topic_key = ? AND active = 1').get(categoryKey);
+      if (!category || xTrendIsBlocked(database, category)) { sendJson(response, 200, { key: categoryKey, title: '', videos: [], offset: 0, limit: 24, hasMore: false, total: 0 }); return; }
       const requestedOffset = Number.parseInt(url.searchParams.get('offset'), 10);
       const requestedLimit = Number.parseInt(url.searchParams.get('limit'), 10);
       const offset = Number.isInteger(requestedOffset) ? Math.max(0, Math.min(requestedOffset, 10000)) : 0;
@@ -14714,6 +14786,10 @@ const server = createServer(async (request, response) => {
         ruleId: 'direct-youtube-id-v1',
         details: { metadataPending: true, provider: 'youtube' }
       });
+      // The stub must exist before FCAC can accept it. Queue here so a direct
+      // URL also gets enriched if the player navigates away or closes.
+      fcac.enqueue(id, 'metadata', 'active', { owner: 'direct-id', scope: 'preview' });
+      pumpFcac();
       const video = database.prepare(`SELECT v.video_id AS id, v.url, v.title, v.channel, v.channel_key AS channelKey,
           v.channel_url AS channelUrl, v.thumbnail, ${channelAvatarSelect('v')} AS avatar, v.duration, v.topic,
           d.status AS downloadStatus, d.integrity_status AS integrityStatus, d.integrity_file_size AS localFileSizeBytes,
@@ -15482,6 +15558,79 @@ const server = createServer(async (request, response) => {
       try { database.exec('ROLLBACK'); } catch {}
       console.error(`Could not dismiss queued download ${id}:`, error);
       sendJson(response, 500, { error: 'This queued download could not be dismissed.' });
+    }
+    return;
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/downloads/delete-and-dismiss') {
+    try {
+      const body = await readBody(request);
+      const ids = [...new Set((Array.isArray(body.videoIds) ? body.videoIds : [])
+        .map(String).filter(id => /^[A-Za-z0-9_-]{11}$/.test(id)))];
+      if (!ids.length || ids.length > 2000) {
+        sendJson(response, 400, { error: 'Select between 1 and 2,000 videos.' }); return;
+      }
+      const results = [];
+      for (const id of ids) {
+        if (mediaStorageTransitionPending || mediaStorageMigrationPromise || mediaStorageReconcilePromise
+          || mediaStorageBulkReconcileActive || mediaStorageConflictResolutionActive
+          || jobs.has(id) || downloadStartingIds.has(id) || mediaFolderImports.has(id)
+          || mediaFolderImportJobs.has(id) || integrityVerificationJobs.has(id) || playbackIntegrityJobs.has(id)
+          || keptLocalMediaAbortControllers.has(id)) {
+          results.push({ id, outcome: 'skipped', reason: 'Media or storage work is active.' }); continue;
+        }
+        downloadStartingIds.add(id);
+        try {
+          const result = await deleteMediaAndDismiss(database, id, {
+            inspect: async () => {
+              const video = database.prepare('SELECT kind FROM videos WHERE video_id = ?').get(id);
+              const download = database.prepare('SELECT status, acquired_at, previously_downloaded FROM downloads WHERE video_id = ?').get(id);
+              if (!video || !download) return { ok: false, reason: 'No download record.' };
+              if (database.prepare('SELECT 1 FROM video_preferences WHERE video_id = ? AND kept = 1').get(id))
+                return { ok: false, reason: 'Remove Keep before deleting this media.' };
+              if (database.prepare('SELECT 1 FROM torrent_media_sources WHERE video_id = ?').get(id))
+                return { ok: false, reason: 'Torrent media is managed by its seeding workflow.' };
+              if (mediaStorageConflicts.has(id)) return { ok: false, reason: 'Resolve the storage conflict first.' };
+              const mediaPath = getStoredMediaPath(id, video.kind);
+              if (!mediaPath && (download.status === 'ready' || download.acquired_at
+                || download.previously_downloaded || !['paused', 'paused-offline', 'paused-limit', 'error', 'discarded'].includes(download.status)))
+                return { ok: false, reason: 'The media is unavailable or its state requires review.' };
+              if (mediaPath) {
+                const info = await lstat(mediaPath);
+                if (!info.isFile() || info.isSymbolicLink()) return { ok: false, reason: 'The media is not a regular file.' };
+                const candidates = new Set();
+                for (const root of mediaStorageRoots.filter(root => mediaStorageRootIsMountedSync(root.directory))) {
+                  for (const directory of [root.directory, root.shorts, root.torrents]) {
+                    for (const extension of Object.keys(mediaContentTypes)) {
+                      const candidate = path.join(directory, `${id}.${extension}`);
+                      try { if (statSync(candidate).isFile()) candidates.add(candidate); } catch {}
+                    }
+                  }
+                }
+                if (candidates.size !== 1) return { ok: false, reason: 'Multiple media copies require reconciliation.' };
+              }
+              return { ok: true, mediaPath };
+            },
+            remove: async (_id, { mediaPath }) => {
+              if (mediaPath) await unlink(mediaPath);
+              await discardMountedDismissalArtifacts(id).catch(error =>
+                console.warn(`[delete-and-dismiss] Could not remove incomplete artifacts for ${id}: ${error.message}`));
+            }
+          });
+          results.push(result);
+          recordMediaStorageAction({ actor: 'user', action: 'media.delete_and_dismiss', entityType: 'video',
+            entityId: id, outcome: result.outcome, reasonCode: 'user-delete-media-and-dismiss',
+            sourceComponent: 'downloads-action-controller', ruleId: 'delete-and-dismiss-v1',
+            evidence: 'User requested removal of local media and persistent automatic-download dismissal.',
+            details: result });
+        } catch (error) {
+          results.push({ id, outcome: 'failed', reason: error.message });
+        } finally { downloadStartingIds.delete(id); }
+      }
+      shortsApiCache = null;
+      sendJson(response, 200, { results, dismissed: results.filter(r => r.outcome === 'dismissed').length });
+    } catch (error) {
+      sendJson(response, error instanceof RangeError ? 413 : 400, { error: error.message || 'Could not process selection.' });
     }
     return;
   }
@@ -16855,6 +17004,9 @@ const server = createServer(async (request, response) => {
         ? database.prepare(`SELECT topic_key AS topicKey, label, query, search_url AS searchUrl
           FROM x_trending_topics WHERE topic_key = ?`).get(acquisitionTopicKey)
         : null;
+      if (acquisitionTopicRecord && xTrendIsBlocked(database, acquisitionTopicRecord)) {
+        sendJson(response, 409, { error: 'This X trending topic is blocked by the character filter.' }); return;
+      }
       const acquisitionPath = Array.isArray(body.acquisitionPath)
         ? body.acquisitionPath.map(value => cleanText(value).slice(0, 140)).filter(Boolean).slice(0, 5) : [];
       const previousAcquisitionTopics = Array.isArray(previousMetadata.acquisitionTopics) ? previousMetadata.acquisitionTopics : [];

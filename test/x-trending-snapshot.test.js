@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { saveObservedXTrendingTopics } from '../lib/x-trending-topics.js';
+import { listActiveXHomepageTopics, saveObservedXTrendingTopics } from '../lib/x-trending-topics.js';
+import { ensureCoreDatabaseSchema } from '../lib/database/schema.js';
+import { setXTrendBlocked } from '../lib/x-trend-blacklist.js';
 
 function database() {
   const db = new DatabaseSync(':memory:');
@@ -45,5 +47,24 @@ test('a failed snapshot rolls back retirement', () => {
     saveObservedXTrendingTopics(db, [topic('old')], 'first');
     assert.throws(() => saveObservedXTrendingTopics(db, [{ ...topic('bad'), label: null }], 'second'));
     assert.equal(db.prepare('SELECT active FROM x_trending_topics WHERE topic_key = ?').get('old').active, 1);
+  } finally { db.close(); }
+});
+
+test('homepage controls retain old active topics until a complete scan retires them', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    ensureCoreDatabaseSchema(db);
+    const old = { ...topic('xtrend-11111111111111111111'), label: 'News', query: 'News' };
+    const other = { ...topic('xtrend-22222222222222222222', 1), label: 'Music', query: 'Music' };
+    saveObservedXTrendingTopics(db, [old, other], '2020-01-01T00:00:00.000Z');
+    assert.equal(listActiveXHomepageTopics(db).length, 2);
+    setXTrendBlocked(db, old.topicKey, true);
+    assert.deepEqual(listActiveXHomepageTopics(db).map(item => item.key), [other.topicKey]);
+    saveObservedXTrendingTopics(db, [old], '2026-01-01T00:00:00.000Z', { complete: false });
+    assert.equal(listActiveXHomepageTopics(db).length, 1);
+    saveObservedXTrendingTopics(db, [old], '2026-01-02T00:00:00.000Z');
+    assert.equal(listActiveXHomepageTopics(db).length, 0);
+    setXTrendBlocked(db, old.topicKey, false);
+    assert.deepEqual(listActiveXHomepageTopics(db).map(item => item.key), [old.topicKey]);
   } finally { db.close(); }
 });

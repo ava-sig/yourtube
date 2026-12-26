@@ -1,4 +1,55 @@
 (() => {
+  // The caller supplies the same duration used by its dismissal timer.
+  window.yourtubeNoticeCountdown = {
+    start(element, duration) {
+      if (!element) return;
+      this.clear(element);
+      if (!(duration > 0)) return;
+      element.style.setProperty('--notice-countdown-duration', `${duration}ms`);
+      void element.offsetWidth;
+      element.classList.add('has-notice-countdown');
+    },
+    clear(element) {
+      if (!element) return;
+      element.classList.remove('has-notice-countdown');
+      element.style.removeProperty('--notice-countdown-duration');
+    }
+  };
+  const rateLimitClocks = new WeakMap();
+  window.yourtubeRateLimitClock = {
+    update(element, limit) {
+      if (!element) return;
+      this.stop(element);
+      const end = Date.parse(limit?.until || '');
+      const start = Date.parse(limit?.startedAt || '');
+      if (!Number.isFinite(end)) { element.replaceChildren(); return; }
+      element.setAttribute('aria-live', 'off');
+      const remaining = document.createElement('strong');
+      const range = document.createElement('small');
+      const formatTime = value => new Intl.DateTimeFormat(undefined, {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short'
+      }).format(new Date(value));
+      range.textContent = Number.isFinite(start) ? `Started ${formatTime(start)} · Ends ${formatTime(end)}` : `Ends ${formatTime(end)}`;
+      element.replaceChildren(remaining, range);
+      const tick = () => {
+        const seconds = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+        const minutes = Math.floor(seconds / 60);
+        const clock = `${String(minutes % 60).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+        remaining.textContent = seconds ? `Pause ends in ${minutes >= 60 ? Math.floor(minutes / 60) + ':' : ''}${clock}` : 'Pause ended · checking status';
+        if (!seconds) this.stop(element);
+      };
+      rateLimitClocks.set(element, setInterval(() => {
+        if (!element.isConnected) { this.stop(element); return; }
+        tick();
+      }, 1000));
+      tick();
+    },
+    stop(element) {
+      if (!element) return;
+      clearInterval(rateLimitClocks.get(element));
+      rateLimitClocks.delete(element);
+    }
+  };
   const storageKey = 'yourtube-notification-center-v1';
   const limit = 100;
   let items = [];

@@ -121,6 +121,13 @@ const initialPlayerRouteUrl = (() => {
       const shortsUnseenButton = watchApp.querySelector('#shorts-unseen');
       const shortsLikeButton = watchApp.querySelector('#shorts-like');
       const shortsKeepButton = watchApp.querySelector('#shorts-keep');
+      const shortsDeleteDismissButton = watchApp.querySelector('#shorts-delete-dismiss');
+      const shortsTrendOptions = watchApp.querySelector('#shorts-trend-options');
+      let shortsTrendVideoId = '';
+      let shortsTrendRequest = 0;
+      const shortsActionNotice = playerRouteRoot.querySelector('#shorts-action-notice');
+      let shortsActionBusy = false;
+      let shortsActionNoticeTimer;
       const shortsKeepLabel = watchApp.querySelector('#shorts-keep-label');
       const shortsCommentsButton = watchApp.querySelector('#shorts-comments-toggle');
       const shortsSourceToggle = document.querySelector('#watch-shorts-source-toggle');
@@ -394,39 +401,84 @@ const initialPlayerRouteUrl = (() => {
       const networkModeFeedback = playerRouteRoot.querySelector('#network-mode-feedback');
       let networkModeFeedbackTimer = null;
       let lastNetworkModeFeedback = '';
+      let lastNetworkRateLimitKey = '';
+      let networkRateClock = null;
       let recentDownloadsStatusTimer = null;
       const standaloneNoticeTimers = new WeakMap();
-      function setNetworkModeFeedback(message, force = false) {
+      function setNetworkModeFeedback(message, force = false, rateLimit = null) {
         const value = String(message || '').trim();
+        const rateKey = `${rateLimit?.startedAt || ''}|${rateLimit?.until || ''}`;
         if (!value) {
+          window.yourtubeRateLimitClock?.stop(networkRateClock);
+          networkRateClock = null;
+          lastNetworkRateLimitKey = '';
+          window.yourtubeNoticeCountdown?.clear(networkModeFeedback);
           clearTimeout(networkModeFeedbackTimer);
           networkModeFeedbackTimer = null;
           lastNetworkModeFeedback = '';
           networkModeFeedback.textContent = '';
+          delete networkModeFeedback.dataset.noticeMessage;
           networkModeFeedback.hidden = true;
           return;
         }
-        if (!force && value === lastNetworkModeFeedback) return;
+        if (!force && value === lastNetworkModeFeedback && rateKey === lastNetworkRateLimitKey) return;
+        window.yourtubeRateLimitClock?.stop(networkRateClock);
+        networkRateClock = null;
+        lastNetworkRateLimitKey = rateKey;
         clearTimeout(networkModeFeedbackTimer);
         networkModeFeedbackTimer = null;
         lastNetworkModeFeedback = value;
+        networkModeFeedback.dataset.noticeMessage = value;
         window.dispatchEvent(new CustomEvent('yourtube-notification', { detail: {
-          title: value, tone: 'info'
+          title: rateLimit?.until ? 'YouTube rate limit · HTTP 429' : value, tone: 'info'
         } }));
-        networkModeFeedback.textContent = value;
+        const icon = document.createElement('span');
+        icon.className = 'app-message-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        icon.textContent = 'i';
+        const copy = document.createElement('span');
+        copy.className = 'app-message-copy';
+        if (value.includes('HTTP 429')) {
+          const heading = document.createElement('strong');
+          heading.textContent = 'YouTube requests paused';
+          copy.append(heading);
+        }
+        const detail = document.createElement('span');
+        detail.className = 'app-message-text';
+        detail.textContent = rateLimit?.until ? 'New captures and downloads are paused in Local mode.' : value;
+        copy.append(detail);
+        if (rateLimit?.until) {
+          networkRateClock = document.createElement('span');
+          networkRateClock.className = 'rate-limit-clock';
+          copy.append(networkRateClock);
+        }
+        networkModeFeedback.replaceChildren(icon, copy);
+        if (networkRateClock) window.yourtubeRateLimitClock?.update(networkRateClock, rateLimit);
         networkModeFeedback.hidden = false;
-        if (value.includes('HTTP 429') || value.includes('YourTube local server is unreachable')) return;
+        if (value.includes('HTTP 429') || value.includes('YourTube local server is unreachable')) {
+          window.yourtubeNoticeCountdown?.clear(networkModeFeedback);
+          return;
+        }
+        window.yourtubeNoticeCountdown?.start(networkModeFeedback, 5500);
         networkModeFeedbackTimer = setTimeout(() => {
-          if (networkModeFeedback.textContent.trim() === value) networkModeFeedback.hidden = true;
+          if (lastNetworkModeFeedback === value) {
+            networkModeFeedback.hidden = true;
+            window.yourtubeNoticeCountdown?.clear(networkModeFeedback);
+          }
         }, 5500);
       }
       function autoDismissStandaloneNotice(element, duration, clearNotice) {
         if (!element) return;
         clearTimeout(standaloneNoticeTimers.get(element));
+        window.yourtubeNoticeCountdown?.clear(element);
         const text = element.textContent.trim();
         if (!text || /(?:…|\.\.\.)$/.test(text)) return;
+        window.yourtubeNoticeCountdown?.start(element, duration);
         const timer = setTimeout(() => {
-          if (element.textContent.trim() === text) clearNotice();
+          if (element.textContent.trim() === text) {
+            clearNotice();
+            window.yourtubeNoticeCountdown?.clear(element);
+          }
           standaloneNoticeTimers.delete(element);
         }, duration);
         standaloneNoticeTimers.set(element, timer);
@@ -749,6 +801,7 @@ const initialPlayerRouteUrl = (() => {
           return;
         }
         const eligibleShorts = shortsAllItems.filter(item => window.yourtubeShortsSources?.allows(item) !== false
+          && (shortsSource !== 'live' || Number(item.hasBlockedXTrend) !== 1)
           && !item.deferredFromShorts && !shortsDeferredIds.has(item.id));
         const totalShorts = eligibleShorts.length;
         const unplayedShorts = eligibleShorts.filter(isShortUnplayed).length;
@@ -833,6 +886,112 @@ const initialPlayerRouteUrl = (() => {
           if (activeVideoInfo?.id === videoId) activeVideoInfo.kept = shortsKept ? 1 : 0;
         }
         scheduleKeptLocalStatusRefresh(videoId);
+        updateShortsActionControls();
+      }
+      function updateShortsActionControls() {
+        const info = activeVideoInfo?.id === videoId ? activeVideoInfo : null;
+        const canDelete = Boolean(info && ['ready', 'paused', 'paused-offline', 'paused-limit', 'error'].includes(info.downloadStatus));
+        if (shortsDeleteDismissButton) {
+          shortsDeleteDismissButton.disabled = !shortsMode || !canDelete || Boolean(info?.kept) || shortsActionBusy;
+          shortsDeleteDismissButton.title = info?.kept ? 'Remove Keep before deleting media' : 'Delete media and dismiss automatic downloads';
+        }
+        const trendVideoId = shortsMode && info?.sourceProvider === 'x' ? info.id : '';
+        if (trendVideoId !== shortsTrendVideoId) {
+          shortsTrendVideoId = trendVideoId;
+          const request = ++shortsTrendRequest;
+          if (shortsTrendOptions) { shortsTrendOptions.replaceChildren(); shortsTrendOptions.hidden = true; }
+          if (trendVideoId) void loadShortTrendButtons(trendVideoId, request);
+        }
+        shortsTrendOptions?.querySelectorAll('button').forEach(button => { button.disabled = shortsActionBusy; });
+      }
+      function showShortsActionNotice(message, tone = 'success') {
+        if (!shortsActionNotice || !message) return;
+        clearTimeout(shortsActionNoticeTimer);
+        shortsActionNotice.classList.toggle('is-success', tone === 'success');
+        shortsActionNotice.classList.toggle('is-error', tone === 'error');
+        shortsActionNotice.querySelector('.app-message-icon').textContent = tone === 'error' ? '!' : '✓';
+        shortsActionNotice.querySelector('.app-message-text').textContent = message;
+        shortsActionNotice.hidden = false;
+        window.yourtubeNoticeCountdown?.start(shortsActionNotice, tone === 'error' ? 10000 : 6000);
+        window.dispatchEvent(new CustomEvent('yourtube-notification', { detail: { title: message, tone } }));
+        shortsActionNoticeTimer = setTimeout(() => {
+          shortsActionNotice.hidden = true;
+          window.yourtubeNoticeCountdown?.clear(shortsActionNotice);
+        }, tone === 'error' ? 10000 : 6000);
+      }
+      async function deleteAndDismissShort() {
+        if (!shortsMode || shortsActionBusy || shortsDeleteDismissButton?.disabled || !activeVideoInfo) return;
+        const id = videoId;
+        shortsActionBusy = true; updateShortsActionControls();
+        try {
+          const response = await fetch('/api/downloads/delete-and-dismiss', { method: 'POST',
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify({ videoIds: [id] }) });
+          const result = await response.json();
+          const item = result.results?.[0];
+          if (!response.ok || item?.outcome !== 'dismissed') throw new Error(item?.reason || result.error || 'Could not delete and dismiss this Short.');
+          if (videoId !== id) return;
+          if (activeVideoInfo?.id === id) activeVideoInfo.downloadStatus = 'deleted';
+          const index = shortsFeedItems.findIndex(item => item.id === id);
+          const next = index >= 0 ? shortsFeedItems.slice(index + 1).find(item => item.id !== id) : null;
+          shortsAllItems = shortsAllItems.filter(item => item.id !== id);
+          shortsFeedItems = shortsFeedItems.filter(item => item.id !== id);
+          stage.querySelector('video')?.pause();
+          if (next) navigateToShort(next, 'delete-and-dismiss');
+          showShortsActionNotice('Media dismissed. The stub and comments were kept.');
+        } catch (error) { showShortsActionNotice(error.message, 'error'); }
+        finally { shortsActionBusy = false; updateShortsActionControls(); }
+      }
+      async function loadShortTrendButtons(id, request) {
+        if (!shortsTrendOptions) return;
+        try {
+          const response = await fetch(`/api/videos/${encodeURIComponent(id)}/x-trends`, { cache: 'no-store' });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Could not load X trend history.');
+          if (request !== shortsTrendRequest || videoId !== id || !shortsMode) return;
+          const topics = result.topics || [];
+          shortsTrendOptions.replaceChildren();
+          for (const topic of topics) {
+            if (topic.blocked) {
+              shortsTrendOptions.append(blockedTrendLabel(topic.label));
+              continue;
+            }
+            const button = document.createElement('button');
+            button.type = 'button'; button.className = 'shorts-block-trend-button';
+            button.textContent = 'Block ' + topic.label;
+            button.title = 'Stop acquiring Shorts from this X trend and remove them from Live. Saved media and stubs are kept.';
+            button.setAttribute('aria-description', button.title);
+            button.disabled = shortsActionBusy;
+            button.addEventListener('click', async () => {
+              if (shortsActionBusy || videoId !== id) return;
+              shortsActionBusy = true; updateShortsActionControls();
+              try {
+                const response = await fetch('/api/x-trend-blacklist', { method: 'PUT',
+                  headers: { 'content-type': 'application/json' }, body: JSON.stringify({ topicKey: topic.topicKey, blocked: true }) });
+                const saved = await response.json();
+                if (!response.ok) throw new Error(saved.error || 'Could not blacklist this trend.');
+                if (videoId === id && request === shortsTrendRequest) button.replaceWith(blockedTrendLabel(topic.label));
+                shortsTrendOptions.hidden = !shortsTrendOptions.childElementCount;
+                try { localStorage.setItem('yourtube-x-trend-change', JSON.stringify({ key: topic.topicKey, at: Date.now() })); } catch {}
+                showShortsActionNotice('Blocked X trend · ' + topic.label);
+                refreshShortsAfterTrendChange();
+              } catch (error) { showShortsActionNotice(error.message, 'error'); }
+              finally { shortsActionBusy = false; updateShortsActionControls(); }
+            });
+            shortsTrendOptions.append(button);
+          }
+          shortsTrendOptions.hidden = !topics.length;
+        } catch {
+          if (request === shortsTrendRequest) setTimeout(() => {
+            if (request === shortsTrendRequest && videoId === id && shortsMode) void loadShortTrendButtons(id, request);
+          }, 10000);
+        }
+      }
+      function blockedTrendLabel(label) {
+        const status = document.createElement('span');
+        status.className = 'shorts-trend-blocked';
+        status.textContent = `Trend blocked · ${label}`;
+        status.title = 'This trend is already blocked. Manage blocked trends in settings.';
+        return status;
       }
       function updateShortsSourceToggle() {
         if (!shortsSourceToggle) return;
@@ -910,6 +1069,7 @@ const initialPlayerRouteUrl = (() => {
         persistLiveShortsPlaylist();
       }
       function isLiveShortPlaylistCandidate(item) {
+        if (Number(item?.hasBlockedXTrend) === 1) return false;
         if (window.yourtubeShortsAcquisitionWindow?.isExcludedFromLive(item)) return false;
         if (!isShortUnplayed(item)) return false;
         if (Number(item?.downloaded) !== 1) return true;
@@ -990,7 +1150,7 @@ const initialPlayerRouteUrl = (() => {
         if (backgroundTrafficPaused() || !shortsMode || shortsDirectSelection || !shortsNetworkModeKnown || networkMode !== 'online' || shortsSource !== 'live' || !shortsFeedItems.length) return;
         // Deferred X items are outside the visible playlist. Retry only a
         // bounded set for this session rather than draining the entire library.
-        void window.yourtubeRetryDeferredShorts?.(shortsAllItems.filter(item => item.deferredFromShorts
+        void window.yourtubeRetryDeferredShorts?.(shortsAllItems.filter(item => item.deferredFromShorts && Number(item.hasBlockedXTrend) !== 1
           && window.yourtubeShortsSources?.allows(item) !== false).slice(0, 15));
         let currentBatch = shortsBatchGroups.findIndex(group => group.ids.includes(videoId));
         if (currentBatch < 0) currentBatch = 0;
@@ -1187,6 +1347,7 @@ const initialPlayerRouteUrl = (() => {
         if (networkMode === 'online' && shortsSource === 'live') {
           const currentSessionIds = new Set();
           for (const item of allShorts) {
+            if (Number(item.hasBlockedXTrend) === 1) continue;
             if (!isShortUnplayed(item)) continue;
             const acquiredAt = Date.parse(item.lastAcquiredAt || item.acquiredAt || '');
             const downloadedThisSession = Number(item.downloaded) === 1 && Number.isFinite(acquiredAt) && acquiredAt >= shortsLiveSessionStartedAt;
@@ -1207,6 +1368,7 @@ const initialPlayerRouteUrl = (() => {
           const previousPlaylist = shortsLivePlaylistIds.join(',');
           const wasInitialized = shortsLivePlaylistInitialized;
           const availableById = new Map(allShorts.filter(item => !item.deferredFromShorts && !shortsDeferredIds.has(item.id)
+            && Number(item.hasBlockedXTrend) !== 1
             && !window.yourtubeShortsAcquisitionWindow?.isExcludedFromLive(item)).map(item => [item.id, item]));
           if (!shortsLivePlaylistInitialized) {
             shortsLivePlaylistIds = candidates.map(item => item.id);
@@ -1259,7 +1421,17 @@ const initialPlayerRouteUrl = (() => {
             shortsFeedHasLoaded = true;
             shortsFeedLoadFailed = false;
             shortsFeedLoadedAt = Date.now();
+            const previousFeed = shortsFeedItems;
             applyShortsPlatformFilter();
+            if (shortsMode && !shortsDirectSelection && shortsSource === 'live'
+              && shortsAllItems.some(item => item.id === videoId && Number(item.hasBlockedXTrend) === 1)) {
+              const index = previousFeed.findIndex(item => item.id === videoId);
+              const available = new Set(shortsFeedItems.map(item => item.id));
+              const next = [...previousFeed.slice(index + 1), ...previousFeed.slice(0, Math.max(0, index)), ...shortsFeedItems]
+                .find(item => available.has(item.id) && isShortUnplayed(item));
+              if (next) navigateToShort(next, 'blocked-x-trend');
+              else { stage.querySelector('video')?.pause(); showShortsCaughtUp(); }
+            }
           } catch {
             if (request === shortsFeedRequest) {
               if (!shortsFeedHasLoaded) {
@@ -1298,9 +1470,16 @@ const initialPlayerRouteUrl = (() => {
         })();
         return shortsFeedLoadPromise;
       }
+      function refreshShortsAfterTrendChange() {
+        if (!shortsMode) return;
+        if (shortsFeedLoadInFlight) {
+          void Promise.resolve(shortsFeedLoadPromise).then(() => loadShortsFeed({ force: true }));
+        } else void loadShortsFeed({ force: true });
+      }
       function syncShortsMode({ refreshFeed = false } = {}) {
         watchApp.classList.toggle('shorts-mode', shortsMode);
         document.body.classList.toggle('yourtube-shorts-page', shortsMode);
+        syncShortsConnectionNotice();
         homeNavLink?.classList.toggle('selected', !shortsMode);
         shortsNavLink?.classList.toggle('selected', shortsMode);
         updateShortsSourceToggle();
@@ -1357,6 +1536,7 @@ const initialPlayerRouteUrl = (() => {
       });
       window.addEventListener('storage', event => {
         if (event.key === 'yourtube-shorts-source') setShortsSource(event.newValue === 'local' ? 'local' : 'live', { persist: false, dispatch: false });
+        if (event.key === 'yourtube-x-trend-change') refreshShortsAfterTrendChange();
       });
       window.addEventListener('yourtube-shorts-live-session-set', event => {
         const incoming = Array.isArray(event.detail?.ids) ? event.detail.ids : [];
@@ -1466,6 +1646,7 @@ const initialPlayerRouteUrl = (() => {
       shortsUnseenButton?.addEventListener('click', navigateToNextUnseenShort);
       shortsLikeButton?.addEventListener('click', toggleShortsLike);
       shortsKeepButton?.addEventListener('click', toggleShortsKeep);
+      shortsDeleteDismissButton?.addEventListener('click', () => void deleteAndDismissShort());
       watchVideoLikeButton?.addEventListener('click', () => void toggleWatchVideoPreference('like'));
       watchVideoKeepButton?.addEventListener('click', () => void toggleWatchVideoPreference('keep'));
       const shortsCommentsPanel = watchApp.querySelector('#watch-comments');
@@ -1544,6 +1725,31 @@ const initialPlayerRouteUrl = (() => {
         }
       });
       const shortsStage = watchApp.querySelector('#watch-stage');
+      function syncShortsConnectionNotice(reachable = window.yourtubeConnectionNotice?.getState()) {
+        if (!shortsStage) return;
+        const existing = shortsStage.querySelector('.shorts-connection-overlay');
+        const visible = shortsMode && reachable === false && playerRouteRoot.isConnected
+          && (playerRouteRoot === document || !playerRouteRoot.hidden);
+        if (!visible) { existing?.remove(); return; }
+        if (existing) return;
+        const overlay = document.createElement('div');
+        overlay.className = 'shorts-connection-overlay';
+        const container = document.createElement('div');
+        container.className = 'notification-live-status player-connection-notice';
+        const notice = window.yourtubeConnectionNotice?.create(false);
+        if (notice) container.append(notice);
+        else {
+          container.setAttribute('role', 'status');
+          container.textContent = 'Local server disconnected. Reconnecting automatically when the server returns.';
+        }
+        overlay.append(container);
+        shortsStage.append(overlay);
+      }
+      window.addEventListener('yourtube-connection-observed', event => syncShortsConnectionNotice(event.detail?.reachable));
+      window.addEventListener('yourtube-local-status', event => {
+        if (event.detail?.kind === 'connection') syncShortsConnectionNotice(event.detail.value?.reachable);
+      });
+      window.addEventListener('yourtube-route-change', () => syncShortsConnectionNotice());
       // Fit the player to the largest available rectangle while preserving each Short's native aspect ratio.
       function fitShortsStageToVideo(video = shortsStage?.querySelector('video')) {
         if (!shortsMode || !video?.videoWidth || !video?.videoHeight || !shortsStage) return;
@@ -1785,7 +1991,7 @@ const initialPlayerRouteUrl = (() => {
           const state = await response.json();
           serverReachable = true;
           serverFailureCount = 0;
-          window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: true });
+          window.yourtubeBackgroundTraffic?.markConnection(true);
           const previousMode = networkMode;
           networkMode = state.mode;
           if (previousMode !== networkMode) lastNetworkModeFeedback = '';
@@ -1793,7 +1999,7 @@ const initialPlayerRouteUrl = (() => {
           syncMiniActionButtons();
           offlinePreparation = state.preparation || offlinePreparation;
           updateBackgroundStatus();
-          setNetworkModeFeedback(state.connectivityNotice || '');
+          setNetworkModeFeedback(state.connectivityNotice || '', false, state.youtubeRateLimit || (state.youtubeRateLimitedUntil ? { until: state.youtubeRateLimitedUntil } : null));
           networkModeLabel.textContent = networkMode === 'preparing' ? `Preparing ${offlinePreparation.phase} ${offlinePreparation.completed}/${offlinePreparation.total}` : networkMode === 'offline' ? 'Offline' : 'Online';
           networkModeToggle.setAttribute('aria-checked', String(networkMode === 'online'));
           networkModeToggle.classList.toggle('is-transitioning', networkMode === 'preparing');
@@ -1804,7 +2010,6 @@ const initialPlayerRouteUrl = (() => {
           networkModeToggle.disabled = networkMode === 'preparing';
           if (['online', 'offline'].includes(networkMode) && previousMode !== networkMode) window.postMessage({ type: 'yourtube:mode-change', mode: networkMode }, location.origin);
           if (networkMode === 'offline' && previousMode !== 'offline') {
-            searchSource = 'local';
             updateSearchMode();
             if (searchInput.value.trim().length >= 2) beginTypedSearch(searchInput.value.trim());
             loadRecommendations();
@@ -1813,19 +2018,8 @@ const initialPlayerRouteUrl = (() => {
         } catch {
           if (background && backgroundTrafficPaused()) return;
           serverFailureCount += 1;
-          window.yourtubeBackgroundTraffic?.publishLocalStatus('connection', { reachable: false });
-          if (serverReachable) {
-            serverReachable = false;
-            networkMode = 'offline';
-            searchSource = 'local';
-            updateSearchMode();
-            syncShortsSourceToNetwork('online');
-            networkModeLabel.textContent = 'Offline';
-            networkModeToggle.setAttribute('aria-checked', 'false');
-            networkModeToggle.disabled = false;
-            window.postMessage({ type: 'yourtube:mode-change', mode: 'offline' }, location.origin);
-            updateBackgroundStatus();
-          }
+          const reachable = await window.yourtubeBackgroundTraffic?.checkConnection();
+          if (typeof reachable === 'boolean') serverReachable = reachable;
         } finally { networkModeRefreshInFlight = false; }
       }
       window.addEventListener('yourtube-local-status', event => {
@@ -1885,9 +2079,6 @@ const initialPlayerRouteUrl = (() => {
         }
         const traffic = window.yourtubeBackgroundTraffic;
         if (!traffic?.schedule) return;
-        traffic.schedule('player:network-mode', () => refreshNetworkMode(true), {
-          key: 'network-mode', intervalMs: 2500, cooldownMs: 2200, enabled: !paused, resumeDelayMs: 1000
-        });
         traffic.schedule('player:auto-delete', () => refreshAutoDelete(true), {
           key: 'auto-delete', intervalMs: 15000, cooldownMs: 14000, enabled: !paused, resumeDelayMs: 1300
         });
@@ -1906,6 +2097,18 @@ const initialPlayerRouteUrl = (() => {
         publishedInfoTimer = null;
       }
       startPlayerPolling({ forceInitial: true });
+      // The shell owns the visible toggle. Its mode monitor also works while
+      // background refresh is paused; cached player routes follow its changes.
+      window.addEventListener('message', event => {
+        if (event.source === window && event.origin === location.origin && event.data?.type === 'yourtube:mode-change'
+          && !playerRouteRoot.hidden && playerRouteRoot.isConnected && event.data.mode !== networkMode) void refreshNetworkMode();
+      });
+      window.addEventListener('yourtube-route-change', () => {
+        if (!playerRouteRoot.hidden && playerRouteRoot.isConnected) void refreshNetworkMode();
+      });
+      if (playerRouteRoot === document) {
+        networkModeTimer = setInterval(() => { if (!document.hidden) void refreshNetworkMode(); }, 3000);
+      }
       let searchSource = 'youtube';
       let searchRequestToken = 0;
       let searchPollTimer = null;
@@ -1930,15 +2133,14 @@ const initialPlayerRouteUrl = (() => {
 
       function updateSearchMode() {
         const isLocal = searchSource === 'local';
-        const youtubeSelected = !isLocal && networkMode === 'online';
-        searchToggle.disabled = networkMode !== 'online';
+        const youtubeSelected = !isLocal;
+        searchToggle.disabled = false;
         searchToggle.setAttribute('aria-checked', String(youtubeSelected));
-        searchToggle.setAttribute('aria-label', `Search ${isLocal ? 'local downloads' : 'YouTube stubs'}`);
+        searchToggle.setAttribute('aria-label', `Search ${isLocal ? 'local downloads' : 'all stubs'}`);
         searchToggle.querySelectorAll('.mode-label').forEach((label, index) => label.classList.toggle('active', index === (isLocal ? 0 : 1)));
-        searchInput.placeholder = isLocal ? 'Search downloaded videos' : 'Search YouTube stubs';
+        searchInput.placeholder = isLocal ? 'Search downloaded videos' : 'Search all stubs';
       }
       searchToggle.addEventListener('click', () => {
-        if (networkMode !== 'online') return;
         searchSource = searchSource === 'youtube' ? 'local' : 'youtube';
         try { localStorage.setItem('yourtube-search-source', searchSource); } catch {}
         updateSearchMode();
@@ -1951,7 +2153,7 @@ const initialPlayerRouteUrl = (() => {
 
       function showSearchDropdown(query) {
         searchDropdown.hidden = false;
-        searchDropdownStatus.textContent = `${searchSource === 'local' ? 'Local' : 'Collected YouTube stubs'} · “${query}”`;
+        searchDropdownStatus.textContent = `${searchSource === 'local' ? 'Local' : 'All stubs'} · “${query}”`;
       }
       function searchCacheKey(query, source = searchSource) {
         return `${source}:${String(query || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase()}`;
@@ -1959,17 +2161,17 @@ const initialPlayerRouteUrl = (() => {
       function readSearchCache(query, source = searchSource) {
         try {
           let raw = '{}';
-          try { raw = localStorage.getItem('yourtube-search-results-v1') || sessionStorage.getItem('yourtube-search-results-v1') || '{}'; } catch {}
+          try { raw = localStorage.getItem('yourtube-search-results-v2') || sessionStorage.getItem('yourtube-search-results-v2') || '{}'; } catch {}
           const entries = JSON.parse(raw) || {};
           const cached = entries[searchCacheKey(query, source)];
-          return cached && Array.isArray(cached.videos) ? cached : null;
+          return cached && Array.isArray(cached.videos) && Date.now() - Number(cached.savedAt || 0) <= 15000 ? cached : null;
         } catch { return null; }
       }
       function saveSearchCache() {
         if (!activeSearchQuery || !activeSearchId) return;
         try {
           let raw = '{}';
-          try { raw = localStorage.getItem('yourtube-search-results-v1') || sessionStorage.getItem('yourtube-search-results-v1') || '{}'; } catch {}
+          try { raw = localStorage.getItem('yourtube-search-results-v2') || sessionStorage.getItem('yourtube-search-results-v2') || '{}'; } catch {}
           const entries = JSON.parse(raw) || {};
           const key = searchCacheKey(activeSearchQuery);
           const previous = entries[key] || {};
@@ -1982,8 +2184,8 @@ const initialPlayerRouteUrl = (() => {
           entries[key] = { savedAt: Date.now(), ...entry };
           const recent = Object.entries(entries).sort((a, b) => (b[1]?.savedAt || 0) - (a[1]?.savedAt || 0)).slice(0, 12);
           const serialized = JSON.stringify(Object.fromEntries(recent));
-          try { localStorage.setItem('yourtube-search-results-v1', serialized); } catch {}
-          sessionStorage.setItem('yourtube-search-results-v1', serialized);
+          try { localStorage.setItem('yourtube-search-results-v2', serialized); } catch {}
+          sessionStorage.setItem('yourtube-search-results-v2', serialized);
         } catch {}
       }
       function renderSearchResults(videos) {
@@ -2038,6 +2240,11 @@ const initialPlayerRouteUrl = (() => {
           channelText.className = 'search-result-channel';
           channelText.textContent = video.channel || 'Channel unavailable';
           details.append(titleText, channelText);
+          const provider = String(video.sourceProvider || 'youtube').toLowerCase();
+          const source = document.createElement('div');
+          source.className = 'search-result-meta';
+          source.textContent = ({ youtube: 'YouTube', x: 'X', yahoo: 'Yahoo Finance', torrent: 'Torrent' })[provider] || provider;
+          details.append(source);
           const published = publishedLabel(video);
           if (published) {
             const age = document.createElement('div');
@@ -2113,17 +2320,15 @@ const initialPlayerRouteUrl = (() => {
           renderSearchResults(batch);
           searchOffset = batch.length;
           searchHasMore = Boolean(result.hasMore) || batch.length > searchVisibleCount || !searchSessionComplete;
-          if (batch.length >= 4 || searchSessionComplete) {
-            searchResultsReady = true;
-            searchLoading = false;
-          }
+          searchResultsReady = true;
+          searchLoading = false;
           saveSearchCache();
-          setSearchStatus(batch.length >= 4 ? `${searchTotal} collected YouTube stubs match · scroll for more` : 'Waiting for matching stubs in the collected YouTube feed…', true);
+          setSearchStatus(`${searchTotal} saved stubs match${networkMode === 'online' ? ' · YouTube discovery may add more' : ''}`);
         } catch (error) {
           if (token !== searchRequestToken) return;
           searchLoading = false;
           searchResultsReady = true;
-          searchHasMore = searchSource === 'youtube' && networkMode === 'online';
+          searchHasMore = false;
           setSearchStatus(`${error.message} Scroll down to retry.`, false);
         }
       }
@@ -2137,14 +2342,14 @@ const initialPlayerRouteUrl = (() => {
         const cached = readSearchCache(query);
         activeSearchId = cached?.searchId || crypto.randomUUID();
         searchSelectionRecorded = false;
-        searchSessionComplete = cached ? Boolean(cached.complete) : searchSource !== 'youtube';
+        searchSessionComplete = cached ? Boolean(cached.complete) || networkMode !== 'online' : searchSource !== 'youtube' || networkMode !== 'online';
         searchSessionAcknowledged = Boolean(cached?.complete);
         searchSessionVideos = cached?.videos?.slice() || [];
         searchVisibleCount = 4;
         searchDropdownLastScrollTop = 0;
         searchOffset = Number(cached?.offset) || 0;
         searchTotal = Number(cached?.total) || 0;
-        searchHasMore = Boolean(cached?.hasMore) || searchSessionVideos.length > searchVisibleCount || Boolean(cached && !cached.complete) || Boolean(cached && searchSource === 'youtube' && networkMode === 'online');
+        searchHasMore = Boolean(cached?.hasMore) || searchSessionVideos.length > searchVisibleCount || Boolean(cached && !cached.complete);
         searchResultsReady = Boolean(cached?.complete) || searchSessionVideos.length >= 4;
         searchLoading = !cached || !cached.complete;
         searchStableCount = 0;
@@ -2154,18 +2359,18 @@ const initialPlayerRouteUrl = (() => {
         showSearchDropdown(query);
         if (cached?.complete) {
           searchLoading = false;
-          setSearchStatus(`${searchTotal || cachedSearchVideos.length} cached ${searchSource === 'local' ? 'local results' : 'YouTube results'} · scroll for more`);
+          setSearchStatus(`${searchTotal || cachedSearchVideos.length} cached ${searchSource === 'local' ? 'local results' : 'library results'} · scroll for more`);
         } else if (cached) {
           setSearchStatus('Resuming saved results…', true);
           searchPollTimer = setTimeout(() => pollTypedSearchSession(token), 0);
         } else {
-          setSearchStatus(searchSource === 'youtube' ? 'Gathering matching YouTube stubs…' : 'Searching downloaded videos…', true);
+          setSearchStatus(searchSource === 'youtube' ? 'Searching saved stubs from all sources…' : 'Searching downloaded videos…', true);
           searchDebounceTimer = setTimeout(() => pollFirstSearchBatch(token), 250);
-          if (searchSource === 'youtube') searchCollectionTimer = setTimeout(() => startTypedSearchCollection(token), 1000);
+          if (searchSource === 'youtube' && networkMode === 'online') searchCollectionTimer = setTimeout(() => startTypedSearchCollection(token), 1000);
         }
       }
       async function startTypedSearchCollection(token, { background = false, coordinated = false } = {}) {
-        if (backgroundTrafficPaused() || token !== searchRequestToken || searchSource !== 'youtube') return;
+        if (backgroundTrafficPaused() || networkMode !== 'online' || token !== searchRequestToken || searchSource !== 'youtube') return;
         if (!coordinated && window.yourtubeBackgroundTraffic?.run) {
           const searchId = activeSearchId;
           const result = await window.yourtubeBackgroundTraffic.run(`search-collection:${searchId}`, () =>
@@ -2194,7 +2399,7 @@ const initialPlayerRouteUrl = (() => {
             searchSessionComplete = true;
             searchResultsReady = true;
             searchLoading = false;
-            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || searchSource === 'youtube';
+            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal;
             saveSearchCache();
             setSearchStatus(`${error.message} Showing saved local matches.`);
           }
@@ -2235,26 +2440,28 @@ const initialPlayerRouteUrl = (() => {
             searchSessionComplete = true;
             searchResultsReady = true;
             searchLoading = false;
-            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || searchSource === 'youtube';
+            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal;
             saveSearchCache();
-            setSearchStatus(cachedSearchVideos.length ? `${searchTotal || cachedSearchVideos.length} cached YouTube results · scroll for more` : 'No matching YouTube results were collected.');
+            setSearchStatus(cachedSearchVideos.length ? `${searchTotal || cachedSearchVideos.length} cached library results · scroll for more` : 'No matching saved stubs.');
             return;
           }
           const session = pollResult.session;
           if (token !== searchRequestToken) return;
-          searchSessionVideos = Array.isArray(session?.videos) ? session.videos.filter(video => video && !video.downloaded) : searchSessionVideos;
           searchSessionComplete = ['ready', 'displayed', 'stale'].includes(session?.status);
-          const existing = new Set(cachedSearchVideos.map(video => video.id));
-          const fresh = searchSessionVideos.filter(video => video?.id && !existing.has(video.id) && existing.add(video.id));
-          if (fresh.length) renderSearchResults([...cachedSearchVideos, ...fresh]);
+          if (searchSessionComplete && searchOffset <= 4) {
+            const page = await requestSearchBatch(0, token);
+            if (!page || token !== searchRequestToken) return;
+            const videos = Array.isArray(page.videos) ? page.videos : [];
+            renderSearchResults(videos);
+            searchOffset = videos.length;
+            searchTotal = Number(page.total) || 0;
+          }
           const totalVisible = cachedSearchVideos.length;
-          searchTotal = Math.max(searchTotal, Number(session?.videos?.length) || 0, totalVisible);
-          searchOffset = Math.max(searchOffset, totalVisible);
-          searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || !searchSessionComplete || (searchSource === 'youtube' && networkMode === 'online');
+          searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || !searchSessionComplete;
           if (totalVisible >= 4 || searchSessionComplete) {
             searchResultsReady = true;
             searchLoading = false;
-            setSearchStatus(totalVisible ? `${searchTotal} collected YouTube results · scroll for more` : 'No matching YouTube results were collected.');
+            setSearchStatus(totalVisible ? `${searchTotal} saved library results · scroll for more` : 'No matching saved stubs.');
           }
           saveSearchCache();
           if (!backgroundTrafficPaused() && searchSessionComplete && !searchSessionAcknowledged) {
@@ -2281,7 +2488,7 @@ const initialPlayerRouteUrl = (() => {
             searchVisibleCount += 4;
             renderSearchResults(cachedSearchVideos);
             searchLoading = false;
-            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || !searchSessionComplete || (searchSource === 'youtube' && networkMode === 'online');
+            searchHasMore = searchVisibleCount < cachedSearchVideos.length || searchOffset < searchTotal || !searchSessionComplete;
             saveSearchCache();
             setSearchStatus(`Showing ${Math.min(searchVisibleCount, cachedSearchVideos.length)} of ${Math.max(searchTotal, cachedSearchVideos.length)} results · scroll for 4 more`);
             return;
@@ -2294,7 +2501,7 @@ const initialPlayerRouteUrl = (() => {
           renderSearchResults([...cachedSearchVideos, ...batch]);
           searchOffset += Array.isArray(result.videos) ? result.videos.length : 0;
           searchTotal = Number(result.total) || searchTotal;
-          searchHasMore = Boolean(result.hasMore) || searchSessionVideos.length > cachedSearchVideos.length || !searchSessionComplete;
+          searchHasMore = Boolean(result.hasMore) || searchVisibleCount < cachedSearchVideos.length || !searchSessionComplete;
           searchLoading = false;
           saveSearchCache();
           setSearchStatus(batch.length ? `Showing ${Math.min(searchVisibleCount, cachedSearchVideos.length)} of ${Math.max(searchTotal, cachedSearchVideos.length)} results · scroll for 4 more` : searchSessionComplete ? 'No more matching results.' : 'Waiting for the next YouTube results…', !batch.length && !searchSessionComplete);
@@ -2549,6 +2756,29 @@ const initialPlayerRouteUrl = (() => {
         const seconds = durationInSeconds(info?.duration);
         if (seconds) facts.push(`Length ${formatTime(seconds)}`);
         return facts.map(fact => `<span class="acquisition-fact">${escapeHtml(fact)}</span>`).join('');
+      }
+
+      // Download status and video metadata are separate responses. Refresh only
+      // the display fields while the acquisition card is visible.
+      async function refreshAcquisitionTitle(id, startToken) {
+        try {
+          const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+          if (!response.ok) return;
+          const fresh = await response.json();
+          if (startToken !== playerStartToken || videoId !== id || activeVideoInfo?.id !== id) return;
+          const title = String(fresh.title || '').trim();
+          if (!title || title.toLowerCase() === id.toLowerCase()) return;
+          activeVideoInfo = { ...activeVideoInfo, title,
+            ...(fresh.channel ? { channel: fresh.channel } : {}),
+            ...(fresh.thumbnail ? { thumbnail: fresh.thumbnail } : {}),
+            ...(fresh.avatar ? { avatar: fresh.avatar } : {}),
+            ...(fresh.duration ? { duration: durationInSeconds(fresh.duration) } : {}) };
+          setPublishedInfo(activeVideoInfo);
+          const heading = stage.querySelector('.acquisition-title');
+          if (heading) heading.textContent = title;
+          const author = stage.querySelector('.acquisition-author > span:last-child, .acquisition-reconnect-card .acquisition-author > span');
+          if (author && fresh.channel) author.textContent = fresh.channel;
+        } catch { /* The next progress poll can retry. */ }
       }
 
       function showProgress(result = {}) {
@@ -2867,7 +3097,58 @@ const initialPlayerRouteUrl = (() => {
         stage.append(box);
       }
 
-      async function start(explicitRetry = false, { preserveCurrentView = false } = {}) {
+      async function localServerResponding() {
+        if (window.yourtubeBackgroundTraffic?.checkConnection) return window.yourtubeBackgroundTraffic.checkConnection();
+        try {
+          const response = await fetch('/healthz', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+          return response.ok;
+        } catch { return false; }
+      }
+
+      function reportLocalConnection(reachable) {
+        window.yourtubeBackgroundTraffic?.markConnection(reachable);
+      }
+
+      async function recoverPlayerConnection(error, startToken, explicitRetry, options) {
+        // Fetch errors can also come from a single endpoint. Confirm the local
+        // server is down before treating a playback error as a disconnection.
+        if (!/^(?:load failed|failed to fetch|networkerror(?: when attempting to fetch resource\.?|:.*)?|network request failed)$/i.test(String(error?.message || '').trim())) return false;
+        let reachable = await localServerResponding();
+        if (startToken !== playerStartToken) return true;
+        if (reachable && options.connectionRetry) return false;
+        if (!reachable) {
+          reportLocalConnection(false);
+          if (!shortsMode && !stage.querySelector('video')) {
+            stage.classList.remove('playing', 'is-acquiring');
+            stage.removeAttribute('aria-busy');
+            stage.replaceChildren();
+            const container = document.createElement('div');
+            container.className = 'notification-live-status player-connection-notice';
+            const notice = window.yourtubeConnectionNotice?.create(false);
+            if (notice) container.append(notice);
+            else {
+              container.setAttribute('role', 'status');
+              container.textContent = 'Local server disconnected. Reconnecting automatically when the server returns.';
+            }
+            stage.append(container);
+          }
+          let delay = 1000;
+          while (!reachable && startToken === playerStartToken && playerRouteRoot.isConnected
+            && (playerRouteRoot === document || !playerRouteRoot.hidden)) {
+            await wait(delay);
+            if (startToken !== playerStartToken) return true;
+            reachable = await localServerResponding();
+            delay = Math.min(8000, delay * 2);
+          }
+          if (!reachable || startToken !== playerStartToken) return true;
+          reportLocalConnection(true);
+          void refreshNetworkMode();
+        }
+        if (startToken === playerStartToken) void start(explicitRetry, { ...options, connectionRetry: true });
+        return true;
+      }
+
+      async function start(explicitRetry = false, { preserveCurrentView = false, connectionRetry = false } = {}) {
         const startToken = ++playerStartToken;
         if (shortsMode) shortsPlaybackGeneration += 1;
         videoPreferenceRequestToken++;
@@ -2875,9 +3156,6 @@ const initialPlayerRouteUrl = (() => {
         const activeVideoId = videoId;
         if (!shortsMode) releaseFcacWindow();
         scheduleFcacWindow();
-        if (networkMode === 'online' && (!shortsMode || shortsDirectSelection)) {
-          void requestFcac('active', [activeVideoId], ['metadata']);
-        }
         const activeQueueItemId = queueItemId;
         const retainedShortsPlayer = shortsMode
           ? stage.querySelector('.player-shell video[data-yourtube-media-kind="short"]')
@@ -2896,6 +3174,12 @@ const initialPlayerRouteUrl = (() => {
           if (!shortsFeedHasLoaded && !shortsDirectSelection) await loadShortsFeed({ coordinate: false });
           if (startToken !== playerStartToken) return;
           const activeStub = shortsAllItems.find(item => item.id === activeVideoId);
+          if (!shortsDirectSelection && shortsSource === 'live' && Number(activeStub?.hasBlockedXTrend) === 1) {
+            const next = shortsFeedItems.find(isShortUnplayed);
+            if (next) navigateToShort(next, 'blocked-x-trend');
+            else { stage.querySelector('video')?.pause(); showShortsCaughtUp(); }
+            return;
+          }
           if (activeStub?.deferredFromShorts && skipUnavailableXShort({ message: 'X did not expose a downloadable video for this post on the latest request' }, activeStub.sourceProvider)) return;
           if (!shortsDirectSelection && activeStub && shortsSource === 'live' && !isShortUnplayed(activeStub) && !shortsLivePlaylistIds.includes(activeVideoId)) {
             const nextFreshShort = shortsFeedItems.find(item => item.id !== activeVideoId && isShortUnplayed(item));
@@ -2950,12 +3234,16 @@ const initialPlayerRouteUrl = (() => {
           if (prefetchedLocal?.id === activeVideoId && Number(prefetchedLocal.downloaded) === 1) {
             window.__yourtubePrefetchedLocalMedia = null;
             const info = prefetchedLocal;
+            if (networkMode === 'online' && (!shortsMode || shortsDirectSelection)) {
+              void requestFcac('active', [activeVideoId], ['metadata']);
+            }
             activeVideoInfo = {
               id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '',
               thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration),
               sourceAvailability: info.sourceAvailability || null, liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, keptLocal: info.keptLocal || null, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '',
               sourceDiscoveryLabel: info.sourceDiscoveryLabel || '', sourceViewCount: info.sourceViewCount ?? null, sourceLikeCount: info.sourceLikeCount ?? null,
               sourceCommentCount: info.sourceCommentCount ?? null, trendContext: info.trendContext || null,
+              downloadStatus: info.downloadStatus || (Number(info.downloaded) === 1 ? 'ready' : ''),
               publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '',
               viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null,
               subtitles: Array.isArray(info.subtitles) ? info.subtitles : []
@@ -3009,10 +3297,24 @@ const initialPlayerRouteUrl = (() => {
             error.code = info.code || '';
             throw error;
           }
+          // Resolve may have just created the stub. Request only after it exists.
+          if (networkMode === 'online' && (!shortsMode || shortsDirectSelection)) {
+            void requestFcac('active', [activeVideoId], ['metadata']);
+          }
           activeVideoInfo = { ...info, id: activeVideoId, title: info.title || activeVideoId, channel: info.channel || '', thumbnail: info.thumbnail || '', avatar: info.avatar || '', duration: durationInSeconds(info.duration), liked: Number(info.liked) === 1, kept: Number(info.kept) === 1, keptLocal: info.keptLocal || null, sourceProvider: info.sourceProvider || '', sourceId: info.sourceId || '', sourceUrl: info.sourceUrl || '', publishedAt: info.publishedAt || '', publishedAtPrecision: info.publishedAtPrecision || '', publishedAge: info.publishedAge || '', viewCount: Number(info.viewCount) || 0, channelKey: info.channelKey || '', details: info.details || null, subtitles: Array.isArray(info.subtitles) ? info.subtitles : [] };
           setPublishedInfo(activeVideoInfo);
           updateSourceIdentity(activeVideoInfo);
           renderVideoDetails(activeVideoInfo);
+          let nextTitleCheckAt = 0;
+          let titleCheckPending = false;
+          const checkAcquisitionTitle = () => {
+            const title = String(activeVideoInfo?.title || '').trim();
+            if (activeVideoInfo?.id !== activeVideoId || (title && title.toLowerCase() !== activeVideoId.toLowerCase())
+              || titleCheckPending || Date.now() < nextTitleCheckAt) return;
+            nextTitleCheckAt = Date.now() + 5000;
+            titleCheckPending = true;
+            void refreshAcquisitionTitle(activeVideoId, startToken).finally(() => { titleCheckPending = false; });
+          };
           setShortsLikeState(activeVideoInfo.liked, !shortsMode);
           setShortsKeepState(activeVideoInfo.kept, !shortsMode);
           if (shortsMode) document.title = `${activeVideoInfo.title} · Shorts · YourTube`;
@@ -3069,6 +3371,7 @@ const initialPlayerRouteUrl = (() => {
           while (Date.now() < reconnectMediaUntil) {
             if (startToken !== playerStartToken) return;
             showDriveReconnectPrompt((reconnectMediaUntil - Date.now()) / 1000);
+              checkAcquisitionTitle();
             await wait(Math.min(1000, Math.max(100, reconnectMediaUntil - Date.now())));
             if (startToken !== playerStartToken) return;
             try {
@@ -3117,6 +3420,7 @@ const initialPlayerRouteUrl = (() => {
                   : result.stage || 'Waiting in the download queue…' } : result);
                 renderedProgress = result;
               }
+              checkAcquisitionTitle();
               await wait(pollFailures ? Math.min(8000, 1000 * 2 ** Math.min(pollFailures, 3)) : 1000);
               if (startToken !== playerStartToken) return;
               const controller = new AbortController();
@@ -3141,6 +3445,10 @@ const initialPlayerRouteUrl = (() => {
           } finally { clearInterval(progressClock); }
           if (startToken !== playerStartToken) return;
           if (result.status !== 'ready' && !result.playableDuringIntegrity) throw new Error(result.message || 'The local video could not be prepared.');
+          if (shortsMode && result.status === 'ready' && activeVideoInfo?.id === activeVideoId) {
+            activeVideoInfo.downloadStatus = 'ready';
+            updateShortsActionControls();
+          }
           preserveOutgoingShort();
           if (!preserveCurrentView) {
             stage.classList.remove('playing', 'is-acquiring');
@@ -3168,6 +3476,8 @@ const initialPlayerRouteUrl = (() => {
           if (activeQueueItemId) void consumeQueuedVideoForPlayback(activeQueueItemId, playbackQueueRepeat.enabled);
         } catch (error) {
           if (startToken === playerStartToken) {
+            if (await recoverPlayerConnection(error, startToken, explicitRetry, { preserveCurrentView, connectionRetry })) return;
+            if (startToken !== playerStartToken) return;
             if (error.code === 'acquisition_excluded') showExcludedAcquisitionError(error.message);
             else showError(error.message, error.livePlayback ? { heading: 'Live playback unavailable' } : {});
           }
@@ -3591,13 +3901,14 @@ const initialPlayerRouteUrl = (() => {
 
       deletePausedDownloadsButton.addEventListener('click', async () => {
         const count = pausedDownloadsList.querySelectorAll('.active-download').length;
-        if (!count || !window.confirm(`Dismiss ${count} paused download${count === 1 ? '' : 's'} and remove their partial files? They will stay out of automatic Shorts downloads. Saved stubs and completed local videos are kept.`)) return;
+        if (!count) return;
         deletePausedDownloadsButton.disabled = true;
         try {
           const response = await fetch('/api/downloads/paused', { method: 'DELETE' });
           const result = await response.json();
           if (!response.ok) throw new Error(result.error || 'Could not delete paused downloads.');
           await refreshActiveDownloads();
+          setRecentDownloadsStatus('Paused downloads dismissed. Saved stubs were kept.');
         } catch (error) {
           watchApp.querySelector('#paused-downloads-subtitle').textContent = error.message;
         } finally {
@@ -4515,12 +4826,17 @@ const initialPlayerRouteUrl = (() => {
 
       function setRecentDownloadsStatus(message, isError = false) {
         clearTimeout(recentDownloadsStatusTimer);
+        window.yourtubeNoticeCountdown?.clear(recentDownloadsStatus);
         recentDownloadsStatus.textContent = message || '';
         recentDownloadsStatus.classList.toggle('is-error', Boolean(isError));
         if (!message) return;
         const expected = String(message);
+        window.yourtubeNoticeCountdown?.start(recentDownloadsStatus, isError ? 9000 : 5500);
         recentDownloadsStatusTimer = setTimeout(() => {
-          if (recentDownloadsStatus.textContent === expected) recentDownloadsStatus.textContent = '';
+          if (recentDownloadsStatus.textContent === expected) {
+            recentDownloadsStatus.textContent = '';
+            window.yourtubeNoticeCountdown?.clear(recentDownloadsStatus);
+          }
         }, isError ? 9000 : 5500);
       }
 
@@ -6018,9 +6334,12 @@ const initialPlayerRouteUrl = (() => {
           }
         }
         const trend = info?.trendContext;
-        const discovery = trend?.label || String(info?.sourceDiscoveryLabel || '').trim()
-          .replace(/^(?:X Explore|YouTube|Yahoo Finance)\s*[·›-]\s*/i, '').replace(/^YouTube\s+/i, '');
-        if (discovery && !/^(?:x|youtube|yahoo finance|bittorrent)(?: post)?$/i.test(discovery)) labels.push(discovery.slice(0, 100));
+        const rawDiscovery = String(info?.sourceDiscoveryLabel || '').trim();
+        const discovery = rawDiscovery.replace(/^(?:X Explore|YouTube|Yahoo Finance)\s*[·›-]\s*/i, '').replace(/^YouTube\s+/i, '');
+        if (trend?.label) labels.push(`X trend · ${String(trend.label).slice(0, 100)}`);
+        if (discovery && discovery !== trend?.label && !/^(?:x|youtube|yahoo finance|bittorrent)(?: post)?$/i.test(discovery)) {
+          labels.push((/^X Explore\s*[·›-]/i.test(rawDiscovery) ? 'Discovery · ' : '') + discovery.slice(0, 100));
+        }
         if (Array.isArray(trend?.lines)) for (const line of trend.lines) {
           if (typeof line === 'string' && line.trim() && line !== discovery) labels.push(line.slice(0, 120));
         }
@@ -6916,12 +7235,22 @@ const initialPlayerRouteUrl = (() => {
           samplePlayback();
           resetPlaybackSample();
         });
-        bindVideo('error', () => {
+        bindVideo('error', async () => {
           if (!isCurrentPlayer()) return;
           const mediaError = video.error;
           if (livePlayback) {
             void recoverLivePlayback('video-error');
             return;
+          }
+          if (shortsMode && mediaError?.code === MediaError.MEDIA_ERR_NETWORK) {
+            const token = playerStartToken;
+            const reachable = await localServerResponding();
+            if (!isCurrentPlayer() || token !== playerStartToken) return;
+            if (!reachable) {
+              video.pause();
+              await recoverPlayerConnection(new Error('Load failed'), token, false, { preserveCurrentView: false, connectionRetry: false });
+              return;
+            }
           }
           video.pause();
           if (mediaError?.code === MediaError.MEDIA_ERR_NETWORK && video.closest('#mini-player-video-slot')) {
@@ -7426,8 +7755,8 @@ const initialPlayerRouteUrl = (() => {
         backgroundTrafficToggle?.setAttribute('aria-checked', String(!paused));
         backgroundTrafficToggle?.setAttribute('aria-label', 'Background refresh');
         backgroundTrafficToggle?.setAttribute('title', paused
-          ? 'Resume automatic in-app requests across tabs'
-          : 'Pause automatic in-app requests across tabs. Server jobs and extension activity continue.');
+          ? 'Resume automatic content refresh across tabs'
+          : 'Pause automatic content refresh across tabs. Connection status, server jobs and extension activity continue.');
         if (paused) {
           stopPlayerPolling();
           syncShortsFeedPolling();

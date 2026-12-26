@@ -17,6 +17,7 @@ function homeOptions(fetch) {
 test('X topics remain available when the general stub feed is empty', () => {
   const options = homeOptions();
   const state = options.data();
+  state.isRecommendationVisible = options.methods.isRecommendationVisible.bind(state);
   state.homepageCategories = [{ key: 'xtrend-1', title: 'Topic', provider: 'x' }, { key: 'music', title: 'Music' }];
   state.xHomepageTopics = options.computed.xHomepageTopics.call(state);
   state.matching = videos => videos;
@@ -31,6 +32,7 @@ test('selecting an X topic loads its videos and switching back restores the gene
     return { ok: true, json: async () => ({ videos: [{ id: 'v', sourceProvider: 'x', downloaded: 1 }], offset: 0, limit: 24, hasMore: false }) };
   });
   const state = options.data();
+  state.isRecommendationVisible = options.methods.isRecommendationVisible.bind(state);
   state.homepageCategories = [{ key: 'xtrend-1', provider: 'x', lastCapturedAt: 'today' }];
   state.xHomepageTopics = state.homepageCategories;
   state.matching = videos => videos;
@@ -42,4 +44,64 @@ test('selecting an X topic loads its videos and switching back restores the gene
   options.methods.selectXHomepageTopic.call(state, '');
   assert.equal(state.xHomepageTopic, '');
   assert.equal(state.xHomepageTopicFeed.videos.length, 0);
+});
+
+test('blocking a homepage trend persists the choice and clears its selection', async () => {
+  const requests = [];
+  const options = homeOptions(async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, json: async () => ({ topics: [] }) };
+  });
+  const state = options.data();
+  const topic = { key: 'xtrend-1', title: 'Topic', provider: 'x' };
+  state.homepageCategories = [topic, { key: 'xtrend-2', title: 'Other', provider: 'x' }];
+  state.xHomepageTopic = topic.key;
+  state.selectXHomepageTopic = options.methods.selectXHomepageTopic.bind(state);
+  await options.methods.blockXHomepageTopic.call(state, topic);
+  assert.equal(requests[0].url, '/api/x-trend-blacklist');
+  assert.deepEqual(requests[0].body, { topicKey: topic.key, blocked: true });
+  assert.equal(state.homepageCategories.length, 1);
+  assert.equal(state.xHomepageTopic, '');
+});
+
+test('a failed block leaves the homepage trend visible', async () => {
+  const options = homeOptions(async () => ({ ok: false, json: async () => ({ error: 'Unavailable' }) }));
+  const state = options.data();
+  const topic = { key: 'xtrend-1', title: 'Topic', provider: 'x' };
+  state.homepageCategories = [topic];
+  await options.methods.blockXHomepageTopic.call(state, topic);
+  assert.equal(state.homepageCategories.length, 1);
+  assert.equal(state.actionError, true);
+});
+
+test('feedback hides cached and late-arriving recommendations before the request completes', async () => {
+  let finish;
+  const options = homeOptions(() => new Promise(resolve => { finish = resolve; }));
+  const state = options.data();
+  state.isRecommendationVisible = options.methods.isRecommendationVisible.bind(state);
+  state.refresh = async () => {};
+  const video = { id: 'one', channel: 'Author', sourceProvider: 'x' };
+  const saving = options.methods.performVideoAction.call(state, 'not-interested', video);
+  assert.equal(state.isRecommendationVisible(video), false);
+  assert.equal(state.isRecommendationVisible({ ...video }), false);
+  assert.equal(state.isRecommendationVisible({ id: 'two', channel: 'Author' }), true);
+  finish({ ok: true, json: async () => ({ saved: true }) });
+  assert.equal(await saving, true);
+  assert.equal(state.isRecommendationVisible({ ...video }), false);
+});
+
+test('channel feedback hides all its cards and restores them on failure', async () => {
+  let finish;
+  const options = homeOptions(() => new Promise(resolve => { finish = resolve; }));
+  const state = options.data();
+  state.isRecommendationVisible = options.methods.isRecommendationVisible.bind(state);
+  const video = { id: 'one', channel: 'Creator' };
+  const other = { id: 'two', channel: 'Creator Creator' };
+  const saving = options.methods.performVideoAction.call(state, 'dont-recommend-channel', video);
+  assert.equal(state.isRecommendationVisible(other), false);
+  finish({ ok: false, json: async () => ({ error: 'Unavailable' }) });
+  assert.equal(await saving, false);
+  assert.equal(state.isRecommendationVisible(video), true);
+  assert.equal(state.isRecommendationVisible(other), true);
+  assert.equal(state.actionError, true);
 });

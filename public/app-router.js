@@ -133,9 +133,10 @@
         }
       }
     }
-    const appNetworkNotice = appLayer?.querySelector('.network-notice:not([hidden])')?.textContent.trim() || '';
+    const appNetworkNotice = appLayer?.querySelector('.network-notice:not([hidden])');
     const playerNetworkNotice = playerLayer.querySelector('.network-mode-feedback');
-    if (playerNetworkNotice && !playerNetworkNotice.hidden && appNetworkNotice && playerNetworkNotice.textContent.trim() === appNetworkNotice) playerNetworkNotice.hidden = true;
+    if (playerNetworkNotice && !playerNetworkNotice.hidden && appNetworkNotice
+      && (playerNetworkNotice.dataset.noticeMessage || playerNetworkNotice.textContent.trim()) === (appNetworkNotice.dataset.noticeMessage || appNetworkNotice.textContent.trim())) playerNetworkNotice.hidden = true;
     const hasVisibleAppNotice = appLayer && [...appLayer.children].some(node => !node.hidden && node.getClientRects().length > 0);
     const appHeight = hasVisibleAppNotice ? Math.ceil(appLayer.getBoundingClientRect().height) : 0;
     const baseTop = appLayer?.getBoundingClientRect().top || 72;

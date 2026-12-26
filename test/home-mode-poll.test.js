@@ -4,28 +4,30 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
 const source = await readFile(new URL('../public/js/home-app.js', import.meta.url), 'utf8');
-const start = source.indexOf('async refreshMode(background = false)');
+const start = source.indexOf('async refreshMode(background = false, modeOnly = false)');
 const end = source.indexOf('async toggleAutoDelete()', start);
 assert.ok(start >= 0 && end > start);
 
 function makePoll(fetch) {
-  const window = { location: { origin: 'http://localhost' }, postMessage() {} };
+  const window = { location: { origin: 'http://localhost' }, postMessage() {},
+    yourtubeBackgroundTraffic: { markConnection() {}, checkConnection: async () => false } };
   const context = { window, location: window.location, URL, AbortController, fetch,
     setTimeout: (callback, ms) => setTimeout(callback, ms === 3000 ? 10 : ms), clearTimeout };
   return vm.runInNewContext(`({${source.slice(start, end)}}).refreshMode`, context);
 }
 function state() {
   return { serverReachable: true, networkMode: 'online', query: '', backgroundTrafficPaused: false,
-    downloadSortOrder: 'newest' };
+    downloadSortOrder: 'newest', applyNetworkNotice() {} };
 }
 
-test('a failed mode poll does not start another request', async () => {
+test('a failed mode poll preserves the last server mode', async () => {
   const calls = [];
   const poll = makePoll(async url => { calls.push(url.pathname); throw new Error('offline'); });
   const app = state();
   await poll.call(app, true);
   assert.deepEqual(calls, ['/api/mode']);
   assert.equal(app.serverReachable, false);
+  assert.equal(app.networkMode, 'online');
 });
 
 test('a stalled auto-delete response body releases the mode poll', async () => {

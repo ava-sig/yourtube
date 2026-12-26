@@ -2,37 +2,11 @@
   let state = null;
   let notice = null;
   let dismissal;
-  function mountNotice() {
-    const target = document.querySelector('#notification-live-status');
-    if (target && notice && !notice.isConnected) target.prepend(notice);
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountNotice, { once: true });
-  function dismissRestoredAfterViewing() {
-    if (notice?.dataset.state !== 'restored') return;
-    clearTimeout(dismissal);
-    dismissal = setTimeout(() => {
-      notice?.remove();
-      notice = null;
-    }, 4000);
-  }
-  window.addEventListener('yourtube-notification-menu', event => {
-    if (event.detail?.open) dismissRestoredAfterViewing();
-    else clearTimeout(dismissal);
-  });
-  function observe(reachable) {
-    if (typeof reachable !== 'boolean' || reachable === state) return;
-    const previous = state;
-    state = reachable;
-    clearTimeout(dismissal);
-    if (reachable && previous !== false) return;
-    if (!notice?.isConnected) {
-      notice = document.createElement('section');
-      notice.className = 'connection-notice';
-      notice.setAttribute('role', 'status');
-      notice.setAttribute('aria-live', 'polite');
-      mountNotice();
-    }
-    notice.dataset.state = reachable ? 'restored' : 'offline';
+  function renderNotice(element, reachable) {
+    element.className = 'connection-notice';
+    element.setAttribute('role', 'status');
+    element.setAttribute('aria-live', 'polite');
+    element.dataset.state = reachable ? 'restored' : 'offline';
     const mark = document.createElement('span');
     mark.className = 'connection-notice-mark';
     mark.setAttribute('aria-hidden', 'true');
@@ -47,9 +21,50 @@
     const track = document.createElement('span');
     track.className = 'connection-notice-track';
     track.setAttribute('aria-hidden', 'true');
-    const dot = document.createElement('i');
-    track.append(dot);
-    notice.replaceChildren(mark, copy, track);
+    track.append(document.createElement('i'));
+    element.replaceChildren(mark, copy, track);
+    return element;
+  }
+  window.yourtubeConnectionNotice = {
+    create(reachable) { return renderNotice(document.createElement('section'), reachable); },
+    getState() { return state; }
+  };
+  function mountNotice() {
+    const target = document.querySelector('#notification-live-status');
+    if (target && notice && !notice.isConnected) target.prepend(notice);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountNotice, { once: true });
+  function dismissRestoredAfterViewing() {
+    if (notice?.dataset.state !== 'restored') return;
+    clearTimeout(dismissal);
+    window.yourtubeNoticeCountdown?.start(notice, 4000);
+    dismissal = setTimeout(() => {
+      notice?.remove();
+      notice = null;
+    }, 4000);
+  }
+  window.addEventListener('yourtube-notification-menu', event => {
+    if (event.detail?.open) dismissRestoredAfterViewing();
+    else {
+      clearTimeout(dismissal);
+      window.yourtubeNoticeCountdown?.clear(notice);
+    }
+  });
+  function observe(reachable) {
+    if (typeof reachable !== 'boolean' || reachable === state) return;
+    const previous = state;
+    state = reachable;
+    clearTimeout(dismissal);
+    window.yourtubeNoticeCountdown?.clear(notice);
+    if (reachable && previous !== false) return;
+    if (!notice?.isConnected) {
+      notice = document.createElement('section');
+      notice.className = 'connection-notice';
+      notice.setAttribute('role', 'status');
+      notice.setAttribute('aria-live', 'polite');
+      mountNotice();
+    }
+    renderNotice(notice, reachable);
     if (reachable && document.querySelector('.notification-bell[aria-expanded="true"]')) dismissRestoredAfterViewing();
   }
   window.addEventListener('yourtube-connection-observed', event => observe(event.detail?.reachable));

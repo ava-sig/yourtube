@@ -770,6 +770,12 @@
       .shorts-comments-button[aria-pressed="true"] { border-color: #f04b5b; background: #382125; }
       .shorts-rail-button.is-confirmed { border-color: #73ca8a; background: #1e3a28; color: #a8edb7; }
       .shorts-rail-label { margin: -6px 0 3px; color: #e6e6e6; font-size: 10px; font-weight: 600; line-height: 1.15; text-align: center; text-shadow: 0 1px 5px #000; }
+      .shorts-rail [hidden], .shorts-action-notice[hidden] { display: none !important; }
+      #shorts-trend-options { display: grid; gap: 6px; justify-items: center; width: 100%; }
+      .shorts-block-trend-button { width: 100%; padding: 7px 3px; border: 1px solid #ffffff25; border-radius: 12px; background: #242528; color: #f2f2f2; font: inherit; font-size: 10px; font-weight: 600; line-height: 1.2; overflow-wrap: anywhere; cursor: pointer; }
+      .shorts-block-trend-button:hover:not(:disabled) { background: #34363a; border-color: #ffffff50; }
+      .shorts-block-trend-button:disabled { opacity: .5; cursor: default; }
+      .shorts-trend-blocked { width: 100%; padding: 7px 3px; border: 1px solid #ffffff16; border-radius: 12px; color: #a7adb5; font-size: 10px; line-height: 1.2; text-align: center; overflow-wrap: anywhere; }
       .shorts-media-buffer { position: fixed; z-index: -1; top: 0; left: -200vw; width: min(100vw, 56.25vh); height: 100vh; overflow: hidden; opacity: 0; pointer-events: none; }
       .shorts-video-viewport { position: absolute; inset: 0; overflow: hidden; background: #000; }
       .shorts-video-track { position: absolute; top: 0; left: 0; display: flex; width: 100%; height: 1000%; flex-direction: column; transform: translateY(-40%); transition: transform 170ms cubic-bezier(.2, .8, .2, 1); }
@@ -912,8 +918,8 @@
       <a class="brand" id="brand-link" href="/" aria-label="YourTube home"><span class="logo-cycle" id="brand-cycle" aria-hidden="true"><span class="mark">▶</span><span class="brand-download-count" id="brand-download-count">0</span></span> YourTube</a>
       <div id="header-value-ticker" class="header-value-ticker" aria-live="off"><span class="header-value-line"></span></div>
       <form id="watch-search" class="watch-search" role="search">
-        <input id="watch-search-input" type="search" maxlength="200" placeholder="Search YouTube" aria-label="Search videos" tabindex="0" autocomplete="off" />
-        <button id="watch-search-toggle" class="watch-search-toggle" type="button" role="switch" aria-checked="true" aria-label="Search YouTube"><span class="mode-label">Local</span><span class="watch-search-switch" aria-hidden="true"></span><span class="mode-label active">YouTube</span></button>
+        <input id="watch-search-input" type="search" maxlength="200" placeholder="Search all stubs" aria-label="Search videos" tabindex="0" autocomplete="off" />
+        <button id="watch-search-toggle" class="watch-search-toggle" type="button" role="switch" aria-checked="true" aria-label="Search all stubs"><span class="mode-label">Local</span><span class="watch-search-switch" aria-hidden="true"></span><span class="mode-label active">All</span></button>
         <div id="search-dropdown" class="search-dropdown" hidden><div id="search-dropdown-status" class="search-dropdown-status" aria-live="polite"></div><div id="search-dropdown-results" class="search-dropdown-results"></div></div>
       </form>
       <div class="header-actions">
@@ -934,13 +940,14 @@
             <button id="background-status" class="background-status" type="button" title="Open YourTube system status"><span id="background-status-dot" class="background-status-dot" aria-hidden="true"></span><span id="background-status-copy" class="background-status-copy">Checking background systems…</span><span class="background-status-open" aria-hidden="true"><svg class="ui-icon"><use href="#yt-icon-external"></use></svg></span></button>
             <button id="auto-delete-toggle" class="auto-delete-toggle" type="button" role="switch" aria-checked="false" aria-label="Automatically delete media after 24 hours"><span>Auto-delete</span><span class="network-mode-switch" aria-hidden="true"></span></button>
             <button id="auto-acquisition-toggle" class="auto-acquisition-toggle" type="button" role="switch" data-auto-acquisition-toggle data-availability="unavailable" aria-checked="false" disabled aria-label="Automatic discovery" aria-description="Find new video entries through the browser extension."><span class="header-setting-copy"><strong>Automatic discovery</strong><small>Find new video entries through the browser extension.</small></span><span class="header-setting-state" aria-hidden="true"></span><span class="header-setting-switch" aria-hidden="true"></span></button>
-            <button id="background-traffic-toggle" class="background-traffic-toggle" type="button" role="switch" aria-checked="false" aria-label="Background refresh" aria-description="Refresh app data automatically across tabs. Server jobs and extension activity continue when paused."><span class="header-setting-copy"><strong>Background refresh</strong><small>Refresh app data automatically across tabs.</small></span><span class="header-setting-state" aria-hidden="true"></span><span class="header-setting-switch" aria-hidden="true"></span></button>
+            <button class="background-traffic-toggle" type="button" data-open-x-character-filter><span class="header-setting-copy"><strong>X topic blacklist</strong><small>Manage blocked trends and characters.</small></span></button>
+            <button id="background-traffic-toggle" class="background-traffic-toggle" type="button" role="switch" aria-checked="false" aria-label="Background refresh" aria-description="Refresh app content automatically across tabs. Connection status, server jobs and extension activity continue when paused."><span class="header-setting-copy"><strong>Background refresh</strong><small>Refresh app data automatically across tabs.</small></span><span class="header-setting-state" aria-hidden="true"></span><span class="header-setting-switch" aria-hidden="true"></span></button>
           </section>
         </div>
         <button id="network-mode-toggle" class="network-mode-toggle" type="button" role="switch" aria-checked="true"><span id="network-mode-label">Online</span><span class="network-mode-switch" aria-hidden="true"></span></button>
         <div class="notification-center" data-notification-center><button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false" aria-controls="notification-panel" title="Notifications"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 20a2.2 2.2 0 0 0 4 0"/></svg><span class="notification-count" hidden></span></button><section id="notification-panel" class="notification-panel" aria-label="Notifications" hidden>
           <header class="notification-panel-head"><div><strong>Notifications</strong><small>Recent activity</small></div><button type="button" data-mark-all>Mark all read</button></header>
-          <div class="notification-live-status"></div>
+          <div id="notification-live-status" class="notification-live-status"></div>
           <div class="notification-list"></div>
         </section></div>
         <!-- header-profile -->
@@ -948,7 +955,8 @@
     </header>
     <div id="watch-app" class="watch-app">
       <div class="player-notice-layer" aria-live="polite" aria-atomic="false">
-        <p id="network-mode-feedback" class="network-mode-feedback" role="status" hidden></p>
+        <div id="network-mode-feedback" class="network-mode-feedback app-message is-warning" role="status" hidden></div>
+        <div id="shorts-action-notice" class="shorts-action-notice app-message" role="status" hidden><span class="app-message-icon" aria-hidden="true"></span><span class="app-message-copy"><span class="app-message-text"></span></span></div>
         <p id="recent-downloads-status" class="recent-downloads-status" role="status" aria-live="polite"></p>
         <p id="recent-playlist-dialog-status" class="recent-playlist-dialog-status" role="status" aria-live="polite"></p>
         <span data-queue-save-error role="alert" hidden></span>
@@ -1052,6 +1060,8 @@
           <button id="shorts-like" class="shorts-rail-button shorts-like-button" type="button" aria-label="Like Short" title="Like Short" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11l2.66-5.32a2 2 0 0 1 1.79-1.11 2 2 0 0 1 2 2.42Z"/></svg></button><span class="shorts-rail-label">Like</span>
           <button id="shorts-keep" class="shorts-rail-button shorts-keep-button" type="button" aria-label="Keep Short on this computer" title="Keep a local copy of this Short" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.75A1.75 1.75 0 0 1 7.75 3h8.5A1.75 1.75 0 0 1 18 4.75V21l-6-4-6 4z"/></svg></button><span id="shorts-keep-label" class="shorts-rail-label">Keep</span>
           <button id="shorts-comments-toggle" class="shorts-rail-button shorts-comments-button" type="button" aria-label="Show comments" title="Show comments" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5 8 8 0 0 1-3.7-.9L4 20l1.3-4.1a7.5 7.5 0 1 1 14.7-4.4Z"/><path d="M8 11h8M8 14h5"/></svg></button><span class="shorts-rail-label">Comments</span>
+          <button id="shorts-delete-dismiss" class="shorts-rail-button" type="button" aria-label="Delete media and dismiss" title="Delete media and dismiss" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 14H7L6 7m4 4v6m4-6v6"/></svg></button><span class="shorts-rail-label">Delete &amp; dismiss</span>
+          <div id="shorts-trend-options" hidden></div>
         </div>
         </div>
         <section id="downloads-panel" class="downloads-panel" hidden aria-labelledby="downloads-heading">
@@ -1169,6 +1179,17 @@
     </main>
     </div>
     </div>
+    <dialog id="x-character-filter-dialog" class="x-character-filter-dialog" aria-labelledby="x-character-filter-title">
+      <form method="dialog" class="x-character-filter-head"><h2 id="x-character-filter-title">X topic blacklist</h2><button aria-label="Close">×</button></form>
+      <p>Characters outside the English and German alphabet are blocked in trending topics. Ordinary ASCII punctuation, numbers and spaces are allowed. Toggle any character to override the default.</p>
+      <h3>Blocked trends</h3><div id="x-blocked-trends-list" class="x-character-filter-list"></div>
+      <h3>Character rules</h3>
+      <div class="x-character-filter-add"><input id="x-character-filter-input" aria-label="Character to block" placeholder="Add a character" maxlength="4"><button type="button" data-add-x-character>Block character</button></div>
+      <div id="x-character-filter-list" class="x-character-filter-list"></div>
+      <p id="x-character-filter-status" role="status"></p>
+    </dialog>
+    <link rel="stylesheet" href="/x-character-filter.css" />
+    <script defer src="/x-character-filter.js"></script>
     <script data-yourtube-player-entry></script>
     <script src="/header-value-ticker.js"></script>
   </body>

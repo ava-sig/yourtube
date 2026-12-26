@@ -94,9 +94,17 @@
       .chips { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 20px; scrollbar-width: none; }
       .chip { flex: 0 0 auto; padding: 8px 13px; border-radius: 8px; background: #272727; font-weight: 600; }
       .chip.active { color: #0f0f0f; background: #f1f1f1; }
-      .x-topic-pills { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 12px; scrollbar-width: none; }
+      .x-topic-pills { display: flex; gap: 8px; overflow-x: auto; padding: 8px 5px 12px 0; scrollbar-width: none; }
       .x-topic-pills::-webkit-scrollbar { display: none; }
+      .x-topic-freshness { margin: 0 0 12px; color: var(--text-muted, #a5aab3); font-size: .82rem; }
       .x-topic-pills .chip:focus-visible { outline: 2px solid #e8c99a; outline-offset: 2px; }
+      .x-topic-pill { position: relative; flex: 0 0 auto; display: inline-flex; }
+      .x-topic-pill-block { position: absolute; top: -6px; right: -5px; z-index: 1; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 1px solid #ff9a9a; border-radius: 50%; background: #b62d3d; color: #fff; font: 600 16px/1 system-ui, sans-serif; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .15s ease, background .15s ease; }
+      .x-topic-pill:hover .x-topic-pill-block, .x-topic-pill:focus-within .x-topic-pill-block { opacity: 1; pointer-events: auto; }
+      .x-topic-pill-block:hover { background: #df3548; }
+      .x-topic-pill-block:focus-visible { outline: 2px solid #ffd1d1; outline-offset: 2px; }
+      @media (hover: none) { .x-topic-pill-block { opacity: 1; pointer-events: auto; } }
+      @media (prefers-reduced-motion: reduce) { .x-topic-pill-block { transition: none; } }
       .feed-section { margin: 10px 0 30px; }
       .playlist-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 34px 16px; }
       .playlist-tile { display: block; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }

@@ -11,6 +11,7 @@
     "start": "node server.js",
     "dev": "node scripts/dev.js",
     "ingest": "node scripts/ingest-media.js",
+    "library:import": "node scripts/import-library.js",
     "torrent:import": "node scripts/import-torrent.js",
     "torrent:watch": "node scripts/watch-torrents.js",
     "backfill:durations": "node scripts/backfill-video-durations.js",

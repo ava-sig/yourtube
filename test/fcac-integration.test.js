@@ -66,6 +66,22 @@ test('local FCAC requests run through the server and preserve a full comment sna
     assert.equal(comments.comments[0].text, 'A reply');
     assert.equal((await (await fetch(`${base}/api/extension/fcac-state`)).json()).active, false);
 
+    // Resolving a previously unknown ID queues metadata without a second
+    // client request, and the saved title becomes visible to the player.
+    const directId = 'uvwxyz12345';
+    const resolved = await fetch(`${base}/api/videos/resolve`, { method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' },
+      body: JSON.stringify({ videoId: directId }) });
+    assert.equal(resolved.status, 201);
+    for (let i = 0; i < 150; i++) {
+      if (db.prepare("SELECT status FROM fcac_requests WHERE video_id=? AND objective='metadata'").get(directId)?.status === 'complete') break;
+      await wait(100);
+    }
+    assert.equal(db.prepare("SELECT status FROM fcac_requests WHERE video_id=? AND objective='metadata'").get(directId)?.status, 'complete', output);
+    const directVideo = await (await fetch(`${base}/api/videos/${directId}`)).json();
+    assert.equal(directVideo.title, 'A test video');
+    assert.equal(directVideo.channel, 'Test channel');
+
     db.prepare(`INSERT INTO videos (video_id,url,title,channel,thumbnail,avatar,duration,meta,kind,section,topic,position,first_seen,last_seen)
       VALUES (?, ?, ?, '', '', '', '', '', 'short', '', '', 0, ?, ?)`)
       .run('lmnopqrstuv', 'https://www.youtube.com/watch?v=lmnopqrstuv', 'Second video', now, now);
